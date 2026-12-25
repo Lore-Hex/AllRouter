@@ -95,7 +95,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 
 The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. If you use another cloud service, cost is estimated from TrustedRouter's price list, and models it doesn't list count as free, so set a limit there as well.
 
-On macOS and Linux, `kill -USR1` on the process turns the cloud off, and once more turns it on again. `SIGHUP` stops the server cleanly when you close the terminal, unless it was already ignored at start (`nohup`).
+On macOS and Linux, `kill -USR1` on the process turns the cloud off, and once more turns it on again. Closing the terminal window stops AllRouter; start it with `nohup allrouter &` to keep it.
 
 To use another OpenAI-compatible service: `-tr-base-url https://example.com/v1 -tr-api-key …`. Your key is only ever sent to that address.
 
@@ -110,7 +110,9 @@ allrouter claude                          # asks which local model if there are 
 allrouter claude -model qwen3-coder -- --continue
 ```
 
-Everything after `--` goes to Claude Code. It reuses a running AllRouter when its routing and cloud settings match, or starts a separate one for the session when none is running, your command changes those settings, or a local server appeared after the running copy started. It sets the model (keeping `local/` when you type `-model local/NAME`), its real context window, and `NO_PROXY` for the local proxy address. For the session it clears conflicting provider and gateway environment variables and passes a temporary `--settings` file so `~/.claude/settings.json` cannot win over it without editing your file; if you pass your own `--settings` after `--`, yours is used instead. Your normal Claude Code settings and sign-in are not changed.
+Everything after `--` goes to Claude Code. The command uses the AllRouter that is already running, or starts one for the session: when none runs, when you give settings that differ from the running one (`allrouter claude -cloud=off`), or when a local server has appeared since it started.
+
+It sets the model, its real context window and AllRouter's address for this session only. Your Claude Code settings and sign-in are not changed, but a provider or gateway address in them is ignored for the session. If you pass your own `--settings` after `--`, yours is used. With `-model local/NAME` nothing goes to the cloud.
 
 To set it up yourself against a running AllRouter:
 
@@ -133,7 +135,7 @@ allrouter codex
 allrouter codex -model gpt-oss:120b -- exec "explain this repo"
 ```
 
-Like `allrouter claude`, it reuses a matching running AllRouter or starts a separate one for the session, keeps `local/` in `-model local/NAME`, sets `NO_PROXY` for the local proxy address, and passes the model with `-c model=…` so passing `-- -m NAME` overrides it.
+It works like `allrouter claude`. A `-m NAME` after `--` wins over the model AllRouter chose.
 
 Or in `~/.codex/config.toml`, which the Codex app uses as well:
 

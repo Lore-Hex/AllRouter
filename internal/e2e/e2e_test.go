@@ -1049,9 +1049,6 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 	releaseFirst := func() { firstOnce.Do(func() { close(allowFirst) }) }
 	releaseSecond := func() { secondOnce.Do(func() { close(allowSecond) }) }
 	releaseDone := func() { doneOnce.Do(func() { close(allowDone) }) }
-	defer releaseFirst()
-	defer releaseSecond()
-	defer releaseDone()
 
 	local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1073,6 +1070,9 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 		w.(http.Flusher).Flush()
 	}))
 	defer local.Close()
+	defer releaseFirst()
+	defer releaseSecond()
+	defer releaseDone()
 
 	proc := startAllRouter(t, allRouterConfig{localURL: local.URL})
 	respCh := make(chan *http.Response, 1)
@@ -1086,13 +1086,16 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 		respCh <- resp
 	}()
 
+	// Headers wait for the first event that says something: until then the
+	// request could still move to another server.
+	releaseFirst()
 	var resp *http.Response
 	select {
 	case resp = <-respCh:
 	case err := <-errCh:
 		t.Fatalf("open stream: %v", err)
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("stream headers were not forwarded before the first chunk")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first chunk did not reach the client while the stream was open")
 	}
 	defer resp.Body.Close()
 	assertRoute(t, resp, "local", "policy")
@@ -1101,7 +1104,6 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(resp.Body)
-	releaseFirst()
 	first := readSSEEventWithin(t, reader, time.Second)
 	if !strings.Contains(first, `"content":"one"`) {
 		t.Fatalf("first SSE event = %q", first)

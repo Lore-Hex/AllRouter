@@ -526,7 +526,7 @@ func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, prox
 		inv.Env = buildChildEnv(baseEnv, set, remove...)
 
 		if hasClaudeSettingsArg(toolArgs) {
-			fmt.Fprintf(deps.stderr, "%s: using your --settings\n", product.Slug)
+			fmt.Fprintf(deps.stderr, "%s: using your --settings; an env block in it can send Claude Code past %s\n", product.Slug, product.Name)
 			inv.Args = slices.Clone(toolArgs)
 			return inv, func() {}, nil
 		}

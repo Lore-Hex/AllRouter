@@ -120,7 +120,7 @@ type Config struct {
 	NoAutodetect         bool
 	PrintVersion         bool
 	InsecureNoAuth       bool
-	LocalURLAutodetected bool
+	LocalURLAutodetected bool // LocalURL was found by the search, not given
 	hasRoutingSettings   bool
 	backupModelsExplicit bool
 	configFileExplicit   bool
@@ -132,98 +132,22 @@ func (c Config) HasRoutingSettings() bool {
 	return c.hasRoutingSettings
 }
 
-// SettingsHash returns a short deterministic hash of the settings that decide
-// where requests go and what they cost. It never includes keys, tokens, or URL
-// credentials.
+// SettingsHash returns a short hash of the settings that decide where requests
+// go and what they cost, so that two copies can tell whether they would treat a
+// request the same way. Keys, tokens and passwords in addresses are left out.
 func (c Config) SettingsHash() string {
-	cloud := c.Cloud
-	if cloud == "" {
-		cloud = CloudAuto
-	}
-	verify := c.VerifyCloud
-	if verify == "" {
-		verify = VerifyCloudAuto
-	}
-	trBase := strings.TrimSpace(c.TRBaseURL)
-	if trBase == "" {
-		trBase = trustedrouter.DefaultAPIBaseURL
-	}
-	trBase = strings.TrimRight(DisplayURL(trBase), "/")
-
-	var images []string
-	if len(c.CloudImages) > 0 {
-		images = make([]string, 0, len(c.CloudImages))
-		for _, img := range c.CloudImages {
-			if pin := strings.ToLower(strings.TrimSpace(img)); pin != "" {
-				images = append(images, pin)
-			}
-		}
-		sort.Strings(images)
-	}
-
-	var aliases [][2]string
-	if len(c.Aliases) > 0 {
-		aliases = make([][2]string, 0, len(c.Aliases))
-		for k, v := range c.Aliases {
-			aliases = append(aliases, [2]string{strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)})
-		}
-		sort.Slice(aliases, func(i, j int) bool {
-			if aliases[i][0] != aliases[j][0] {
-				return aliases[i][0] < aliases[j][0]
-			}
-			return aliases[i][1] < aliases[j][1]
-		})
-	}
-
 	var localURLs []string
 	if !c.LocalURLAutodetected {
-		for _, u := range c.LocalURLs() {
-			localURLs = append(localURLs, DisplayURL(u))
+		for _, address := range c.LocalURLs() {
+			localURLs = append(localURLs, DisplayURL(address))
 		}
 	}
-
-	var backups []string
-	if len(c.BackupModels) > 0 {
-		backups = make([]string, 0, len(c.BackupModels))
-		for _, m := range c.BackupModels {
-			backups = append(backups, strings.TrimSpace(m))
-		}
-	}
-
-	payload := struct {
-		Cloud               CloudMode       `json:"cloud"`
-		MaxCloudSpendMicro  int64           `json:"max_cloud_spend_micro"`
-		VerifyCloud         VerifyCloudMode `json:"verify_cloud"`
-		CloudImages         []string        `json:"cloud_images"`
-		Aliases             [][2]string     `json:"aliases"`
-		LocalURLs           []string        `json:"local_urls"`
-		TRBaseURL           string          `json:"tr_base_url"`
-		BurstOnError        bool            `json:"burst_on_error"`
-		BurstFallbackModel  string          `json:"burst_fallback_model"`
-		BackupModels        []string        `json:"backup_models"`
-		Preset              Preset          `json:"preset"`
-		LocalSlowAfter      time.Duration   `json:"local_slow_after"`
-		LocalQueueWait      time.Duration   `json:"local_queue_wait"`
-		LocalMaxConcurrency int             `json:"local_max_concurrency"`
-		NoAutodetect        bool            `json:"no_autodetect"`
-	}{
-		Cloud:               cloud,
-		MaxCloudSpendMicro:  c.MaxCloudSpendMicro,
-		VerifyCloud:         verify,
-		CloudImages:         images,
-		Aliases:             aliases,
-		LocalURLs:           localURLs,
-		TRBaseURL:           trBase,
-		BurstOnError:        c.BurstOnError,
-		BurstFallbackModel:  strings.TrimSpace(c.BurstFallbackModel),
-		BackupModels:        backups,
-		Preset:              c.Preset,
-		LocalSlowAfter:      c.LocalSlowAfter,
-		LocalQueueWait:      c.LocalQueueWait,
-		LocalMaxConcurrency: c.LocalMaxConcurrency,
-		NoAutodetect:        c.NoAutodetect,
-	}
-	raw, _ := json.Marshal(payload)
+	images := slices.Sorted(slices.Values(c.CloudImages))
+	raw, _ := json.Marshal([]any{
+		c.Cloud, c.MaxCloudSpendMicro, c.VerifyCloud, images, DisplayURL(c.TRBaseURL),
+		c.Preset, c.Aliases, c.BurstOnError, c.BurstFallbackModel, append([]string{}, c.BackupModels...),
+		localURLs, c.NoAutodetect, c.LocalSlowAfter, c.LocalQueueWait, c.LocalMaxConcurrency,
+	})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8])
 }
