@@ -58,6 +58,7 @@ type madeUpCall struct {
 	index          int
 	id, name, args string
 	parts          []map[string]any // deltas that are still to send
+	named          bool
 }
 
 func randomStream(r *rand.Rand) (stream string, began, named []string) {
@@ -116,7 +117,8 @@ func randomStream(r *rand.Rand) (stream string, began, named []string) {
 			delete(part, "index")
 		}
 		send(map[string]any{"tool_calls": []any{part}})
-		if _, ok := part["function"].(map[string]any)["name"]; ok {
+		if _, ok := part["function"].(map[string]any)["name"]; ok && !call.named {
+			call.named = true
 			named = append(named, "call "+call.name+cmp.Or(call.args, "{}"))
 		}
 		live = slices.DeleteFunc(live, func(c *madeUpCall) bool { return len(c.parts) == 0 })
@@ -145,10 +147,18 @@ func (c *madeUpCall) split(r *rand.Rand, lateID, lateName bool) {
 		if lateID {
 			first = r.IntN(len(c.parts))
 		}
-		for i, part := range c.parts[first:] {
-			if i == 0 || r.IntN(2) == 0 {
+		sent := ""
+		for i, part := range c.parts {
+			function := part["function"].(map[string]any)
+			if i == first || i > first && r.IntN(2) == 0 {
 				part["id"] = c.id
+				// Some servers repeat the name. After complete arguments and
+				// without a known ID that would begin another call.
+				if i > nameAt && r.IntN(3) == 0 && (i > first || sent != c.args || sent == "") {
+					function["name"] = c.name
+				}
 			}
+			sent += function["arguments"].(string)
 		}
 	}
 }

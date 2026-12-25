@@ -307,14 +307,16 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 	if td.Index != nil {
 		known = s.toolByIndex[*td.Index]
 	} else if n := len(s.toolOrder); n > 0 {
-		if td.Function.Name == "" {
-			known = s.toolOrder[n-1]
-		}
 		for _, tc := range slices.Backward(s.toolOrder) {
 			if td.ID != "" && td.ID == tc.upstreamID {
 				known = tc
 				break
 			}
+		}
+		newest := s.toolOrder[n-1]
+		if td.ID == "" && td.Function.Name == "" ||
+			td.ID != "" && known == nil && !json.Valid([]byte(newest.rawArgs.String())) {
+			known = newest // more of it, perhaps with an ID that comes late
 		}
 	}
 	if known != nil && !known.isNewCall(td) {

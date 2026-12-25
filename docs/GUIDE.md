@@ -93,7 +93,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | `-local-slow-after 20s` | If a streamed answer has not started after 20 seconds, move the request to the cloud. If the cloud can't be reached, a local server gets it again. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
 
-The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. The cost is estimated from TrustedRouter's price list when it isn't reported: when a request breaks off early, or when you use another cloud service. Models that are not on the list then count as free, so set a limit at that service as well.
+The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. The cost is estimated from prices when it isn't reported: when a request breaks off early, or when you use another cloud service. The prices come from that service's model list, or else from TrustedRouter's (`-tr-catalog-url`). A model without a price counts as free, and the log then says `cost unknown`, so set a limit at that service as well.
 
 On macOS and Linux, `kill -USR1` on the process turns the cloud off, and once more turns it on again. Closing the terminal window stops AllRouter; start it with `nohup allrouter &` to keep it.
 

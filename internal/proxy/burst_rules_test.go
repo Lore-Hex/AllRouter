@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -137,6 +139,26 @@ func TestLocalNameWithASlashIsNotACloudName(t *testing.T) {
 		resp, body := postChat(t, p, `{"model":"`+name+`","messages":[]}`, "")
 		if resp.StatusCode != tc.wantStatus || strings.Join(asked, ",") != strings.Join(tc.wantModels, ",") {
 			t.Errorf("fallback %q: status %d, cloud was asked for %v, body %s", tc.fallback, resp.StatusCode, asked, body)
+		}
+	}
+}
+
+// A wrong address for prices leaves costs at zero, which a limit cannot stop.
+func TestLogSaysWhenACostIsUnknown(t *testing.T) {
+	var logs bytes.Buffer
+	before := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(before) })
+	for _, tc := range []struct {
+		limit  int64
+		record savingsRecord
+		want   bool
+	}{{1, savingsRecord{}, true}, {0, savingsRecord{}, false}, {1, savingsRecord{Priced: true}, false}} {
+		logs.Reset()
+		s := &Server{cfg: config.Config{MaxCloudSpendMicro: tc.limit}}
+		s.logCloudCompletion("model", "vendor/m", usageCapture{}, tc.record)
+		if got := strings.Contains(logs.String(), "cost unknown, so it does not count toward -max-cloud-spend"); got != tc.want {
+			t.Errorf("limit %d, %+v: %q", tc.limit, tc.record, logs.String())
 		}
 	}
 }

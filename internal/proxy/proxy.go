@@ -841,7 +841,7 @@ var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has
 var apiFor = regexp.MustCompile(`\b(?:api|endpoint)\s+(?:for|of|with|on)\W+(?:(?:the|this|requested|model)\W+)*$`)
 
 // insideName matches what comes before the end of a name, as in my-model.
-var insideName = regexp.MustCompile(`[\w./:-]+$`)
+var insideName = regexp.MustCompile("[^\\s\"'`]+$")
 
 // anyMention reports whether found holds for the text around a mention of name.
 func anyMention(text, name string, found func(before, after string) bool) bool {
@@ -889,7 +889,7 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 		}
 	}
 	missing := func(before, after string) bool {
-		return missingAfter.MatchString(after) && !apiFor.MatchString(insideName.ReplaceAllString(before, ""))
+		return missingAfter.MatchString(after) && !apiFor.MatchString(before) && !apiFor.MatchString(insideName.ReplaceAllString(before, ""))
 	}
 	for _, name := range modelCandidates(strings.ToLower(model)) {
 		if anyMention(text, name, missing) {
@@ -1377,7 +1377,11 @@ func (s *Server) logCloudCompletion(reason policy.Reason, fallbackModel string, 
 		logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d %s=$%s", reason, model, promptTokens, completionTokens, label, formatUSDBurst(record.CostMicro))
 		return
 	}
-	logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d", reason, model, promptTokens, completionTokens)
+	unknown := ""
+	if s.cfg.MaxCloudSpendMicro > 0 {
+		unknown = " cost unknown, so it does not count toward -max-cloud-spend"
+	}
+	logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d%s", reason, model, promptTokens, completionTokens, unknown)
 }
 
 // refusedWithoutToken explains why a request must not be served when no token

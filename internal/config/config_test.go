@@ -633,6 +633,8 @@ func TestSettingsHashAndHasRoutingSettings(t *testing.T) {
 		{"alias", []string{"-alias", "claude-*=qwen3"}, nil},
 		{"local url", []string{"-local-url", "http://127.0.0.1:11434"}, nil},
 		{"tr base url", []string{"-tr-base-url", "https://alt.example/v1"}, nil},
+		{"tr catalog url", []string{"-tr-catalog-url", "https://alt.example/v1"}, nil},
+		{"tr catalog url env", nil, map[string]string{envTRCatalogURL: "https://alt.example/v1"}},
 		{"burst on error", []string{"-burst-on-error=false"}, nil},
 		{"burst fallback", []string{"-burst-fallback-model", "z-ai/glm-5.4"}, nil},
 		{"backup model", []string{"-backup-model", "z-ai/glm-5.4"}, nil},

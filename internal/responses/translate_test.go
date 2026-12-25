@@ -1595,6 +1595,15 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c15","function":{"name":"15th","arguments":"{"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c14","function":{"arguments":"1}"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c15","function":{"name":"15th","arguments":"}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"16th","arguments":"{\"x\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c16","function":{"name":"16th","arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"17th","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c17","type":"function"}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c17","function":{"name":"17th","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c18","function":{"name":"18th","arguments":"{\"x\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"19th","arguments":"{"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c18","function":{"arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}`,
 		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 		`data: [DONE]`,
 	}, "m", nil)
@@ -1608,7 +1617,7 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		}
 		ids[call["call_id"]] = true
 	}
-	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}", "twelfth{}", "13th{}", "13th{}", `14th{"x":1}`, "15th{}"}; !slices.Equal(got, want) {
+	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}", "twelfth{}", "13th{}", "13th{}", `14th{"x":1}`, "15th{}", `16th{"x":1}`, "17th{}", "17th{}", `18th{"x":1}`, "19th{}"}; !slices.Equal(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }

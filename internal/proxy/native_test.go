@@ -1321,6 +1321,8 @@ func TestMissingModelIsNotReadOutOfAnotherName(t *testing.T) {
 		{"qwen:model", "The Responses API for model qwen:model is currently not available.", false},
 		{"org/model", "The endpoint for org/model does not exist", false},
 		{"model", "The endpoint for org/model does not exist", false},
+		{"qwen", "The endpoint for /models/日本語/qwen does not exist", false},
+		{"qwen", "The endpoint for:qwen is not available", false},
 		{"qwen", "The Responses API for model 'org/qwen' is not available", false},
 		{"my-model", "API error: model my-model not found", true},
 		{"my-model", "The requested model does not exist: my-model", true},

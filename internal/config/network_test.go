@@ -135,7 +135,7 @@ func TestCleanCloudURLsLeavesOutUserAndPassword(t *testing.T) {
 			t.Errorf("%q: %q and %q, %v, want %q", in, cfg.TRBaseURL, cfg.TRCatalogURL, err, want)
 		}
 	}
-	for _, bad := range []string{" ", "https:/samplepw@host/v1", "https//samplepw@host", "samplepw@host/v1", "host/v1", "https://me:samplepw/x@host", "https://me:samplepw%zz@host", "htps://samplepw@host/v1", "https://samplepw@:8000/v1", "https://samplepw@host:65536/v1", "https://samplepw@host:99999999999999999999/v1"} {
+	for _, bad := range []string{" ", "https:/samplepw@host/v1", "https//samplepw@host", "samplepw@host/v1", "host/v1", "https://me:samplepw/x@host", "https://me:samplepw%zz@host", "htps://samplepw@host/v1", "https://samplepw@:8000/v1", "https://samplepw@host:0/v1", "https://samplepw@host/v1?key=samplepw", "https://samplepw@host/v1?", "https://samplepw@host/v1#x", "https://samplepw@host:65536/v1", "https://samplepw@host:99999999999999999999/v1"} {
 		for flag, cfg := range map[string]Config{"-tr-base-url: ": {TRBaseURL: bad}, "-tr-catalog-url: ": {TRCatalogURL: bad}} {
 			if err := cfg.CleanCloudURLs(); err == nil || !strings.HasPrefix(err.Error(), flag) || strings.Contains(err.Error(), "samplepw") {
 				t.Errorf("%s%q: err = %v, want one that names the setting and not the password", flag, bad, err)

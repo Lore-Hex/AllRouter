@@ -166,7 +166,7 @@ func (c Config) SettingsHash() string {
 	}
 	images := slices.Sorted(slices.Values(c.CloudImages))
 	raw, _ := json.Marshal([]any{
-		c.Cloud, c.MaxCloudSpendMicro, c.VerifyCloud, images, DisplayURL(c.TRBaseURL),
+		c.Cloud, c.MaxCloudSpendMicro, c.VerifyCloud, images, DisplayURL(c.TRBaseURL), DisplayURL(c.TRCatalogURL),
 		c.Preset, c.Aliases, c.BurstOnError, c.BurstFallbackModel, append([]string{}, c.BackupModels...),
 		localURLs, c.NoAutodetect, c.LocalSlowAfter, c.LocalQueueWait, c.LocalMaxConcurrency,
 		stateFile,
@@ -189,7 +189,7 @@ func (c Config) CloudKeyFingerprint() string {
 
 func isRoutingFlag(name string) bool {
 	switch name {
-	case "local-url", "tr-base-url", "local-max-concurrency", "local-queue-wait",
+	case "local-url", "tr-base-url", "tr-catalog-url", "local-max-concurrency", "local-queue-wait",
 		"local-slow-after", "burst-on-error", "burst-fallback-model", "preset",
 		"backup-model", "alias", "cloud", "verify-cloud", "cloud-image",
 		"max-cloud-spend", "no-autodetect", "state-file":
@@ -352,6 +352,9 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	}
 	if value, ok := lookupEnv(envTRCatalogURL); ok {
 		cfg.TRCatalogURL = value
+		if strings.TrimSpace(value) != "" {
+			cfg.hasRoutingSettings = true
+		}
 	}
 	if value, ok := lookupEnv(envLocalMaxConcurrency); ok {
 		parsed, err := strconv.Atoi(strings.TrimSpace(value))
@@ -619,7 +622,10 @@ func cloudURL(raw string) (string, error) {
 		return "", err
 	}
 	port, _ := strconv.Atoi(parsed.Port()) // the largest number if it is too large
-	if !strings.Contains(raw, "://") || parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.Hostname() == "" || port > 65535 {
+	badPort := parsed.Port() != "" && (port < 1 || port > 65535)
+	badScheme := !strings.Contains(raw, "://") || parsed.Scheme != "http" && parsed.Scheme != "https"
+	// Paths are added at the end, so nothing may follow the address's own path.
+	if badScheme || badPort || parsed.Hostname() == "" || strings.ContainsAny(raw, "?#") {
 		return "", errors.New("the address must look like https://host/v1 or http://host:8000/v1")
 	}
 	parsed.User = nil
