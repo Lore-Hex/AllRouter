@@ -3525,7 +3525,7 @@ func TestCloudBudgetBlocksSecondSend(t *testing.T) {
 	if resp.Header.Get("Retry-After") == "" {
 		t.Fatal("missing Retry-After")
 	}
-	if !bytes.Contains(body, []byte("cloud_budget_exhausted")) {
+	if !bytes.Contains(body, []byte("cloud_budget_exhausted")) || !bytes.Contains(body, []byte("raise it with -max-cloud-spend")) {
 		t.Fatalf("body = %s", body)
 	}
 	if got := proxy.stats.cloudBlockedBudget.Value(); got != 1 {

@@ -588,8 +588,9 @@ func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason pol
 	if !s.blockedByBudget() {
 		return false
 	}
+	message := "the daily cloud limit of $" + formatUSDLog(s.cfg.MaxCloudSpendMicro) + " is reached; it starts again at midnight UTC, or raise it with -max-cloud-spend"
 	w.Header().Set("Retry-After", strconv.FormatInt(retryAfterUTCMidnight(s.now().UTC()), 10))
-	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_budget_exhausted", "daily cloud spend budget exhausted", "cloud_budget_exhausted")
+	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_budget_exhausted", message, "cloud_budget_exhausted")
 	return true
 }
 
