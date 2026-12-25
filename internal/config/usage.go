@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
@@ -92,11 +93,28 @@ func printUsage(w io.Writer, fs *flag.FlagSet, opts ParseOptions) {
 				if notes != "" {
 					notes += ", "
 				}
-				notes += "default " + f.DefValue
+				notes += "default " + displayDefault(item.name, f.DefValue)
 			}
 			if notes != "" {
 				fmt.Fprintf(w, "      (%s)\n", notes)
 			}
 		}
+	}
+}
+
+func displayDefault(name, value string) string {
+	switch name {
+	case "local-url":
+		parts := strings.Split(value, ",")
+		for i, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				parts[i] = DisplayURL(trimmed)
+			}
+		}
+		return strings.Join(parts, ",")
+	case "tr-base-url", "tr-catalog-url":
+		return DisplayURL(value)
+	default:
+		return value
 	}
 }

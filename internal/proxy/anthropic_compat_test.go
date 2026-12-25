@@ -209,20 +209,33 @@ func TestLocalMessagesErrorsAndContextOverflowShape(t *testing.T) {
 			name       string
 			status     int
 			body       string
+			wantExact  string
 			wantSubstr string
 			native     bool
 		}{
 			{
-				name:       "llama.cpp chat overflow",
-				status:     400,
-				body:       `{"error":{"code":400,"message":"request (40174 tokens) exceeds the available context size (4096 tokens)","type":"exceed_context_size_error"}}`,
-				wantSubstr: "request (40174 tokens) exceeds the available context size (4096 tokens)",
+				name:      "llama.cpp chat overflow",
+				status:    400,
+				body:      `{"error":{"code":400,"message":"request (40174 tokens) exceeds the available context size (4096 tokens)","type":"exceed_context_size_error"}}`,
+				wantExact: "prompt is too long: 40174 tokens > 4096 maximum",
 			},
 			{
-				name:       "vLLM overflow",
-				status:     400,
-				body:       `{"object":"error","message":"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens","type":"BadRequestError","code":400}`,
-				wantSubstr: "maximum context length is 8192 tokens",
+				name:      "vLLM overflow",
+				status:    400,
+				body:      `{"object":"error","message":"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens","type":"BadRequestError","code":400}`,
+				wantExact: "prompt is too long: 9000 tokens > 8192 maximum",
+			},
+			{
+				name:      "SGLang overflow",
+				status:    400,
+				body:      `{"error":{"message":"The input (45000 tokens) is longer than the model's context length (32768 tokens)."}}`,
+				wantExact: "prompt is too long: 45000 tokens > 32768 maximum",
+			},
+			{
+				name:      "single-number message with numbered model name stays verbatim",
+				status:    400,
+				body:      `{"error":{"message":"model qwen2.5-coder:32b exceeds the context window of 4096"}}`,
+				wantExact: "prompt is too long: model qwen2.5-coder:32b exceeds the context window of 4096",
 			},
 			{
 				name:       "LM Studio string error overflow",
@@ -238,11 +251,11 @@ func TestLocalMessagesErrorsAndContextOverflowShape(t *testing.T) {
 				native:     true,
 			},
 			{
-				name:       "native message already starting with Prompt is too long",
-				status:     400,
-				body:       `{"type":"error","error":{"type":"invalid_request_error","message":"Prompt is too long: 9000 > 4096"}}`,
-				wantSubstr: "9000 > 4096",
-				native:     true,
+				name:      "native message already starting with Prompt is too long",
+				status:    400,
+				body:      `{"type":"error","error":{"type":"invalid_request_error","message":"Prompt is too long: 9000 > 4096"}}`,
+				wantExact: "prompt is too long: 9000 tokens > 4096 maximum",
+				native:    true,
 			},
 		}
 
@@ -263,8 +276,14 @@ func TestLocalMessagesErrorsAndContextOverflowShape(t *testing.T) {
 				if errType != "invalid_request_error" {
 					t.Fatalf("error.type = %q, want invalid_request_error (%s)", errType, body)
 				}
-				if !strings.HasPrefix(errMsg, "prompt is too long") || !strings.Contains(errMsg, tc.wantSubstr) {
-					t.Fatalf("message = %q, want prefix 'prompt is too long' and %q", errMsg, tc.wantSubstr)
+				if !strings.HasPrefix(errMsg, "prompt is too long") {
+					t.Fatalf("message %q does not start with 'prompt is too long'", errMsg)
+				}
+				if tc.wantExact != "" && errMsg != tc.wantExact {
+					t.Fatalf("message = %q, want %q", errMsg, tc.wantExact)
+				}
+				if !strings.Contains(errMsg, tc.wantSubstr) {
+					t.Fatalf("message %q missing server text %q", errMsg, tc.wantSubstr)
 				}
 			})
 		}
@@ -308,6 +327,34 @@ func TestLocalMessagesErrorsAndContextOverflowShape(t *testing.T) {
 		}
 		if got := body.readBytes.Load(); got > maxLocalErrorBodyBytes {
 			t.Fatalf("read %d bytes, exceeded limit %d", got, maxLocalErrorBodyBytes)
+		}
+	})
+
+	t.Run("budget exhausted returns 400 prompt is too long instead of 429", func(t *testing.T) {
+		var cloudHits int
+		local := allEndpoints{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			answer(400, jsonType, `{"error":{"code":400,"message":"request (45000 tokens) exceeds the available context size (32768 tokens)","type":"exceed_context_size_error"}}`)(w)
+		})}
+		cloud := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cloudHits++
+			answer(200, jsonType, okMessage)(w)
+		})
+		proxy := newProxyWithHandlers(t, config.Config{
+			TRAPIKey:           "tr-key",
+			BurstOnError:       true,
+			Aliases:            map[string]string{"claude-*": "qwen3"},
+			MaxCloudSpendMicro: 100,
+		}, local, cloud)
+		// Exhaust today's cloud budget.
+		proxy.savings.RecordCloudUsage(tokenUsage{ChargedMicro: 100, Charged: true}, priceQuote{})
+
+		resp, body := postJSON(t, proxy, messagesPath, `{"model":"claude-sonnet-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, "")
+		if resp.StatusCode != http.StatusBadRequest || cloudHits != 0 {
+			t.Fatalf("status=%d cloudHits=%d, want 400 and 0: %s", resp.StatusCode, cloudHits, body)
+		}
+		errType, errMsg := decodeAnthropicError(t, body)
+		if errType != "invalid_request_error" || errMsg != "prompt is too long: 45000 tokens > 32768 maximum" {
+			t.Fatalf("error = (%q, %q), want invalid_request_error with exact counts", errType, errMsg)
 		}
 	})
 }

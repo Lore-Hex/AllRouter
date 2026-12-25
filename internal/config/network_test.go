@@ -69,8 +69,69 @@ func TestBurstyRouterKeepsItsOwnNames(t *testing.T) {
 
 func TestUsageNeverPrintsSecrets(t *testing.T) {
 	var usage bytes.Buffer
-	_, _ = Parse([]string{"-h"}, envLookup(map[string]string{envTRAPIKey: "sk-secret-1", envToken: "sk-secret-2"}), &usage)
-	if strings.Contains(usage.String(), "sk-secret") {
-		t.Fatalf("usage prints a secret:\n%s", usage.String())
+	_, _ = Parse([]string{"-h"}, envLookup(map[string]string{
+		envTRAPIKey: "sk-secret-1",
+		envToken:    "sk-secret-2",
+		envLocalURL: "http://me:secret@host/v1,http://u2:pw2@host2:11434/v1",
+	}), &usage)
+	out := usage.String()
+	for _, secret := range []string{"sk-secret", "me:secret", "secret", "u2:pw2", "pw2"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("usage prints %q:\n%s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "http://host/v1,http://host2:11434/v1") {
+		t.Fatalf("usage missing redacted local URLs:\n%s", out)
+	}
+}
+
+func TestDisplayURLStripsUserAndPassword(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"http://me:secret@host/v1":     "http://host/v1",
+		"http://me@host:11434/v1":      "http://host:11434/v1",
+		"https://:secret@host/v1":      "https://host/v1",
+		"http://host:11434/v1":         "http://host:11434/v1",
+		"me:secret@127.0.0.1:11434":    "127.0.0.1:11434",
+		"http://me:sec%zz@host/v1":     "http://host/v1",
+		"http://me:p@ss@host:11434/v1": "http://host:11434/v1",
+		"http://host/v1/user@example":  "http://host/v1/user@example",
+		"":                             "",
+	}
+	for in, want := range cases {
+		if got := DisplayURL(in); got != want {
+			t.Errorf("DisplayURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestBurstyRouterSettingErrorsUseBrandEnvNames(t *testing.T) {
+	brand.Use(brand.BurstyRouter)
+	t.Cleanup(func() { brand.Use(brand.AllRouter) })
+
+	badEnv := []struct {
+		key   string
+		value string
+	}{
+		{"BURSTY_LOCAL_MAX_CONCURRENCY", "not-an-int"},
+		{"BURSTY_LOCAL_QUEUE_WAIT", "not-a-dur"},
+		{"BURSTY_LOCAL_SLOW_AFTER", "not-a-dur"},
+		{"BURSTY_SSE_BATCH_WINDOW", "not-a-dur"},
+		{"BURSTY_SSE_BATCH_MAX_BYTES", "not-an-int"},
+		{"BURSTY_BURST_ON_ERROR", "not-a-bool"},
+		{"BURSTY_PRESET", "mystery"},
+		{"BURSTY_BACKUP_MODELS", "local/bad"},
+		{"BURSTY_ALIASES", "missing-equals"},
+		{"BURSTY_CLOUD", "maybe"},
+		{"BURSTY_MAX_CLOUD_SPEND", "-1"},
+	}
+	for _, tc := range badEnv {
+		_, err := Parse(nil, envLookup(map[string]string{tc.key: tc.value}), &bytes.Buffer{})
+		if err == nil {
+			t.Fatalf("%s=%q: expected error", tc.key, tc.value)
+		}
+		if !strings.Contains(err.Error(), tc.key) || strings.Contains(err.Error(), "ALLROUTER_") {
+			t.Fatalf("%s=%q: err = %q, want %q and no ALLROUTER_", tc.key, tc.value, err.Error(), tc.key)
+		}
 	}
 }

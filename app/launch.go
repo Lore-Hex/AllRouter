@@ -514,7 +514,7 @@ func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing b
 		where = "running proxy at " + proxyRootURL
 	}
 	if choice.ServerKind != "" && choice.ServerURL != "" {
-		where += fmt.Sprintf(" -> %s (%s)", choice.ServerKind, choice.ServerURL)
+		where += fmt.Sprintf(" -> %s (%s)", choice.ServerKind, config.DisplayURL(choice.ServerURL))
 	} else if len(locals) > 0 {
 		where += fmt.Sprintf(" -> %s (%s)", locals[0].Flavor, locals[0].URL)
 	}

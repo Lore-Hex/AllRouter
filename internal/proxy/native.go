@@ -3,11 +3,13 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/policy"
@@ -20,12 +22,14 @@ const nativeRecheck = 10 * time.Minute
 // reply converts one chat-completions answer back to the client's API,
 // closing over any per-request state captured when translating the request.
 type reply struct {
-	// response converts a successful JSON response.
-	response func(body []byte, visibleModel string) ([]byte, error)
-	// stream converts a successful event stream. It must write nothing until
-	// the server has sent something, and must report a broken stream to the
-	// client in the client's own format.
-	stream func(r io.Reader, w io.Writer, visibleModel string) error
+	// response converts a successful JSON response and returns the local
+	// server's own usage counts.
+	response func(body []byte, visibleModel string) ([]byte, usageCapture, error)
+	// stream converts a successful event stream and returns the local server's
+	// own usage counts. It must write nothing until the server has sent
+	// something, and must report a broken stream to the client in the client's
+	// own format.
+	stream func(r io.Reader, w io.Writer, visibleModel string) (usageCapture, error)
 }
 
 // translation lets a server that only has chat completions answer another API.
@@ -39,21 +43,22 @@ type translation struct {
 // server knows its own features best. It translates to chat completions when
 // the server does not have that API or refuses this request.
 func nativeFirst(family endpointFamily, path string, t translation, decision policy.Decision) localPost {
-	return func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, error) {
+	model := localModelName(decision)
+	return func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
 		var refused *http.Response
 		if backend.speaks(family) {
 			resp, err := backend.upstream.Post(ctx, path, body, header)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			verdict, err := judgeNative(resp, decision.View.Model)
+			verdict, err := judgeNative(resp, model)
 			if err != nil {
 				_ = resp.Body.Close()
-				return nil, err
+				return nil, nil, err
 			}
 			switch verdict {
 			case nativeServed:
-				return resp, nil
+				return resp, nil, nil
 			case nativeMissing:
 				_ = resp.Body.Close()
 				backend.markMissing(family)
@@ -61,48 +66,64 @@ func nativeFirst(family endpointFamily, path string, t translation, decision pol
 				refused = resp
 			}
 		}
-		resp, err := translated(ctx, backend, t, body, header, decision)
+		resp, serverUsage, err := translated(ctx, backend, t, body, header, decision)
 		if refused == nil {
-			return resp, err
+			return resp, serverUsage, err
 		}
-		if err == nil && resp.StatusCode < 300 {
+		if err != nil {
 			_ = refused.Body.Close()
-			return resp, nil
+			return nil, nil, err
+		}
+		if resp.StatusCode < 300 {
+			_ = refused.Body.Close()
+			return resp, serverUsage, nil
+		}
+		// A failure another server or the cloud could handle must reach the
+		// shared failover path instead of being hidden behind the old 400.
+		if reason, classErr := classifyLocalResponse(resp, model); classErr != nil {
+			_ = refused.Body.Close()
+			_ = resp.Body.Close()
+			return nil, nil, classErr
+		} else if reason != "" {
+			_ = refused.Body.Close()
+			return resp, nil, nil
 		}
 		// Neither way worked. The native answer describes the request the
 		// client actually sent, so it is the more useful one.
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		return refused, nil
+		_ = resp.Body.Close()
+		return refused, nil, nil
 	}
 }
 
-func translated(ctx context.Context, backend *localBackend, t translation, body []byte, header http.Header, decision policy.Decision) (*http.Response, error) {
+func translated(ctx context.Context, backend *localBackend, t translation, body []byte, header http.Header, decision policy.Decision) (*http.Response, func() usageCapture, error) {
 	chat, rep, err := t.request(body)
 	if err != nil {
-		return errorResponse(err), nil
+		return errorResponse(err), nil, nil
 	}
 	resp, err := backend.upstream.Chat(ctx, chat, header)
 	if err != nil || resp.StatusCode >= 300 {
-		return resp, err
+		return resp, nil, err
 	}
 	if isEventStream(resp.Header) {
-		return translateStream(resp, func(r io.Reader, w io.Writer) error {
+		resp, usage := translateStream(resp, func(r io.Reader, w io.Writer) (usageCapture, error) {
 			return rep.stream(r, w, decision.View.Model)
-		}), nil
+		})
+		return resp, usage, nil
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxInboundBodyBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	converted, err := rep.response(raw, decision.View.Model)
+	if len(raw) > maxInboundBodyBytes {
+		return errorResponse(errors.New("local response exceeded size limit")), nil, nil
+	}
+	converted, usage, err := rep.response(raw, decision.View.Model)
 	if err != nil {
-		return errorResponse(err), nil
+		return errorResponse(err), nil, nil
 	}
 	setBody(resp, converted)
-	return resp, nil
+	return resp, func() usageCapture { return usage }, nil
 }
 
 type nativeVerdict int
@@ -133,7 +154,7 @@ func judgeNative(resp *http.Response, model string) (nativeVerdict, error) {
 	resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(body), resp.Body), Closer: resp.Body}
 	switch resp.StatusCode {
 	case http.StatusOK:
-		if bytes.Contains(body, []byte("Unexpected endpoint")) {
+		if isUnexpectedEndpointError(body) {
 			return nativeMissing, nil
 		}
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
@@ -146,6 +167,28 @@ func judgeNative(resp *http.Response, model string) (nativeVerdict, error) {
 		}
 	}
 	return nativeServed, nil
+}
+
+// isUnexpectedEndpointError reports whether a 200 JSON body is LM Studio's
+// unknown-endpoint error rather than a model answer that mentions that phrase.
+func isUnexpectedEndpointError(body []byte) bool {
+	var payload struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Error) == 0 {
+		return false
+	}
+	var msg string
+	if err := json.Unmarshal(payload.Error, &msg); err == nil {
+		return strings.Contains(msg, "Unexpected endpoint")
+	}
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(payload.Error, &obj); err == nil {
+		return strings.Contains(obj.Message, "Unexpected endpoint")
+	}
+	return false
 }
 
 func (b *localBackend) speaks(family endpointFamily) bool {
@@ -183,16 +226,22 @@ func isEventStream(header http.Header) bool {
 	return strings.Contains(strings.ToLower(header.Get("Content-Type")), "text/event-stream")
 }
 
-// translateStream rewrites resp's body as it arrives. Closing the new body
-// stops the translation and closes the server's.
-func translateStream(resp *http.Response, translate func(io.Reader, io.Writer) error) *http.Response {
+// translateStream rewrites resp's body as it arrives and returns a getter for
+// the local server's own usage counts. Closing the new body stops translation
+// and closes the server's body.
+func translateStream(resp *http.Response, translate func(io.Reader, io.Writer) (usageCapture, error)) (*http.Response, func() usageCapture) {
 	source := resp.Body
 	reader, writer := io.Pipe()
+	body := &translatedBody{PipeReader: reader, source: source}
+	done := make(chan struct{})
+	var captured usageCapture
 	go func() {
-		err := translate(source, writer)
+		usage, err := translate(source, writer)
 		if err != nil {
 			logf("translating a local stream: %v", err)
 		}
+		captured = usage
+		close(done)
 		_ = source.Close()
 		// The translator has already told the client about a broken stream.
 		_ = writer.Close()
@@ -200,16 +249,27 @@ func translateStream(resp *http.Response, translate func(io.Reader, io.Writer) e
 	resp.Header.Del("Content-Length")
 	resp.Header.Del("Content-Encoding")
 	resp.ContentLength = -1
-	resp.Body = translatedBody{PipeReader: reader, source: source}
-	return resp
+	resp.Body = body
+	return resp, func() usageCapture {
+		// Closing before waiting guarantees a mid-stream disconnect cannot
+		// block on an unread pipe write in the translator goroutine.
+		_ = body.Close()
+		<-done
+		return captured
+	}
 }
 
 type translatedBody struct {
 	*io.PipeReader
-	source io.Closer
+	source    io.Closer
+	closeOnce sync.Once
 }
 
-func (b translatedBody) Close() error {
-	_ = b.PipeReader.Close()
-	return b.source.Close()
+func (b *translatedBody) Close() error {
+	var err error
+	b.closeOnce.Do(func() {
+		_ = b.PipeReader.Close()
+		err = b.source.Close()
+	})
+	return err
 }

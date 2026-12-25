@@ -6,7 +6,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Lore-Hex/AllRouter/internal/policy"
@@ -21,11 +23,11 @@ const (
 // every error uses Anthropic's error shape and that a local context overflow
 // which could not burst to cloud reaches Claude Code as a 400 starting with
 // "prompt is too long" so it triggers compaction.
-func (s *Server) respondLocalMessages(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision) {
+func (s *Server) respondLocalMessages(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision, serverUsage func() usageCapture) {
 	if resp.StatusCode >= 400 {
 		normalizeLocalAnthropicErrorResponse(resp)
 	}
-	s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, endpointMessages, decision)
+	s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, endpointMessages, decision, serverUsage)
 }
 
 func normalizeLocalAnthropicErrorResponse(resp *http.Response) {
@@ -86,9 +88,22 @@ func extractUpstreamErrorMessage(body []byte, status int) string {
 	return fmt.Sprintf("upstream returned status %d", status)
 }
 
+var (
+	// Ordered patterns for extracting (promptTokens, maxTokens) from local
+	// context-overflow messages so Claude Code can compute compaction targets.
+	reOverflowArrow         = regexp.MustCompile(`(?i)\b(\d[\d,]*)\s*(?:tokens?\s*)?>\s*(\d[\d,]*)`)
+	reOverflowParenPair     = regexp.MustCompile(`(?i)(?:request|input(?:\s+token\s+count)?|prompt|n_keep)\s*\(\s*(\d[\d,]*)(?:\s*tokens?)?\s*\)[^.\n]{0,80}?(?:context\s+(?:size|length|window)|max(?:imum)?(?:\s+context)?\s+(?:size|length|window)|n_ctx)\s*\(\s*(\d[\d,]*)(?:\s*tokens?)?\s*\)`)
+	reOverflowMaxThenPrompt = regexp.MustCompile(`(?i)(?:max(?:imum)?\s+context\s+(?:length|size|window)|context\s+(?:length|size|window))[^0-9\n]{0,30}(\d[\d,]*)\s*tokens?.*?(?:requested|resulted\s+in|passed|sent|has|received)\D{0,20}(\d[\d,]*)\s*tokens?`)
+	reOverflowMaxThenParen  = regexp.MustCompile(`(?i)(?:max(?:imum)?\s+context\s+(?:length|size|window)|context\s+(?:length|size|window))[^0-9\n]{0,30}(\d[\d,]*)\s*tokens?.*?\(\s*(\d[\d,]*)\s*tokens?\s*(?:requested|sent|in\s+(?:prompt|input))`)
+	reOverflowPromptThenMax = regexp.MustCompile(`(?i)(?:keep(?:ing)?\s+(?:the\s+first\s+)?|requested\s+|input\s+(?:of\s+|has\s+|is\s+)?|prompt\s+(?:of\s+|has\s+|is\s+)?|sent\s+|\(\s*)(\d[\d,]*)\s*tokens?\)?.*?(?:max(?:imum)?\s+context\s+(?:length|size|window)|context\s+(?:length|size|window)|maximum)[^0-9\n]{0,30}(\d[\d,]*)`)
+)
+
 func ensurePromptTooLongPrefix(msg string) string {
 	const prefix = "prompt is too long"
 	msg = strings.TrimSpace(msg)
+	if prompt, limit, ok := extractContextOverflowCounts(msg); ok {
+		return fmt.Sprintf("prompt is too long: %d tokens > %d maximum", prompt, limit)
+	}
 	if msg == "" {
 		return prefix
 	}
@@ -96,6 +111,45 @@ func ensurePromptTooLongPrefix(msg string) string {
 		return prefix + msg[len(prefix):]
 	}
 	return prefix + ": " + msg
+}
+
+func extractContextOverflowCounts(msg string) (prompt, limit int64, ok bool) {
+	patterns := []struct {
+		re       *regexp.Regexp
+		maxFirst bool
+	}{
+		{re: reOverflowArrow},
+		{re: reOverflowParenPair},
+		{re: reOverflowMaxThenPrompt, maxFirst: true},
+		{re: reOverflowMaxThenParen, maxFirst: true},
+		{re: reOverflowPromptThenMax},
+	}
+	for _, p := range patterns {
+		m := p.re.FindStringSubmatch(msg)
+		if len(m) != 3 {
+			continue
+		}
+		a, okA := parseOverflowTokenCount(m[1])
+		b, okB := parseOverflowTokenCount(m[2])
+		if !okA || !okB {
+			continue
+		}
+		if p.maxFirst {
+			a, b = b, a
+		}
+		if a >= b {
+			return a, b, true
+		}
+	}
+	return 0, 0, false
+}
+
+func parseOverflowTokenCount(s string) (int64, bool) {
+	n, err := strconv.ParseInt(strings.ReplaceAll(s, ",", ""), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func marshalAnthropicError(errType, message string) []byte {

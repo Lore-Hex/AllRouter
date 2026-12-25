@@ -14,16 +14,27 @@ var messagesTranslation = translation{
 			return nil, reply{}, err
 		}
 		return chat, reply{
-			response: func(body []byte, visibleModel string) ([]byte, error) {
-				converted, _, err := anthropic.TranslateResponse(body, visibleModel)
-				return converted, err
+			response: func(body []byte, visibleModel string) ([]byte, usageCapture, error) {
+				converted, u, err := anthropic.TranslateResponse(body, visibleModel)
+				return converted, anthropicUsageCapture(u), err
 			},
-			stream: func(r io.Reader, w io.Writer, visibleModel string) error {
-				_, err := anthropic.TranslateStream(r, w, visibleModel)
-				return err
+			stream: func(r io.Reader, w io.Writer, visibleModel string) (usageCapture, error) {
+				u, err := anthropic.TranslateStream(r, w, visibleModel)
+				return anthropicUsageCapture(u), err
 			},
 		}, nil
 	},
+}
+
+func anthropicUsageCapture(u anthropic.Usage) usageCapture {
+	usage := tokenUsage{
+		PromptTokens:     u.PromptTokens,
+		CompletionTokens: u.CompletionTokens,
+	}
+	return usageCapture{
+		Usage:    usage,
+		HasUsage: u.HasUsage && usage != (tokenUsage{}),
+	}
 }
 
 var responsesTranslation = translation{
@@ -33,11 +44,14 @@ var responsesTranslation = translation{
 			return nil, reply{}, err
 		}
 		return chat, reply{
-			response: func(body []byte, visibleModel string) ([]byte, error) {
-				return responses.TranslateResponse(body, visibleModel, state)
+			response: func(body []byte, visibleModel string) ([]byte, usageCapture, error) {
+				converted, err := responses.TranslateResponse(body, visibleModel, state)
+				return converted, extractUsageAndModel(body), err
 			},
-			stream: func(r io.Reader, w io.Writer, visibleModel string) error {
-				return responses.TranslateStream(r, w, visibleModel, state)
+			stream: func(r io.Reader, w io.Writer, visibleModel string) (usageCapture, error) {
+				var scanner streamUsageScanner
+				err := responses.TranslateStream(io.TeeReader(r, usageScanningWriter{dst: io.Discard, scanner: &scanner}), w, visibleModel, state)
+				return scanner.Finish(), err
 			},
 		}, nil
 	},

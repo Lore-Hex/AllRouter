@@ -137,7 +137,9 @@ type Decision struct {
 	TRBody    []byte
 	View      RequestView
 	// LocalModel is the model id the local server receives.
-	LocalModel           string
+	LocalModel string
+	// TRModel is the model id the cloud server receives.
+	TRModel              string
 	AliasKey             string
 	BurstAllowed         bool
 	BurstSkippedUnmapped bool
@@ -166,7 +168,7 @@ func Decide(raw []byte, hasLocal, hasTrustedRouter bool, options ...Options) (De
 	opts := firstOptions(options)
 	aliasTarget, aliased := aliasFor(view, opts.Aliases)
 
-	decision := Decision{TRBody: raw, View: view}
+	decision := Decision{TRBody: raw, TRModel: view.Model, View: view}
 	if aliased {
 		decision.AliasKey = view.Model
 	}
@@ -201,17 +203,21 @@ func Decide(raw []byte, hasLocal, hasTrustedRouter bool, options ...Options) (De
 		return decision, nil
 	}
 
-	if !hasLocal && localPinned(view) {
-		return Decision{}, &ConfigError{
-			Route:   RouteLocal,
-			Code:    "no_local_upstream",
-			Message: "local upstream is not configured; request is pinned to local",
-			Type:    "api_error",
+	// Explicit local marks win over every other directive, so a local-only
+	// request never reaches the cloud even if provider.order names one.
+	if localPinned(view) {
+		if !hasLocal {
+			return Decision{}, &ConfigError{
+				Route:   RouteLocal,
+				Code:    "no_local_upstream",
+				Message: "local upstream is not configured; request is pinned to local",
+				Type:    "api_error",
+			}
 		}
+		return local(ReasonForced)
 	}
-	if !hasTrustedRouter {
-		required := requiredNonLocalProviders(view.Provider)
-		if len(required) > 0 {
+	if required := requiredNonLocalProviders(view.Provider); len(required) > 0 {
+		if !hasTrustedRouter {
 			return Decision{}, &ConfigError{
 				Route:   RouteTrustedRouter,
 				Code:    "no_trustedrouter_upstream",
@@ -219,26 +225,10 @@ func Decide(raw []byte, hasLocal, hasTrustedRouter bool, options ...Options) (De
 				Type:    "api_error",
 			}
 		}
-	}
-
-	if mentionsNonLocal(view.Provider) {
 		return trustedRouter(ReasonForced)
 	}
 	if !hasLocal {
 		return trustedRouter(ReasonPolicy)
-	}
-	if !hasTrustedRouter {
-		if localPinned(view) {
-			return local(ReasonForced)
-		}
-		return local(ReasonPolicy)
-	}
-
-	if isLocalOnly(view.Provider) {
-		return local(ReasonForced)
-	}
-	if _, ok := localModelTarget(view.Model); ok {
-		return local(ReasonForced)
 	}
 	return local(ReasonPolicy)
 }
@@ -290,11 +280,18 @@ func localForwardBody(raw []byte, view RequestView, aliasTarget string) ([]byte,
 			return nil, err
 		}
 	}
-	body, err = normalizeMaxTokens(body)
+	return body, nil
+}
+
+// PrepareChatBody applies chat-completions-only rewrites to a local request
+// body: folding max_tokens aliases and asking streamed responses for usage.
+// Other APIs (Messages, Responses, Embeddings) must not receive these fields.
+func PrepareChatBody(raw []byte, stream bool) ([]byte, error) {
+	body, err := normalizeMaxTokens(raw)
 	if err != nil {
 		return nil, err
 	}
-	if view.Stream {
+	if stream {
 		body, err = injectStreamUsage(body)
 		if err != nil {
 			return nil, err
@@ -363,6 +360,24 @@ func positiveIntToken(value []byte) (int64, bool) {
 
 func injectStreamUsage(raw []byte) ([]byte, error) {
 	payload := []byte(`{"include_usage":true}`)
+	if existing, present, err := topLevelRawValue(raw, "stream_options"); err != nil {
+		return nil, err
+	} else if present && !isJSONNull(existing) {
+		var opts map[string]json.RawMessage
+		if err := json.Unmarshal(existing, &opts); err != nil {
+			// Leave malformed non-object stream_options untouched for the server.
+			return raw, nil
+		}
+		if opts == nil {
+			opts = map[string]json.RawMessage{}
+		}
+		opts["include_usage"] = json.RawMessage("true")
+		merged, err := json.Marshal(opts)
+		if err != nil {
+			return nil, err
+		}
+		payload = merged
+	}
 	return InjectTopLevelObject(raw, "stream_options", payload)
 }
 
@@ -426,6 +441,7 @@ func applyBurstPolicy(decision *Decision, raw []byte, view RequestView, aliased 
 		return err
 	}
 	decision.TRBody = body
+	decision.TRModel = fallbackModel
 	decision.BurstAllowed = true
 	return nil
 }
@@ -461,10 +477,6 @@ func localPinned(view RequestView) bool {
 	}
 	_, ok := localModelTarget(view.Model)
 	return ok
-}
-
-func mentionsNonLocal(provider *ProviderDirective) bool {
-	return len(requiredNonLocalProviders(provider)) > 0
 }
 
 func requiredNonLocalProviders(provider *ProviderDirective) []string {

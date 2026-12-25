@@ -28,7 +28,7 @@ This puts `allrouter` in `$(go env GOPATH)/bin`; add that folder to your `PATH` 
 
 ## Local servers
 
-AllRouter looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports and uses every one it finds. To choose yourself, or to use another computer:
+AllRouter looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports and uses every one it finds. If none is running at start, it checks again every 30 seconds until one appears. To choose yourself, or to use another computer:
 
 ```bash
 allrouter -local-url http://127.0.0.1:11434 -local-url http://mac-studio.local:1234
@@ -90,7 +90,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | `-cloud=explicit` | Only requests that ask for the cloud go there |
 | `-cloud=off` | Nothing goes to the cloud |
 | `-max-cloud-spend 5` | Stop cloud requests after $5 per day (UTC). They get status 429 until midnight UTC |
-| `-local-slow-after 20s` | Move on if there is no first token after 20 seconds. Off by default |
+| `-local-slow-after 20s` | Move a stream on if there is no first token after 20 seconds. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
 
 The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. If you use another cloud service, cost is estimated from TrustedRouter's price list, and models it doesn't list count as free, so set a limit there as well.
@@ -101,7 +101,7 @@ To use another OpenAI-compatible service: `-tr-base-url https://example.com/v1 -
 
 **Verified connections.** Confidential models (such as `trustedrouter/e2e`, `trustedrouter/confidential`, `trustedrouter/verified`, `trustedrouter/trusted`, or `provider.min_privacy`) are sent only over an attested connection; pass `-verify-cloud=always` to require one for every cloud inference request. Without `-cloud-image sha256:…`, AllRouter reads the accepted gateway builds from TrustedRouter's public release page, so you trust TrustedRouter's page for which build is right, and the check then proves that this build runs in a confidential machine and that your connection ends inside it.
 
-**Backups.** With `-preset backuprouter`, or with `-backup-model` given one or more times, cloud requests carry a list of models to try in order when every provider of the first one is down. A `models` list in the request itself wins over yours. You can change the list in the dashboard while AllRouter runs; it is saved in `~/.config/allrouter/config.json`.
+**Backups.** With `-preset backuprouter` (which turns off automatic local search unless `-local-url` is given), or with `-backup-model` given one or more times, cloud requests carry a list of models to try in order when every provider of the first one is down. A `models` list in the request itself wins over yours. You can change the list in the dashboard while AllRouter runs; it is saved in `~/.config/allrouter/config.json`.
 
 ## Claude Code
 
@@ -230,7 +230,7 @@ For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that
 | `-alias` | `ALLROUTER_ALIASES` |  | Serve a cloud model with a local one, `CLOUD=LOCAL`; repeat for several |
 | `-local-max-concurrency` | `ALLROUTER_LOCAL_MAX_CONCURRENCY` | `4` | Requests each local server gets at once |
 | `-local-queue-wait` | `ALLROUTER_LOCAL_QUEUE_WAIT` | `0s` | How long to wait for a free slot |
-| `-local-slow-after` | `ALLROUTER_LOCAL_SLOW_AFTER` | `0s` | Move on without a first token by then; 0 waits |
+| `-local-slow-after` | `ALLROUTER_LOCAL_SLOW_AFTER` | `0s` | Move a stream on without a first token by then; 0 waits |
 | `-no-autodetect` | none | `false` | Don't look for local servers |
 | `-tr-api-key` | `TRUSTEDROUTER_API_KEY` |  | Your TrustedRouter key |
 | `-cloud` | `ALLROUTER_CLOUD` | `auto` | `auto`, `explicit` or `off` |
@@ -239,7 +239,7 @@ For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that
 | `-max-cloud-spend` | `ALLROUTER_MAX_CLOUD_SPEND` | `0` | Dollars per day (UTC); 0 is no limit |
 | `-burst-on-error` | `ALLROUTER_BURST_ON_ERROR` | `true` | Use the cloud when a local server fails |
 | `-burst-fallback-model` | `ALLROUTER_BURST_FALLBACK_MODEL` |  | Cloud model for local-only names |
-| `-preset` | `ALLROUTER_PRESET` |  | `backuprouter` turns on backups |
+| `-preset` | `ALLROUTER_PRESET` |  | `backuprouter` turns on backups and skips local autodetect unless `-local-url` is set |
 | `-backup-model` | `ALLROUTER_BACKUP_MODELS` |  | Next model to try in the cloud; repeat for several |
 | `-tr-base-url` | `ALLROUTER_TR_BASE_URL` | `https://api.trustedrouter.com/v1` | Cloud API address |
 | `-tr-catalog-url` | `ALLROUTER_TR_CATALOG_URL` | `https://trustedrouter.com/v1` | Where public prices come from |

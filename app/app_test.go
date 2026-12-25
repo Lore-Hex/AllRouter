@@ -2,9 +2,15 @@ package app
 
 import (
 	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/Lore-Hex/AllRouter/internal/autodetect"
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/proxy"
 )
@@ -85,5 +91,74 @@ func TestModeDisplayBackupRouter(t *testing.T) {
 	want := "preset=backuprouter, backups=moonshotai/kimi-k3,z-ai/glm-5.2"
 	if got != want {
 		t.Fatalf("modeDisplay() = %q, want %q", got, want)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestAutodetectProbeReturnsModelIDsForStartupSeed(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rec, `{"object":"list","data":[{"id":"small"},{"id":"big"}]}`)
+		resp := rec.Result()
+		resp.Request = req
+		return resp, nil
+	})}
+	res, err := autodetect.ProbeServer(context.Background(), autodetect.Probe{Name: "Ollama", URL: "http://127.0.0.1:11434"}, 0, client)
+	if err != nil {
+		t.Fatalf("ProbeServer() error = %v", err)
+	}
+	want := []string{"small", "big"}
+	if !reflect.DeepEqual(res.Models, want) {
+		t.Fatalf("Models = %v, want %v", res.Models, want)
+	}
+	seeded := startupModels([]localBannerInfo{
+		{URL: res.URL, ModelCountKnown: true, Models: res.Models},
+		{URL: "http://127.0.0.1:1234/v1", ModelCountKnown: false},
+	})
+	if len(seeded) != 1 || !reflect.DeepEqual(seeded[res.URL], want) {
+		t.Fatalf("startupModels = %#v", seeded)
+	}
+}
+
+func TestPrintBootBannerRedactsLocalCredentials(t *testing.T) {
+	var out bytes.Buffer
+	printBootBanner(&out, "v1.0.0", config.Config{}, []localBannerInfo{{
+		URL:             "http://me:secret@host:11434/v1",
+		Flavor:          "Ollama",
+		ModelCount:      2,
+		ModelCountKnown: true,
+	}}, proxy.SavingsTotals{})
+	got := out.String()
+	if strings.Contains(got, "me") || strings.Contains(got, "secret") {
+		t.Fatalf("banner leaked credentials:\n%s", got)
+	}
+	if !strings.Contains(got, "http://host:11434/v1") {
+		t.Fatalf("banner missing redacted URL:\n%s", got)
+	}
+}
+
+func TestBackupRouterPresetSkipsAutodetectWithoutLocalURL(t *testing.T) {
+	cfg, err := config.Parse(
+		[]string{"-preset", "backuprouter"},
+		func(k string) (string, bool) {
+			if k == "TRUSTEDROUTER_API_KEY" {
+				return "tr-key", true
+			}
+			return "", false
+		},
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if !cfg.NoAutodetect {
+		t.Fatal("cfg.NoAutodetect = false, want true")
+	}
+	if locals, _ := discoverLocalServers(context.Background(), &cfg, 0, false, defaultDeps()); len(locals) != 0 || cfg.HasLocal() {
+		t.Fatalf("discoverLocalServers() found %v / LocalURL=%q, want none", locals, cfg.LocalURL)
 	}
 }

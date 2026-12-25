@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/upstream"
 )
 
@@ -28,6 +29,7 @@ type Result struct {
 	Name       string
 	URL        string
 	ModelCount int
+	Models     []string
 }
 
 // DefaultProbes returns local server candidates in startup preference order.
@@ -103,6 +105,12 @@ func CanonicalLoopback(baseURL string) string {
 	return baseURL
 }
 
+// modelEntry is what is used of one entry in a server's model list.
+type modelEntry struct {
+	ID      string `json:"id"`
+	OwnedBy string `json:"owned_by"`
+}
+
 // ProbeServer performs one GET /v1/models probe.
 func ProbeServer(ctx context.Context, probe Probe, timeout time.Duration, client *http.Client) (Result, error) {
 	if timeout <= 0 {
@@ -128,24 +136,31 @@ func ProbeServer(ctx context.Context, probe Probe, timeout time.Duration, client
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return Result{}, fmt.Errorf("%s returned %s", baseURL, resp.Status)
+		return Result{}, fmt.Errorf("%s returned %s", config.DisplayURL(baseURL), resp.Status)
 	}
 	var payload struct {
-		Data []json.RawMessage `json:"data"`
+		Data []modelEntry `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return Result{}, err
+	}
+	models := make([]string, 0, len(payload.Data))
+	for _, entry := range payload.Data {
+		if entry.ID != "" {
+			models = append(models, entry.ID)
+		}
 	}
 	return Result{
 		Name:       detectFlavor(probe.Name, baseURL, resp.Header, payload.Data),
 		URL:        baseURL,
 		ModelCount: len(payload.Data),
+		Models:     models,
 	}, nil
 }
 
 // detectFlavor keeps an explicit flavor, otherwise checks response hints
 // (for servers on non-default ports) before falling back to port guesses.
-func detectFlavor(name, baseURL string, header http.Header, data []json.RawMessage) string {
+func detectFlavor(name, baseURL string, header http.Header, models []modelEntry) string {
 	trimmed := strings.TrimSpace(name)
 	if trimmed != "" && trimmed != "OpenAI-compatible" {
 		return trimmed
@@ -153,14 +168,8 @@ func detectFlavor(name, baseURL string, header http.Header, data []json.RawMessa
 	if strings.Contains(strings.ToLower(header.Get("Server")), "llama.cpp") {
 		return "llama.cpp"
 	}
-	for _, raw := range data {
-		var item struct {
-			OwnedBy string `json:"owned_by"`
-		}
-		if json.Unmarshal(raw, &item) != nil {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(item.OwnedBy)) {
+	for _, model := range models {
+		switch strings.ToLower(strings.TrimSpace(model.OwnedBy)) {
 		case "llamacpp":
 			return "llama.cpp"
 		case "vllm":

@@ -22,10 +22,6 @@ import (
 	"github.com/Lore-Hex/AllRouter/internal/proxy"
 )
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func fakeJSONResp(req *http.Request, status int, body string, headers map[string]string) *http.Response {
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Content-Type", "application/json")

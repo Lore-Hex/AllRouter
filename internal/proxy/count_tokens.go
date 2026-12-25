@@ -43,7 +43,8 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]int64{"input_tokens": tokens})
 	}
 
-	decision, err := policy.Decide(raw, s.pool != nil, s.tr != nil, policy.Options{
+	pool := s.localPool()
+	decision, err := policy.Decide(raw, pool != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
 	})
@@ -62,8 +63,8 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		decision.Reason = policy.ReasonPolicy
 	}
 
-	if decision.Route == policy.RouteLocal && s.pool != nil {
-		if tokens, ok := s.tryLocalCountTokens(r.Context(), r.Header, decision); ok {
+	if decision.Route == policy.RouteLocal && pool != nil {
+		if tokens, ok := s.tryLocalCountTokens(r.Context(), r.Header, decision, pool); ok {
 			reply(policy.RouteLocal, decision.Reason, tokens)
 			return
 		}
@@ -74,13 +75,13 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 // tryLocalCountTokens asks a local server's own /messages/count_tokens without
 // acquiring a concurrency slot. Backends that lack the endpoint are remembered
 // via markMissing so later calls estimate immediately.
-func (s *Server) tryLocalCountTokens(ctx context.Context, header http.Header, decision policy.Decision) (int64, bool) {
+func (s *Server) tryLocalCountTokens(ctx context.Context, header http.Header, decision policy.Decision, pool *localPool) (int64, bool) {
 	nativeBody, _, err := anthropic.Prepare(decision.LocalBody)
 	if err != nil {
 		return 0, false
 	}
 
-	for _, backend := range s.countTokensCandidates(decision.LocalModel) {
+	for _, backend := range countTokensCandidates(pool, decision.LocalModel) {
 		reqCtx, cancel := context.WithTimeout(ctx, localModelsTimeout)
 		resp, err := backend.upstream.Post(reqCtx, countTokensLocalPath, nativeBody, header)
 		if err != nil {
@@ -115,18 +116,23 @@ func (s *Server) tryLocalCountTokens(ctx context.Context, header http.Header, de
 	return 0, false
 }
 
-func (s *Server) countTokensCandidates(model string) []*localBackend {
-	s.pool.mu.Lock()
-	defer s.pool.mu.Unlock()
-	now := s.pool.now()
-	candidates := s.pool.candidatesLocked(model, nil)
-	out := make([]*localBackend, 0, len(candidates))
-	for _, backend := range candidates {
-		if !now.Before(backend.openUntil) && backend.speaks(endpointCountTokens) {
-			out = append(out, backend)
+func countTokensCandidates(pool *localPool, model string) []*localBackend {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	now := pool.now()
+	var preferred, fallback []*localBackend
+	for _, backend := range pool.backends {
+		if !backend.speaks(endpointCountTokens) {
+			continue
+		}
+		switch pool.rankLocked(backend, model, now) {
+		case rankHealthyHasModel:
+			preferred = append(preferred, backend)
+		case rankHealthyUnknown:
+			fallback = append(fallback, backend)
 		}
 	}
-	return out
+	return append(preferred, fallback...)
 }
 
 type tokenEstimator struct {

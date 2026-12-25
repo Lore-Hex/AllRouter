@@ -137,14 +137,14 @@ func doctorCheckLocals(ctx context.Context, cfg config.Config, deps runtimeDeps,
 	checks := make([]doctorCheck, 0, len(servers))
 	reachable := 0
 	for _, srv := range servers {
-		name := fmt.Sprintf("local (%s)", srv.Flavor)
+		name, address := fmt.Sprintf("local (%s)", srv.Flavor), config.DisplayURL(srv.URL)
 		if !srv.ModelCountKnown {
-			msg := fmt.Sprintf("%s unreachable (%s)", srv.URL, cleanErrorText(srv.probeErr.Error(), secrets...))
-			checks = append(checks, fail(name, msg, localStartFix(srv.Flavor, srv.URL)))
+			msg := fmt.Sprintf("%s unreachable (%s)", address, cleanErrorText(srv.probeErr.Error(), secrets...))
+			checks = append(checks, fail(name, msg, localStartFix(srv.Flavor, address)))
 			continue
 		}
 		reachable++
-		checks = append(checks, ok(name, fmt.Sprintf("%s reachable (%d models)", srv.URL, srv.ModelCount)))
+		checks = append(checks, ok(name, fmt.Sprintf("%s reachable (%d models)", address, srv.ModelCount)))
 	}
 	return checks, discovered, reachable
 }

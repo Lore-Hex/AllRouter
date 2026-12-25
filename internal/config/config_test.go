@@ -167,6 +167,33 @@ func TestBackupRouterPreset(t *testing.T) {
 	if got, want := strings.Join(cfg.BackupModels, ","), "moonshotai/kimi-k3.1-pro,z-ai/glm-5.4,trustedrouter/auto"; got != want {
 		t.Fatalf("backup models = %q, want %q", got, want)
 	}
+	if !cfg.NoAutodetect {
+		t.Fatal("backuprouter preset without -local-url should disable autodetect")
+	}
+
+	withLocalFlag, err := Parse(
+		[]string{"-preset", "backuprouter", "-local-url", "http://127.0.0.1:11434"},
+		envLookup(map[string]string{envTRAPIKey: "tr-key"}),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse(with local flag) error = %v", err)
+	}
+	if withLocalFlag.NoAutodetect {
+		t.Fatal("backuprouter preset with -local-url should keep autodetect enabled")
+	}
+
+	withLocalEnv, err := Parse(
+		[]string{"-preset", "backuprouter"},
+		envLookup(map[string]string{envTRAPIKey: "tr-key", envLocalURL: "http://127.0.0.1:11434"}),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse(with local env) error = %v", err)
+	}
+	if withLocalEnv.NoAutodetect {
+		t.Fatal("backuprouter preset with ALLROUTER_LOCAL_URL should keep autodetect enabled")
+	}
 
 	custom, err := Parse(
 		[]string{
@@ -301,9 +328,15 @@ func TestParseAliases(t *testing.T) {
 			wantErr: "duplicate alias",
 		},
 		{
-			name:    "duplicate env and flag key",
+			name: "flag overrides env alias while keeping other env aliases",
+			env:  map[string]string{envLocalURL: "http://local", envAliases: "gpt-4o=llama3,other=mistral"},
+			args: []string{"-alias", "gpt-4o=qwen"},
+			want: map[string]string{"gpt-4o": "qwen", "other": "mistral"},
+		},
+		{
+			name:    "duplicate flag key still errors when overriding env",
 			env:     map[string]string{envLocalURL: "http://local", envAliases: "gpt-4o=llama3"},
-			args:    []string{"-alias", "gpt-4o=qwen"},
+			args:    []string{"-alias", "gpt-4o=qwen", "-alias", "GPT-4o=other"},
 			wantErr: "duplicate alias",
 		},
 	}

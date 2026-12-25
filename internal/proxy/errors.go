@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/Lore-Hex/AllRouter/internal/policy"
 )
@@ -13,7 +14,16 @@ type errorWriter func(w http.ResponseWriter, route policy.Route, reason policy.R
 // errorsFor picks the error shape for an endpoint. Anthropic clients cannot
 // read OpenAI errors, so /v1/messages must never answer with one.
 func errorsFor(endpoint endpointFamily) errorWriter {
-	if endpoint == endpointMessages {
+	if endpoint == endpointMessages || endpoint == endpointCountTokens {
+		return writeAnthropicProxyError
+	}
+	return writeRoutedError
+}
+
+// errorsForPath picks the error shape by URL path before auth checks run, so a
+// refused token on /v1/messages still answers in Anthropic's error shape.
+func errorsForPath(path string) errorWriter {
+	if path == messagesPath || strings.HasPrefix(path, messagesPath+"/") {
 		return writeAnthropicProxyError
 	}
 	return writeRoutedError
@@ -51,23 +61,16 @@ func anthropicErrorType(status int) string {
 	}
 }
 
-// anthropicErrorBody rewrites an OpenAI-shaped upstream error so Anthropic
-// clients can read it. Bodies already in Anthropic's shape are left alone.
+// anthropicErrorBody rewrites an OpenAI-shaped or plain-text upstream error so
+// Anthropic clients can read it. Bodies already in Anthropic's shape are left
+// alone.
 func anthropicErrorBody(status int, body []byte) []byte {
-	var payload struct {
-		Type  string          `json:"type"`
-		Error json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.Type == "error" {
+	if isValidAnthropicError(body) {
 		return body
-	}
-	message, ok := jsonErrorMessage(body)
-	if !ok && json.Unmarshal(payload.Error, &message) != nil {
-		message = http.StatusText(status)
 	}
 	rewritten, err := json.Marshal(map[string]any{
 		"type":  "error",
-		"error": map[string]any{"type": anthropicErrorType(status), "message": message},
+		"error": map[string]any{"type": anthropicErrorType(status), "message": extractUpstreamErrorMessage(body, status)},
 	})
 	if err != nil {
 		return body

@@ -119,6 +119,7 @@ type Config struct {
 	PrintVersion         bool
 	InsecureNoAuth       bool
 	backupModelsExplicit bool
+	configFileExplicit   bool
 }
 
 // HasLocal reports whether local upstream routing is configured.
@@ -189,13 +190,13 @@ func ParseWithOptions(args []string, lookupEnv func(string) (string, bool), outp
 	fs.StringVar(&cfg.TRCatalogURL, "tr-catalog-url", cfg.TRCatalogURL, "TrustedRouter public catalog base URL")
 	fs.IntVar(&cfg.LocalMaxConcurrency, "local-max-concurrency", cfg.LocalMaxConcurrency, "requests each local server handles at once")
 	fs.DurationVar(&cfg.LocalQueueWait, "local-queue-wait", cfg.LocalQueueWait, "how long to wait for a local slot before bursting")
-	fs.DurationVar(&cfg.LocalSlowAfter, "local-slow-after", cfg.LocalSlowAfter, "move to the cloud when a local server has not produced its first byte within this duration; 0 disables")
+	fs.DurationVar(&cfg.LocalSlowAfter, "local-slow-after", cfg.LocalSlowAfter, "move a streamed request to the cloud when a local server has not produced its first byte within this duration; 0 disables")
 	fs.BoolVar(&cfg.BurstOnError, "burst-on-error", cfg.BurstOnError, "burst to TrustedRouter on local connect error/timeout/429/5xx/404-model")
 	fs.StringVar(&cfg.BurstFallbackModel, "burst-fallback-model", cfg.BurstFallbackModel, "TrustedRouter model to use when bursting an unmapped local-native model")
 	fs.Var(presetValue{value: &cfg.Preset}, "preset", "routing preset: backuprouter")
 	fs.Var(&modelListValue{values: &cfg.BackupModels, explicit: &cfg.backupModelsExplicit}, "backup-model", "TrustedRouter fallback model after the requested model; repeatable")
 	fs.StringVar(&cfg.Token, "token", cfg.Token, "bearer token clients must send; required to listen beyond this computer")
-	fs.Var(aliasMapValue{values: cfg.Aliases}, "alias", "serve a cloud model id with a local model, CLOUD-ID=LOCAL-MODEL; a trailing * matches any ending; repeatable")
+	fs.Var(&aliasMapValue{values: cfg.Aliases}, "alias", "serve a cloud model id with a local model, CLOUD-ID=LOCAL-MODEL; a trailing * matches any ending; repeatable")
 	fs.StringVar(&cfg.SavingsReference, "savings-reference", cfg.SavingsReference, "TrustedRouter model id used as the counterfactual savings price when no alias/request price applies")
 	fs.StringVar(&cfg.StateFile, "state-file", cfg.StateFile, "state file path; empty disables persistence")
 	fs.StringVar(&cfg.ConfigFile, "config-file", cfg.ConfigFile, "runtime config file path; empty disables UI persistence")
@@ -212,9 +213,14 @@ func ParseWithOptions(args []string, lookupEnv func(string) (string, bool), outp
 	if err := fs.Parse(args); err != nil {
 		return Config{}, nil, err
 	}
-	if cfg.Preset == PresetBackupRouter && !cfg.backupModelsExplicit {
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config-file" {
+			cfg.configFileExplicit = true
+		}
+	})
+	if !cfg.backupModelsExplicit {
 		models, found, err := LoadRuntimeConfig(cfg.ConfigFile)
-		if err != nil {
+		if err != nil && (cfg.configFileExplicit || !errors.Is(err, os.ErrPermission)) {
 			return Config{}, nil, fmt.Errorf("-config-file: %w", err)
 		}
 		if found {
@@ -262,42 +268,42 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	if value, ok := lookupEnv(envLocalMaxConcurrency); ok {
 		parsed, err := strconv.Atoi(strings.TrimSpace(value))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envLocalMaxConcurrency, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envLocalMaxConcurrency), err)
 		}
 		cfg.LocalMaxConcurrency = parsed
 	}
 	if value, ok := lookupEnv(envLocalQueueWait); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envLocalQueueWait, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envLocalQueueWait), err)
 		}
 		cfg.LocalQueueWait = parsed
 	}
 	if value, ok := lookupEnv(envLocalSlowAfter); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envLocalSlowAfter, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envLocalSlowAfter), err)
 		}
 		cfg.LocalSlowAfter = parsed
 	}
 	if value, ok := lookupEnv(envSSEBatchWindow); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envSSEBatchWindow, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envSSEBatchWindow), err)
 		}
 		cfg.SSEBatchWindow = parsed
 	}
 	if value, ok := lookupEnv(envSSEBatchMaxBytes); ok {
 		parsed, err := strconv.Atoi(strings.TrimSpace(value))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envSSEBatchMaxBytes, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envSSEBatchMaxBytes), err)
 		}
 		cfg.SSEBatchMaxBytes = parsed
 	}
 	if value, ok := lookupEnv(envBurstOnError); ok {
 		parsed, err := strconv.ParseBool(strings.TrimSpace(value))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envBurstOnError, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envBurstOnError), err)
 		}
 		cfg.BurstOnError = parsed
 	}
@@ -306,14 +312,14 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	}
 	if value, ok := lookupEnv(envPreset); ok {
 		if err := parsePreset(value, &cfg.Preset); err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envPreset, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envPreset), err)
 		}
 	}
 	if value, ok := lookupEnv(envBackupModels); ok {
 		if strings.TrimSpace(value) != "" {
 			models, err := parseModelList(value)
 			if err != nil {
-				return Config{}, fmt.Errorf("%s: %w", envBackupModels, err)
+				return Config{}, fmt.Errorf("%s: %w", brand.Env(envBackupModels), err)
 			}
 			cfg.BackupModels = models
 			cfg.backupModelsExplicit = true
@@ -324,7 +330,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	}
 	if value, ok := lookupEnv(envAliases); ok {
 		if err := parseAliasList(value, cfg.Aliases); err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envAliases, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envAliases), err)
 		}
 	}
 	if value, ok := lookupEnv(envSavingsReference); ok {
@@ -335,10 +341,11 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	}
 	if value, ok := lookupEnv(envConfigFile); ok {
 		cfg.ConfigFile = value
+		cfg.configFileExplicit = true
 	}
 	if value, ok := lookupEnv(envCloud); ok {
 		if err := enumFlag(&cfg.Cloud, "-cloud must be one of auto, explicit, off", CloudAuto, CloudExplicit, CloudOff).Set(value); err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envCloud, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envCloud), err)
 		}
 	}
 	if value, ok := lookupEnv(envVerifyCloud); ok {
@@ -354,7 +361,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	if value, ok := lookupEnv(envMaxCloudSpend); ok {
 		parsed, err := parseUSDMicro(value)
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envMaxCloudSpend, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envMaxCloudSpend), err)
 		}
 		cfg.MaxCloudSpendMicro = parsed
 	}
@@ -451,9 +458,52 @@ func defaultConfigFile(lookupEnv func(string) (string, bool)) string {
 	return ""
 }
 
+// DisplayURL returns raw without any user or password so addresses shown in
+// logs, the start banner, /stats, and -help never expose credentials.
+func DisplayURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	hasScheme := strings.Contains(trimmed, "://")
+	candidate := trimmed
+	if !hasScheme {
+		candidate = "http://" + trimmed
+	}
+	if parsed, err := url.Parse(candidate); err == nil {
+		parsed.User = nil
+		out := parsed.String()
+		if !hasScheme {
+			return strings.TrimPrefix(out, "http://")
+		}
+		return out
+	}
+	return stripRawUserInfo(trimmed)
+}
+
+func stripRawUserInfo(raw string) string {
+	start := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		start = i + 3
+	}
+	end := len(raw)
+	if i := strings.IndexAny(raw[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	if at := strings.LastIndexByte(raw[start:end], '@'); at >= 0 {
+		return raw[:start] + raw[start+at+1:]
+	}
+	return raw
+}
+
 func applyPreset(cfg *Config) {
-	if cfg.Preset == PresetBackupRouter && len(cfg.BackupModels) == 0 {
-		cfg.BackupModels = append([]string(nil), defaultBackupModels...)
+	if cfg.Preset == PresetBackupRouter {
+		if len(cfg.BackupModels) == 0 {
+			cfg.BackupModels = append([]string(nil), defaultBackupModels...)
+		}
+		if !cfg.HasLocal() {
+			cfg.NoAutodetect = true
+		}
 	}
 }
 
@@ -597,10 +647,11 @@ func NormalizeBackupModels(models []string) ([]string, error) {
 
 type aliasMapValue struct {
 	values map[string]string
+	seen   map[string]bool
 }
 
-func (v aliasMapValue) String() string {
-	if len(v.values) == 0 {
+func (v *aliasMapValue) String() string {
+	if v == nil || len(v.values) == 0 {
 		return ""
 	}
 	keys := make([]string, 0, len(v.values))
@@ -615,14 +666,18 @@ func (v aliasMapValue) String() string {
 	return strings.Join(parts, ",")
 }
 
-func (v aliasMapValue) Set(value string) error {
+func (v *aliasMapValue) Set(value string) error {
 	from, to, err := parseAliasPair(value)
 	if err != nil {
 		return err
 	}
-	if _, ok := v.values[from]; ok {
+	if v.seen == nil {
+		v.seen = map[string]bool{}
+	}
+	if v.seen[from] {
 		return fmt.Errorf("duplicate alias %q", from)
 	}
+	v.seen[from] = true
 	v.values[from] = to
 	return nil
 }
@@ -631,7 +686,7 @@ func parseAliasList(value string, aliases map[string]string) error {
 	if strings.TrimSpace(value) == "" {
 		return nil
 	}
-	parser := aliasMapValue{values: aliases}
+	parser := &aliasMapValue{values: aliases}
 	for _, part := range strings.Split(value, ",") {
 		if err := parser.Set(part); err != nil {
 			return err

@@ -136,6 +136,7 @@ type localBannerInfo struct {
 	Flavor          string
 	ModelCount      int
 	ModelCountKnown bool
+	Models          []string
 	Autodetected    bool
 	rawURL          string
 	probeErr        error
@@ -188,6 +189,14 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 		return err
 	}
 	defer srv.stop()
+	srv.handler.SeedLocalModels(startupModels(locals))
+	if !cfg.HasLocal() && !cfg.NoAutodetect {
+		watchCtx, stopWatching := context.WithCancel(context.Background())
+		defer stopWatching()
+		go srv.handler.WatchLocalServers(watchCtx, func(ctx context.Context) []autodetect.Result {
+			return autodetect.DetectAll(ctx, autodetect.DefaultProbes(deps.lookupEnv), 0, deps.httpClient)
+		})
+	}
 	printBootBanner(deps.stderr, version, cfg, locals, srv.handler.SavingsTotals())
 
 	sigCh := make(chan os.Signal, 1)
@@ -433,7 +442,7 @@ func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout 
 			urls = append(urls, res.URL)
 			servers = append(servers, localBannerInfo{
 				URL: res.URL, Flavor: res.Name, ModelCount: res.ModelCount,
-				ModelCountKnown: true, Autodetected: true,
+				ModelCountKnown: true, Models: res.Models, Autodetected: true,
 			})
 		}
 		cfg.LocalURL = strings.Join(urls, ",")
@@ -458,6 +467,7 @@ func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout 
 				}
 				srv.URL, srv.Flavor = res.URL, res.Name
 				srv.ModelCount, srv.ModelCountKnown = res.ModelCount, true
+				srv.Models = res.Models
 			}
 			if !inspectModels {
 				return
@@ -511,6 +521,16 @@ func modelInfoRichness(m localinfo.Model) int {
 	return score
 }
 
+func startupModels(locals []localBannerInfo) map[string][]string {
+	modelsByURL := make(map[string][]string, len(locals))
+	for _, local := range locals {
+		if local.ModelCountKnown {
+			modelsByURL[local.URL] = local.Models
+		}
+	}
+	return modelsByURL
+}
+
 func configuredLocalInfo(rawURL string) localBannerInfo {
 	u := strings.TrimSpace(rawURL)
 	if normalized, err := autodetect.NormalizeBase(rawURL); err == nil {
@@ -534,7 +554,7 @@ func printBootBanner(w io.Writer, version string, cfg config.Config, locals []lo
 		} else if cfg.NoAutodetect {
 			models = "not checked"
 		}
-		fmt.Fprintf(w, "local: %s %s at %s (%s)\n", source, local.Flavor, local.URL, models)
+		fmt.Fprintf(w, "local: %s %s at %s (%s)\n", source, local.Flavor, config.DisplayURL(local.URL), models)
 	}
 	fmt.Fprintf(w, "cloud: %s\n", cloudDisplay(cfg))
 	if mode := modeDisplay(cfg); mode != "" {
@@ -572,7 +592,7 @@ func cloudDisplay(cfg config.Config) string {
 	if parsed, err := url.Parse(cfg.TRBaseURL); err == nil && parsed.Host != "" {
 		return parsed.Host
 	}
-	return strings.TrimSpace(cfg.TRBaseURL)
+	return config.DisplayURL(cfg.TRBaseURL)
 }
 
 func modeDisplay(cfg config.Config) string {

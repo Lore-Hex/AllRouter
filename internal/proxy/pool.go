@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/upstream"
 )
 
@@ -14,6 +16,9 @@ const (
 	breakerBaseDelay = 2 * time.Second
 	breakerMaxDelay  = 30 * time.Second
 	localModelsTTL   = 30 * time.Second
+	// localModelsMinAge keeps repeated requests for an unknown model from
+	// asking every server for its list each time.
+	localModelsMinAge = 2 * time.Second
 )
 
 type localSlotResult int
@@ -25,6 +30,8 @@ const (
 	// localSlotDown means every usable local server recently refused
 	// connections, so waiting for one is pointless.
 	localSlotDown
+	// localSlotNoModel means every local server is known not to have the model.
+	localSlotNoModel
 )
 
 // localBackend is one local OpenAI-compatible server with its own capacity.
@@ -39,8 +46,41 @@ type localBackend struct {
 	openUntil   time.Time
 	models      map[string]struct{}
 	modelsAt    time.Time
-	refreshing  bool
+	refreshed   chan struct{} // not nil while a refresh runs; closed when it ends
 	modelsKnown bool
+}
+
+// hasModel reports whether b lists model, treating an untagged name and the
+// same name with ":latest" as equal (Ollama lists "llama3:latest" while
+// clients ask for "llama3").
+func (b *localBackend) hasModel(model string) bool {
+	if _, ok := b.models[model]; ok {
+		return true
+	}
+	if model == "" {
+		return false
+	}
+	if base, ok := strings.CutSuffix(model, ":latest"); ok && base != "" {
+		if i := strings.LastIndexByte(base, '/'); !strings.ContainsRune(base[i+1:], ':') {
+			_, ok = b.models[base]
+			return ok
+		}
+		return false
+	}
+	if i := strings.LastIndexByte(model, '/'); !strings.ContainsRune(model[i+1:], ':') {
+		_, ok := b.models[model+":latest"]
+		return ok
+	}
+	return false
+}
+
+func (b *localBackend) setModelsLocked(ids []string, at time.Time) {
+	b.models = make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		b.models[id] = struct{}{}
+	}
+	b.modelsAt = at
+	b.modelsKnown = true
 }
 
 // localPool spreads requests over local servers. It prefers a server that is
@@ -48,6 +88,8 @@ type localBackend struct {
 type localPool struct {
 	mu       sync.Mutex
 	backends []*localBackend
+	// next is the round-robin cursor used to break ties among equal servers.
+	next int
 	// changed is closed and replaced whenever a slot frees up, waking waiters.
 	changed chan struct{}
 	now     func() time.Time
@@ -91,7 +133,7 @@ func (p *localPool) acquire(ctx context.Context, model string, wait time.Duratio
 		}
 		changed := p.changed
 		p.mu.Unlock()
-		if backend != nil || result == localSlotDown || wait <= 0 {
+		if backend != nil || result == localSlotDown || result == localSlotNoModel || wait <= 0 {
 			return backend, result
 		}
 		select {
@@ -104,59 +146,104 @@ func (p *localPool) acquire(ctx context.Context, model string, wait time.Duratio
 	}
 }
 
+type backendRank int
+
+// Ranks are ordered so every healthy server beats every resting one.
+const (
+	rankHealthyHasModel backendRank = iota
+	rankHealthyUnknown
+	rankRestingHasModel
+	rankRestingUnknown
+	rankExcluded
+)
+
+func (p *localPool) rankLocked(backend *localBackend, model string, now time.Time) backendRank {
+	var rank backendRank
+	switch {
+	case len(p.backends) == 1 || model == "" || (backend.modelsKnown && backend.hasModel(model)):
+		rank = rankHealthyHasModel
+	case !backend.modelsKnown:
+		rank = rankHealthyUnknown
+	default:
+		return rankExcluded
+	}
+	if now.Before(backend.openUntil) {
+		return rank + rankRestingHasModel
+	}
+	return rank
+}
+
 func (p *localPool) pickLocked(model string, skip map[*localBackend]bool, ignoreBreaker bool) (*localBackend, localSlotResult) {
+	n := len(p.backends)
+	if n == 0 {
+		return nil, localSlotDown
+	}
 	now := p.now()
-	var (
-		best   *localBackend
-		usable bool
-	)
-	for _, backend := range p.candidatesLocked(model, skip) {
-		if !ignoreBreaker && now.Before(backend.openUntil) {
+	start := p.next % n
+	bestSeen, bestRank := rankExcluded, rankExcluded
+	var best *localBackend
+	bestIdx := -1
+	sawEligible := false
+
+	for off := 0; off < n; off++ {
+		i := (start + off) % n
+		b := p.backends[i]
+		if skip[b] {
 			continue
 		}
-		usable = true
-		if backend.inFlight >= backend.capacity {
+		rank := p.rankLocked(b, model, now)
+		if rank == rankExcluded {
 			continue
 		}
-		if best == nil || backend.inFlight*best.capacity < best.inFlight*backend.capacity {
-			best = backend
+		sawEligible = true
+		if rank >= rankRestingHasModel && !ignoreBreaker {
+			continue
+		}
+		if rank < bestSeen {
+			bestSeen = rank
+		}
+		if b.inFlight < b.capacity && (best == nil || rank < bestRank ||
+			(rank == bestRank && b.inFlight*best.capacity < best.inFlight*b.capacity)) {
+			best, bestRank, bestIdx = b, rank, i
 		}
 	}
-	switch {
-	case best != nil:
+	// A resting server is taken only when no healthy one was seen.
+	if best != nil && (bestRank < rankRestingHasModel || bestSeen >= rankRestingHasModel) {
+		p.next = (bestIdx + 1) % n
 		return best, localSlotAcquired
-	case usable:
+	}
+	if bestSeen < rankExcluded {
 		return nil, localSlotFull
-	default:
-		return nil, localSlotDown
+	}
+	if !sawEligible && len(skip) == 0 {
+		return nil, localSlotNoModel
+	}
+	return nil, localSlotDown
+}
+
+// SeedLocalModels records model lists already fetched at startup so the first
+// request can pick the right server without waiting for a background refresh.
+func (s *Server) SeedLocalModels(modelsByURL map[string][]string) {
+	if pool := s.localPool(); pool != nil && len(modelsByURL) > 0 {
+		pool.seedModels(modelsByURL)
 	}
 }
 
-// candidatesLocked narrows the pool to servers that list the model. When none
-// is known to have it, servers whose list is unknown are used, and failing
-// that all of them, so a stale list never hides a model that is really there.
-func (p *localPool) candidatesLocked(model string, skip map[*localBackend]bool) []*localBackend {
-	var listed, unknown, all []*localBackend
-	for _, backend := range p.backends {
-		if skip[backend] {
-			continue
+func (p *localPool) seedModels(modelsByURL map[string][]string) {
+	normalized := make(map[string][]string, len(modelsByURL))
+	for rawURL, ids := range modelsByURL {
+		if norm, err := upstream.NormalizeOpenAIBase(rawURL); err == nil {
+			rawURL = norm
 		}
-		all = append(all, backend)
-		if !backend.modelsKnown {
-			unknown = append(unknown, backend)
-		} else if _, ok := backend.models[model]; ok {
-			listed = append(listed, backend)
-		}
+		normalized[rawURL] = ids
 	}
-	switch {
-	case len(p.backends) == 1 || model == "":
-		return all
-	case len(listed) > 0:
-		return listed
-	case len(unknown) > 0:
-		return unknown
-	default:
-		return all
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	for _, backend := range p.backends {
+		if ids, ok := normalized[backend.upstream.BaseURL()]; ok {
+			backend.setModelsLocked(ids, now)
+		}
 	}
 }
 
@@ -177,57 +264,77 @@ func (p *localPool) connected(backend *localBackend) {
 	backend.openUntil = time.Time{}
 	p.mu.Unlock()
 	if recovered {
-		logf("local: %s is reachable again", backend.upstream.BaseURL())
+		logf("local: %s is reachable again", config.DisplayURL(backend.upstream.BaseURL()))
 	}
 }
 
 func (p *localPool) connectFailed(backend *localBackend) {
 	p.mu.Lock()
+	now := p.now()
+	// Concurrent failures during one outage share a single pause step.
+	if now.Before(backend.openUntil) {
+		p.mu.Unlock()
+		return
+	}
 	delay := breakerMaxDelay
 	if backend.failures < 4 {
 		delay = min(breakerBaseDelay<<backend.failures, breakerMaxDelay)
 	}
 	first := backend.failures == 0
 	backend.failures++
-	backend.openUntil = p.now().Add(delay)
+	backend.openUntil = now.Add(delay)
 	p.mu.Unlock()
 	if first {
-		logf("local: %s refused a connection; preferring other routes until it answers", backend.upstream.BaseURL())
+		logf("local: %s refused a connection; preferring other routes until it answers", config.DisplayURL(backend.upstream.BaseURL()))
 	}
 }
 
-// refreshModels updates the model lists that steer requests between several
-// servers. Stale lists refresh in the background; a single server needs none.
-func (p *localPool) refreshModels(fetch func(context.Context, *upstream.Local) ([]string, error)) {
+// refreshModels updates, in the background, the model lists older than maxAge
+// that steer requests between several servers; a single server needs none. The
+// returned function waits for the updates that are running.
+func (p *localPool) refreshModels(maxAge time.Duration, fetch func(context.Context, *upstream.Local) ([]string, error)) (wait func(context.Context)) {
 	if len(p.backends) < 2 {
-		return
+		return func(context.Context) {}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
+	var running []<-chan struct{}
 	for _, backend := range p.backends {
-		if backend.refreshing || (!backend.modelsAt.IsZero() && now.Sub(backend.modelsAt) < localModelsTTL) {
+		if backend.refreshed != nil {
+			running = append(running, backend.refreshed)
 			continue
 		}
-		backend.refreshing = true
+		if !backend.modelsAt.IsZero() && now.Sub(backend.modelsAt) < maxAge {
+			continue
+		}
+		refreshed := make(chan struct{})
+		backend.refreshed = refreshed
+		running = append(running, refreshed)
 		go func() {
+			defer close(refreshed)
 			ctx, cancel := context.WithTimeout(context.Background(), localModelsTimeout)
 			defer cancel()
 			ids, err := fetch(ctx, backend.upstream)
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			backend.refreshing = false
-			backend.modelsAt = p.now()
+			backend.refreshed = nil
 			if err != nil {
+				backend.modelsAt = p.now()
 				backend.modelsKnown = false
 				return
 			}
-			backend.models = make(map[string]struct{}, len(ids))
-			for _, id := range ids {
-				backend.models[id] = struct{}{}
-			}
-			backend.modelsKnown = true
+			backend.setModelsLocked(ids, p.now())
 		}()
+	}
+	return func(ctx context.Context) {
+		for _, refreshed := range running {
+			select {
+			case <-refreshed:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }
 
@@ -244,7 +351,7 @@ func (p *localPool) snapshot() []localServerStatus {
 	out := make([]localServerStatus, 0, len(p.backends))
 	for _, backend := range p.backends {
 		out = append(out, localServerStatus{
-			URL:       backend.upstream.BaseURL(),
+			URL:       config.DisplayURL(backend.upstream.BaseURL()),
 			InFlight:  backend.inFlight,
 			Capacity:  backend.capacity,
 			Reachable: backend.failures == 0,

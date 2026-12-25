@@ -64,6 +64,7 @@ type SavingsTotals struct {
 // Server is the AllRouter HTTP proxy.
 type Server struct {
 	cfg            config.Config
+	poolMu         sync.RWMutex
 	pool           *localPool
 	tr             *upstream.TrustedRouter
 	stats          *stats
@@ -93,7 +94,7 @@ func New(cfg config.Config) (*Server, error) {
 		for _, url := range cfg.LocalURLs() {
 			local, err := upstream.NewLocal(url)
 			if err != nil {
-				return nil, fmt.Errorf("local upstream %q: %w", url, err)
+				return nil, fmt.Errorf("local upstream %q: %w", config.DisplayURL(url), err)
 			}
 			locals = append(locals, local)
 		}
@@ -159,8 +160,9 @@ func (s *Server) WarmPricingCatalog() {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	writeErr := errorsForPath(r.URL.Path)
 	if reason := s.refusedWithoutToken(r); reason != "" {
-		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusForbidden, "token_required", reason, "authentication_error")
+		writeErr(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusForbidden, "token_required", reason, "authentication_error")
 		return
 	}
 	if s.savings != nil {
@@ -196,6 +198,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/") {
+		if s.applyCORS(w, r) {
+			return
+		}
 		if !s.authorized(w, r) {
 			return
 		}
@@ -217,7 +222,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleModels(w, r)
 	default:
 		if strings.HasPrefix(r.URL.Path, "/v1/") {
-			writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusNotFound, "not_found", "endpoint not found", "invalid_request_error")
+			writeErr(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusNotFound, "not_found", "endpoint not found", "invalid_request_error")
 			return
 		}
 		writeError(w, http.StatusNotFound, "not_found", "endpoint not found", "invalid_request_error")
@@ -231,7 +236,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
-		"local":         s.pool != nil,
+		"local":         s.localPool() != nil,
 		"trustedrouter": s.tr != nil,
 		"preset":        s.cfg.Preset,
 		"backup_models": s.currentBackupModels(),
@@ -250,9 +255,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.cloud != nil {
 		payload["cloud_mode"] = string(s.cloud.EffectiveMode())
 	}
-	if s.pool != nil {
-		payload["local_capacity"] = s.pool.capacity()
-		payload["local_servers"] = s.pool.snapshot()
+	if pool := s.localPool(); pool != nil {
+		payload["local_capacity"] = pool.capacity()
+		payload["local_servers"] = pool.snapshot()
 	} else {
 		payload["local_capacity"] = 0
 	}
@@ -274,8 +279,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.handleLocalCapable(w, r, localEndpoint{
 		family: endpointChatCompletions,
 		trPath: trChatPath,
-		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, error) {
-			return backend.upstream.Chat(ctx, body, header)
+		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
+			resp, err := backend.upstream.Chat(ctx, body, header)
+			return resp, nil, err
 		},
 		respond: s.respondLocal(endpointChatCompletions),
 	})
@@ -293,8 +299,9 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	s.handleLocalCapable(w, r, localEndpoint{
 		family: endpointEmbeddings,
 		trPath: trEmbeddingsPath,
-		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, error) {
-			return backend.upstream.Embeddings(ctx, body, header)
+		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
+			resp, err := backend.upstream.Embeddings(ctx, body, header)
+			return resp, nil, err
 		},
 		respond: s.respondLocal(endpointEmbeddings),
 	})
@@ -312,7 +319,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusBadRequest, err.Error(), "invalid_request_error")
 		return
 	}
-	decision, err := policy.Decide(raw, s.pool != nil, s.tr != nil, policy.Options{
+	decision, err := policy.Decide(raw, s.localPool() != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
 	})
@@ -328,6 +335,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if messagesShouldUseCloudPassthrough(decision) {
 		decision.Route = policy.RouteTrustedRouter
 		decision.Reason = policy.ReasonPolicy
+		// Restore the original request so -burst-fallback-model never replaces
+		// a bare Claude model sent straight to the cloud.
+		decision.TRBody = raw
+		decision.TRModel = decision.View.Model
 	}
 	if decision.Route == policy.RouteTrustedRouter && s.tr == nil {
 		writeAnthropicRoutedError(w, policy.RouteTrustedRouter, decision.Reason, http.StatusNotImplemented, "/v1/messages requires TrustedRouter for unmapped Claude model ids; use -alias or local/<model> for the local path", "invalid_request_error")
@@ -381,7 +392,7 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 		return
 	}
-	decision, err := policy.Decide(raw, s.pool != nil, s.tr != nil, policy.Options{
+	decision, err := policy.Decide(raw, s.localPool() != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
 	})
@@ -416,9 +427,9 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 	}
 }
 
-func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision) {
-	return func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision) {
-		s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, family, decision)
+func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision, func() usageCapture) {
+	return func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision, serverUsage func() usageCapture) {
+		s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, family, decision, serverUsage)
 	}
 }
 
@@ -463,13 +474,17 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		// A 404 about the model is the caller's to fix; any other 404 means the
 		// upstream has no such endpoint.
 		body, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		if err != nil || decision.View.Model == "" || !bodyMentionsModelNotFound(body, decision.View.Model) {
+		cloudModel := decision.TRModel
+		if cloudModel == "" {
+			cloudModel = decision.View.Model
+		}
+		if err != nil || cloudModel == "" || !bodyMentionsModelNotFound(body, cloudModel) {
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
 			return
 		}
 		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(body), resp.Body), Closer: resp.Body}
 	}
-	s.serveUpstreamResponse(w, r, resp, policy.RouteTrustedRouter, reason, requestStream, endpoint, decision)
+	s.serveUpstreamResponse(w, r, resp, policy.RouteTrustedRouter, reason, requestStream, endpoint, decision, nil)
 }
 
 func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, explicit bool, writeErr errorWriter) bool {
@@ -526,8 +541,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			merged = append(merged, models...)
 		}
 	}
-	if s.pool != nil {
-		merged = append(merged, s.localModels(r.Context())...)
+	if pool := s.localPool(); pool != nil {
+		merged = append(merged, s.localModels(r.Context(), pool)...)
 	}
 	merged = append(merged, aliasModels(s.cfg.Aliases)...)
 
@@ -542,8 +557,15 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) localPool() *localPool {
+	s.poolMu.RLock()
+	pool := s.pool
+	s.poolMu.RUnlock()
+	return pool
+}
+
 func (s *Server) defaultRoute() policy.Route {
-	if s.pool != nil {
+	if s.localPool() != nil {
 		return policy.RouteLocal
 	}
 	return policy.RouteTrustedRouter
@@ -609,12 +631,6 @@ func (s *Server) logSavingsSummary() {
 	logf("savings: served %.0f%% locally, saved $%s (ref: %s), cloud spend $%s", s.stats.localShare()*100, formatUSDLog(saved), ref, formatUSDLog(cloudSpend))
 }
 
-func (s *Server) countSkippedUnmapped(decision policy.Decision) {
-	if decision.BurstSkippedUnmapped {
-		s.stats.burstsSkippedUnmapped.Add(1)
-	}
-}
-
 func (s *Server) cloudBudgetExhausted() bool {
 	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
 		return false
@@ -658,7 +674,7 @@ func modelCandidates(model string) []string {
 	return []string{model}
 }
 
-func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, route policy.Route, reason policy.Reason, requestStream bool, endpoint endpointFamily, decision policy.Decision) {
+func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, route policy.Route, reason policy.Reason, requestStream bool, endpoint endpointFamily, decision policy.Decision, serverUsage func() usageCapture) {
 	s.stats.countEndpointRoute(endpoint, route)
 	if route == policy.RouteTrustedRouter && resp.Header.Get(brand.Header("Cloud-Verified")) == "true" {
 		s.stats.cloudVerified.Add(1)
@@ -668,8 +684,13 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 
 	// An error to a streaming request is still a plain JSON body.
 	streaming := isEventStream(resp.Header) || requestStream && resp.StatusCode < 400
-	if !streaming && isJSONResponse(resp.Header) {
-		body, err := io.ReadAll(resp.Body)
+	isMessagesErr := endpoint == endpointMessages && resp.StatusCode >= 400
+	if !streaming && (isJSONResponse(resp.Header) || isMessagesErr) {
+		src := io.Reader(resp.Body)
+		if isMessagesErr {
+			src = io.LimitReader(resp.Body, maxLocalErrorBodyBytes)
+		}
+		body, err := io.ReadAll(src)
 		if err != nil {
 			w.Header().Del("Content-Length")
 			w.Header().Del("Content-Encoding")
@@ -679,14 +700,20 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 		capture := usageCapture{}
 		record := savingsRecord{}
 		if shouldCaptureUsage(resp) {
-			capture = extractUsageAndModel(body)
+			if serverUsage != nil {
+				capture = serverUsage()
+			} else {
+				capture = extractUsageAndModel(body)
+			}
 			record = s.recordResponseUsage(r.Context(), route, decision, capture, false)
 		}
 		if route == policy.RouteTrustedRouter {
 			s.logCloudCompletion(reason, decision, capture, record)
 		}
-		if endpoint == endpointMessages && resp.StatusCode >= 400 {
+		if isMessagesErr {
 			body = anthropicErrorBody(resp.StatusCode, body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Del("Content-Encoding")
 		}
 		if len(bytes.TrimSpace(body)) > 0 {
 			injected, err := injectRouteBlock(body, route, reason)
@@ -706,7 +733,7 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 
 	w.Header().Del("Content-Length")
 	var scanner *streamUsageScanner
-	if shouldCaptureUsage(resp) {
+	if shouldCaptureUsage(resp) && serverUsage == nil {
 		scanner = &streamUsageScanner{}
 	}
 	// Coalescing applies only to OpenAI chat.completions SSE; the shape check in
@@ -719,9 +746,14 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 	streamBody(w, resp, scanner, batchWindow, s.cfg.SSEBatchMaxBytes)
 	capture := usageCapture{}
 	record := savingsRecord{}
-	if scanner != nil {
-		capture = scanner.Finish()
-		record = s.recordResponseUsage(r.Context(), route, decision, capture, true)
+	if shouldCaptureUsage(resp) {
+		if serverUsage != nil {
+			capture = serverUsage()
+			record = s.recordResponseUsage(r.Context(), route, decision, capture, true)
+		} else if scanner != nil {
+			capture = scanner.Finish()
+			record = s.recordResponseUsage(r.Context(), route, decision, capture, true)
+		}
 	}
 	if route == policy.RouteTrustedRouter {
 		s.logCloudCompletion(reason, decision, capture, record)
@@ -886,6 +918,64 @@ func localHostName(hostport string) bool {
 	return strings.HasSuffix(host, ".localhost") || ip != nil && ip.IsLoopback()
 }
 
+// applyCORS adds CORS headers for cross-origin browser requests on /v1/ when a
+// token is configured, and answers preflight OPTIONS requests with 204.
+func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.Token == "" {
+		return false
+	}
+	origin, ok := validCORSOrigin(r.Header.Get("Origin"))
+	if !ok {
+		return false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	addHeaderToken(w.Header(), "Vary", "Origin")
+	w.Header().Set("Access-Control-Expose-Headers", corsExposeHeaders())
+	if r.Method != http.MethodOptions {
+		return false
+	}
+	addHeaderToken(w.Header(), "Vary", "Access-Control-Request-Headers")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	// Every SDK adds headers of its own, and the request itself still needs the
+	// token, so allow what the browser asks for.
+	w.Header().Set("Access-Control-Allow-Headers", strings.Join(r.Header.Values("Access-Control-Request-Headers"), ", "))
+	w.Header().Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+func validCORSOrigin(raw string) (string, bool) {
+	origin := strings.TrimSpace(raw)
+	if origin == "" || strings.EqualFold(origin, "null") {
+		return "", false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	return origin, true
+}
+
+func corsExposeHeaders() string {
+	return strings.Join([]string{
+		brand.Header("Route"),
+		brand.Header("Reason"),
+		brand.Header("Saved-USD"),
+	}, ", ")
+}
+
+func addHeaderToken(h http.Header, key, token string) {
+	for _, existing := range h.Values(key) {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add(key, token)
+}
+
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
 	if s.cfg.Token == "" {
 		return true
@@ -895,7 +985,7 @@ func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
 	if bearerOK|apiKeyOK == 1 {
 		return true
 	}
-	writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token or x-api-key", "authentication_error")
+	errorsForPath(r.URL.Path)(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token or x-api-key", "authentication_error")
 	return false
 }
 
@@ -937,6 +1027,16 @@ func copyResponseHeaders(dst, src http.Header) {
 		if shouldDropResponseHeader(key, dynamicHopByHop) {
 			continue
 		}
+		if strings.EqualFold(key, "vary") {
+			for _, value := range values {
+				for _, part := range strings.Split(value, ",") {
+					if token := strings.TrimSpace(part); token != "" {
+						addHeaderToken(dst, key, token)
+					}
+				}
+			}
+			continue
+		}
 		dst.Del(key)
 		for _, value := range values {
 			dst.Add(key, value)
@@ -947,6 +1047,9 @@ func copyResponseHeaders(dst, src http.Header) {
 func shouldDropResponseHeader(key string, dynamicHopByHop map[string]struct{}) bool {
 	lower := strings.ToLower(key)
 	if _, ok := dynamicHopByHop[lower]; ok {
+		return true
+	}
+	if strings.HasPrefix(lower, "access-control-") {
 		return true
 	}
 	switch lower {
@@ -971,19 +1074,6 @@ func connectionHeaderTokens(header http.Header) map[string]struct{} {
 	return out
 }
 
-func drainAndClose(body io.ReadCloser) {
-	_, _ = io.Copy(io.Discard, body)
-	_ = body.Close()
-}
-
-func closeBurstResponseBody(resp *http.Response) {
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		drainAndClose(resp.Body)
-		return
-	}
-	_ = resp.Body.Close()
-}
-
 type localFirstByteAttempt struct {
 	mu   sync.Mutex
 	resp *http.Response
@@ -993,12 +1083,13 @@ type localFirstByteAttempt struct {
 
 type localFirstByteResult struct {
 	resp             *http.Response
+	serverUsage      func() usageCapture
 	slow             bool
 	err              error
 	errAfterResponse bool
 }
 
-func startLocalFirstByteAttempt(ctx context.Context, post func(context.Context) (*http.Response, error)) *localFirstByteAttempt {
+func startLocalFirstByteAttempt(ctx context.Context, post func(context.Context) (*http.Response, func() usageCapture, error)) *localFirstByteAttempt {
 	attempt := &localFirstByteAttempt{
 		done: make(chan localFirstByteResult, 1),
 	}
@@ -1008,8 +1099,8 @@ func startLocalFirstByteAttempt(ctx context.Context, post func(context.Context) 
 	return attempt
 }
 
-func (a *localFirstByteAttempt) localResponseWithFirstByte(ctx context.Context, post func(context.Context) (*http.Response, error)) localFirstByteResult {
-	resp, err := post(ctx)
+func (a *localFirstByteAttempt) localResponseWithFirstByte(ctx context.Context, post func(context.Context) (*http.Response, func() usageCapture, error)) localFirstByteResult {
+	resp, serverUsage, err := post(ctx)
 	if err != nil {
 		return localFirstByteResult{err: err}
 	}
@@ -1022,7 +1113,7 @@ func (a *localFirstByteAttempt) localResponseWithFirstByte(ctx context.Context, 
 		return localFirstByteResult{resp: resp, err: err, errAfterResponse: true}
 	}
 	resp.Body = bodyWithFirstByte
-	return localFirstByteResult{resp: resp}
+	return localFirstByteResult{resp: resp, serverUsage: serverUsage}
 }
 
 func (a *localFirstByteAttempt) setResp(resp *http.Response) {
@@ -1453,10 +1544,10 @@ func (s *Server) catalogModelsURL() string {
 // localModels lists every local server's models, each both bare and with the
 // "local/" prefix that pins a request to local. An unreachable server is
 // skipped rather than failing the whole list.
-func (s *Server) localModels(ctx context.Context) []map[string]any {
-	perServer := make([][]map[string]any, len(s.pool.backends))
+func (s *Server) localModels(ctx context.Context, pool *localPool) []map[string]any {
+	perServer := make([][]map[string]any, len(pool.backends))
 	var wg sync.WaitGroup
-	for i, backend := range s.pool.backends {
+	for i, backend := range pool.backends {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
