@@ -86,9 +86,16 @@ func (s *Server) tryLocalCountTokens(ctx context.Context, header http.Header, de
 		reqCtx, cancel := context.WithTimeout(ctx, localModelsTimeout)
 		resp, err := backend.upstream.Post(reqCtx, countTokensLocalPath, nativeBody, header)
 		if err != nil {
+			if reqCtx.Err() == nil {
+				pool.connectFailed(backend)
+			}
 			cancel()
+			if ctx.Err() != nil {
+				return 0, false
+			}
 			continue
 		}
+		pool.connected(backend)
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
 		_ = resp.Body.Close()
 		cancel()

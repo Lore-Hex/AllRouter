@@ -650,20 +650,25 @@ func TestForwardedHeadersSanitizedEndToEnd(t *testing.T) {
 	headers := http.Header{
 		"Authorization":             {"Bearer inbound"},
 		"Cookie":                    {"session=secret"},
+		"Origin":                    {"https://app.example"},
+		"Referer":                   {"https://app.example/chat"},
+		"Sec-Fetch-Dest":            {"empty"},
+		"Sec-Fetch-Mode":            {"cors"},
+		"Sec-Fetch-Site":            {"cross-site"},
 		"X-Api-Key":                 {"secret"},
 		"X-TrustedRouter-Workspace": {"smuggled"},
 	}
 
 	t.Run("local", func(t *testing.T) {
 		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			for _, key := range []string{"Authorization", "Cookie", "X-Api-Key", "X-TrustedRouter-Workspace"} {
+			for _, key := range []string{"Authorization", "Cookie", "Origin", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "X-Api-Key", "X-TrustedRouter-Workspace"} {
 				if got := r.Header.Get(key); got != "" {
-					t.Fatalf("%s reached local: %q", key, got)
+					t.Errorf("%s reached local: %q", key, got)
 				}
 			}
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "local"})
 		})
-		proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
+		proxy := newProxyWithHandlers(t, config.Config{Token: "inbound", BurstOnError: true}, local, nil)
 		resp, body := postChatWithHeaders(t, proxy, `{"model":"llama3","messages":[]}`, headers)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
@@ -673,16 +678,16 @@ func TestForwardedHeadersSanitizedEndToEnd(t *testing.T) {
 	t.Run("trustedrouter", func(t *testing.T) {
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if got := r.Header.Get("Authorization"); got != "Bearer tr-key" {
-				t.Fatalf("Authorization = %q, want SDK bearer", got)
+				t.Errorf("Authorization = %q, want SDK bearer", got)
 			}
-			for _, key := range []string{"Cookie", "X-Api-Key", "X-TrustedRouter-Workspace"} {
+			for _, key := range []string{"Cookie", "Origin", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "X-Api-Key", "X-TrustedRouter-Workspace"} {
 				if got := r.Header.Get(key); got != "" {
-					t.Fatalf("%s reached trustedrouter: %q", key, got)
+					t.Errorf("%s reached trustedrouter: %q", key, got)
 				}
 			}
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 		})
-		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true}, nil, tr)
+		proxy := newProxyWithHandlers(t, config.Config{Token: "inbound", TRAPIKey: "tr-key", BurstOnError: true}, nil, tr)
 		resp, body := postChatWithHeaders(t, proxy, `{"model":"trustedrouter/auto","provider":{"order":["anthropic"]},"messages":[]}`, headers)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)

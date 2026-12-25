@@ -68,6 +68,9 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 	if rawBaseURL == "" {
 		return "", fmt.Errorf("local base URL is empty")
 	}
+	if !strings.Contains(rawBaseURL, "://") {
+		rawBaseURL = "http://" + rawBaseURL
+	}
 	parsed, err := url.Parse(rawBaseURL)
 	if err != nil {
 		return "", err
@@ -354,13 +357,13 @@ func sanitizedExtraHeaders(src http.Header) map[string]string {
 
 func shouldDropForwardHeader(key string, dynamicHopByHop map[string]struct{}) bool {
 	lower := strings.ToLower(key)
-	if _, ok := dynamicHopByHop[lower]; ok || strings.HasPrefix(lower, "x-trustedrouter-") {
+	if _, ok := dynamicHopByHop[lower]; ok || strings.HasPrefix(lower, "x-trustedrouter-") || strings.HasPrefix(lower, "sec-fetch-") {
 		return true
 	}
 	switch lower {
 	case "accept-encoding", "authorization", "connection", "content-length", "cookie", "host",
-		"keep-alive", "proxy-authenticate", "proxy-authorization", "set-cookie", "te",
-		"trailer", "transfer-encoding", "upgrade", "x-api-key":
+		"keep-alive", "origin", "proxy-authenticate", "proxy-authorization", "referer",
+		"set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "x-api-key":
 		return true
 	default:
 		return false

@@ -27,22 +27,23 @@ import (
 )
 
 const (
-	chatCompletionsPath  = "/v1/chat/completions"
-	embeddingsPath       = "/v1/embeddings"
-	messagesPath         = "/v1/messages"
-	responsesPath        = "/v1/responses"
-	modelsPath           = "/v1/models"
-	catalogModelsPath    = "/models"
-	trChatPath           = "/chat/completions"
-	trEmbeddingsPath     = "/embeddings"
-	trMessagesPath       = "/messages"
-	trResponsesPath      = "/responses"
-	maxInboundBodyBytes  = 32 << 20
-	maxUpstreamJSONBytes = 64 << 20
-	max404SniffBytes     = 64 << 10
-	catalogTimeout       = 5 * time.Second
-	localModelsTimeout   = 5 * time.Second
-	closeDrainTimeout    = 2 * time.Second
+	chatCompletionsPath   = "/v1/chat/completions"
+	embeddingsPath        = "/v1/embeddings"
+	messagesPath          = "/v1/messages"
+	responsesPath         = "/v1/responses"
+	modelsPath            = "/v1/models"
+	catalogModelsPath     = "/models"
+	trChatPath            = "/chat/completions"
+	trEmbeddingsPath      = "/embeddings"
+	trMessagesPath        = "/messages"
+	trResponsesPath       = "/responses"
+	maxInboundBodyBytes   = 32 << 20
+	maxUpstreamJSONBytes  = 64 << 20
+	max404SniffBytes      = 64 << 10
+	catalogTimeout        = 5 * time.Second
+	localModelsTimeout    = 5 * time.Second
+	closeDrainTimeout     = 2 * time.Second
+	localErrorBodyTimeout = 2 * time.Second
 )
 
 type endpointFamily string
@@ -65,27 +66,29 @@ type SavingsTotals struct {
 
 // Server is the AllRouter HTTP proxy.
 type Server struct {
-	cfg             config.Config
-	poolMu          sync.RWMutex
-	pool            *localPool
-	tr              *upstream.TrustedRouter
-	stats           *stats
-	models          modelsCache
-	priceCatalog    modelsCache
-	catalog         *http.Client
-	catalogTimeout  time.Duration
-	savings         *savingsMeter
-	pricer          asyncPricer
-	cloud           *cloudControl
-	runtime         runtimeSettings
-	warmRetryDelay  time.Duration
-	logStop         chan struct{}
-	logDone         chan struct{}
-	inFlightMu      sync.Mutex
-	closing         bool
-	inFlight        sync.WaitGroup
-	newDrainContext func() (context.Context, context.CancelFunc)
-	closeOnce       sync.Once
+	cfg            config.Config
+	poolMu         sync.RWMutex
+	pool           *localPool
+	tr             *upstream.TrustedRouter
+	stats          *stats
+	models         modelsCache
+	priceCatalog   modelsCache
+	catalog        *http.Client
+	catalogTimeout time.Duration
+	// errorBodyTimeout bounds the wait for the rest of a failed local answer.
+	errorBodyTimeout time.Duration
+	savings          *savingsMeter
+	pricer           asyncPricer
+	cloud            *cloudControl
+	runtime          runtimeSettings
+	warmRetryDelay   time.Duration
+	logStop          chan struct{}
+	logDone          chan struct{}
+	inFlightMu       sync.Mutex
+	closing          bool
+	inFlight         sync.WaitGroup
+	newDrainContext  func() (context.Context, context.CancelFunc)
+	closeOnce        sync.Once
 }
 
 // New builds a configured proxy server.
@@ -126,16 +129,17 @@ func New(cfg config.Config) (*Server, error) {
 	}
 
 	server := &Server{
-		cfg:            cfg,
-		pool:           pool,
-		tr:             tr,
-		stats:          newStats(),
-		catalog:        &http.Client{Timeout: catalogTimeout},
-		savings:        newSavingsMeter(cfg.StateFile),
-		cloud:          newCloudControl(cfg.Cloud),
-		warmRetryDelay: 2 * time.Second,
-		logStop:        make(chan struct{}),
-		logDone:        make(chan struct{}),
+		cfg:              cfg,
+		pool:             pool,
+		tr:               tr,
+		stats:            newStats(),
+		catalog:          &http.Client{Timeout: catalogTimeout},
+		errorBodyTimeout: localErrorBodyTimeout,
+		savings:          newSavingsMeter(cfg.StateFile),
+		cloud:            newCloudControl(cfg.Cloud),
+		warmRetryDelay:   2 * time.Second,
+		logStop:          make(chan struct{}),
+		logDone:          make(chan struct{}),
 	}
 	server.logSavingsSummary()
 	go server.savingsLogLoop()
@@ -432,9 +436,13 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 		return
 	}
+	var fallback string
+	if endpointSupportsModelFallback(endpoint.family) {
+		fallback = s.cfg.BurstFallbackModel
+	}
 	decision, err := policy.Decide(raw, s.localPool() != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
-		BurstFallbackModel: s.cfg.BurstFallbackModel,
+		BurstFallbackModel: fallback,
 		CloudHasModel:      s.cloudKnowsModel,
 	})
 	if err != nil {
@@ -485,28 +493,48 @@ type answerMeta struct {
 }
 
 func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision) {
+	s.tryTrustedRouter(w, r, path, body, requestStream, reason, endpoint, decision, false, nil)
+}
+
+// tryTrustedRouter sends a request to the cloud. When bursting is true and the
+// cloud ends without an HTTP answer, it logs once, writes nothing, and returns
+// false so the caller keeps the local side's answer. abandon, if non-nil, gives
+// up an in-flight slow local attempt once the cloud has answered or the client
+// has gone away.
+func (s *Server) tryTrustedRouter(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision, bursting bool, abandon func()) (answered bool) {
+	if abandon == nil {
+		abandon = func() {}
+	}
+	abandon = sync.OnceFunc(abandon)
+	defer func() {
+		if answered {
+			abandon()
+		}
+	}()
 	writeErr := errorsFor(endpoint)
-	if s.writeCloudModeBlockIfNeeded(w, reason, writeErr) {
-		return
-	}
-	if s.writeCloudBudgetBlockIfNeeded(w, reason, writeErr) {
-		return
-	}
-	if s.tr == nil {
-		w.Header().Set("Retry-After", "1")
-		writeErr(w, policy.RouteLocal, reason, http.StatusTooManyRequests, "local_overloaded", "TrustedRouter is not configured", "rate_limit_error")
-		return
+	if !bursting {
+		if s.writeCloudModeBlockIfNeeded(w, reason, writeErr) {
+			return true
+		}
+		if s.writeCloudBudgetBlockIfNeeded(w, reason, writeErr) {
+			return true
+		}
+		if s.tr == nil {
+			w.Header().Set("Retry-After", "1")
+			writeErr(w, policy.RouteLocal, reason, http.StatusTooManyRequests, "local_overloaded", "TrustedRouter is not configured", "rate_limit_error")
+			return true
+		}
 	}
 	cloudBody, err := policy.NormalizeCloudProvider(body)
 	if err != nil {
 		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-		return
+		return true
 	}
 	if endpointSupportsModelFallback(endpoint) {
 		cloudBody, err = policy.AddFallbackModels(cloudBody, s.currentBackupModels())
 		if err != nil {
 			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-			return
+			return true
 		}
 	}
 	stripUsageEvent := false
@@ -515,22 +543,34 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		cloudBody, stripUsageEvent, err = policy.AskForStreamUsage(cloudBody)
 		if err != nil {
 			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-			return
+			return true
 		}
 	}
 	cloudModel := requestModel(cloudBody, decision.View.Model)
 	resp, err := s.tr.RawPost(r.Context(), path, cloudBody, r.Header)
 	if err != nil {
+		if r.Context().Err() != nil && !requestStream {
+			// The cloud finishes and charges for a request the client gave up.
+			s.finishEstimatedCloud(reason, endpoint, decision, cloudModel, cloudBody)
+		}
+		if bursting {
+			if r.Context().Err() != nil {
+				return true
+			}
+			logf("cloud: unreachable during %s: %s", reason, localErrorMessage(err))
+			return false
+		}
 		if passthroughEndpointNotFound(endpoint, err) {
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
-			return
-		}
-		if !requestStream && r.Context().Err() != nil {
-			s.finishEstimatedCloud(reason, endpoint, decision, cloudModel, cloudBody)
+			return true
 		}
 		status, message := trustedRouterError(err)
 		writeErr(w, policy.RouteTrustedRouter, reason, status, "trustedrouter_upstream_error", message, "api_error")
-		return
+		return true
+	}
+	abandon()
+	if bursting {
+		s.stats.countBurst(reason)
 	}
 	defer resp.Body.Close()
 	if endpointMayBeMissing(endpoint) && resp.StatusCode == http.StatusNotFound {
@@ -538,7 +578,7 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		// upstream has no such endpoint. Count any reported cloud usage before
 		// replacing the 404 with a 501.
 		sniffed, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		if err != nil || cloudModel == "" || !bodyMentionsModelNotFound(sniffed, cloudModel) {
+		if err != nil || !bodyMentionsModelNotFound(sniffed, cloudModel) {
 			if capture := extractUsageAndModel(sniffed); capture.HasUsage {
 				s.finishUsage(usageOutcome{
 					route:         policy.RouteTrustedRouter,
@@ -549,7 +589,7 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 				}, nil)
 			}
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
-			return
+			return true
 		}
 		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(sniffed), resp.Body), Closer: resp.Body}
 	}
@@ -558,6 +598,7 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		cloudModel:      cloudModel,
 		stripUsageEvent: stripUsageEvent,
 	})
+	return true
 }
 
 func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, writeErr errorWriter) bool {
@@ -765,7 +806,23 @@ func (s *Server) now() time.Time {
 	return time.Now()
 }
 
+func hasModelNotFoundCode(body []byte) bool {
+	var payload struct {
+		Error struct {
+			Code any `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	code, _ := payload.Error.Code.(string)
+	return strings.EqualFold(strings.TrimSpace(code), "model_not_found")
+}
+
 func bodyMentionsModelNotFound(body []byte, model string) bool {
+	if hasModelNotFoundCode(body) {
+		return true
+	}
 	if message, ok := jsonErrorMessage(body); ok {
 		return containsModelCandidate(message, model, 0)
 	}

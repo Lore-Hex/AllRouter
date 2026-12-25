@@ -439,7 +439,11 @@ func applyBurstPolicy(decision *Decision, raw []byte, view RequestView, aliased 
 		decision.BurstSkippedUnmapped = true
 		return nil
 	}
-	body, err := ReplaceTopLevelString(raw, "model", fallbackModel)
+	encoded, err := json.Marshal(fallbackModel)
+	if err != nil {
+		return err
+	}
+	body, err := InjectTopLevelObject(raw, "model", encoded)
 	if err != nil {
 		return err
 	}

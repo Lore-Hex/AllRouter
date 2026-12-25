@@ -2,12 +2,15 @@ package autodetect
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
 
 func TestDetectFound(t *testing.T) {
@@ -125,6 +128,78 @@ func TestProbeServerDetectsFlavorOnCustomPort(t *testing.T) {
 	}
 }
 
+func TestDetectSkipsOwnProxyHeaderButProbeServerAllowsIt(t *testing.T) {
+	bigList := func(models, padding int) string {
+		var b strings.Builder
+		b.WriteString(`{"data":[`)
+		for i := range models {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `{"id":"vendor/model-%d","description":%q}`, i, strings.Repeat("x", padding))
+		}
+		b.WriteString(`]}`)
+		return b.String()
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"empty list (-cloud=off)", http.StatusOK, `{"data":[]}`},
+		{"short list", http.StatusOK, bigList(50, 100)},
+		{"large catalog list (2.3 MB)", http.StatusOK, bigList(1019, 2250)},
+		{"error status", http.StatusUnauthorized, `{"error":{"message":"no"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := probeClient(map[string]probeResponse{
+				"127.0.0.1:8080": {
+					status: tc.status,
+					body:   tc.body,
+					header: http.Header{brand.Header("Proxy"): {brand.Active().Slug}},
+				},
+			})
+			probes := []Probe{{Name: "llama.cpp", URL: "127.0.0.1:8080"}}
+			if found := DetectAll(context.Background(), probes, 50*time.Millisecond, client); len(found) != 0 {
+				t.Fatalf("DetectAll() = %#v, want proxy skipped", found)
+			}
+			if res, ok := Detect(context.Background(), probes, 50*time.Millisecond, client); ok {
+				t.Fatalf("Detect() = %#v, true; want proxy skipped", res)
+			}
+		})
+	}
+
+	t.Run("explicit ProbeServer still works for an address carrying our header", func(t *testing.T) {
+		client := probeClient(map[string]probeResponse{
+			"gpu-box:8383": {
+				status: http.StatusOK,
+				body:   `{"data":[{"id":"qwen3"}]}`,
+				header: http.Header{brand.Header("Proxy"): {brand.Active().Slug}},
+			},
+		})
+		res, err := ProbeServer(context.Background(), Probe{URL: "gpu-box:8383"}, 50*time.Millisecond, client)
+		if err != nil || res.ModelCount != 1 {
+			t.Fatalf("ProbeServer() = %#v, %v; want explicit address accepted", res, err)
+		}
+	})
+
+	t.Run("BurstyRouter skips its own brand header", func(t *testing.T) {
+		brand.Use(brand.BurstyRouter)
+		t.Cleanup(func() { brand.Use(brand.AllRouter) })
+		client := probeClient(map[string]probeResponse{
+			"127.0.0.1:8080": {
+				status: http.StatusOK,
+				body:   `{"data":[{"id":"m"}]}`,
+				header: http.Header{"X-Bursty-Proxy": {"burstyrouter"}},
+			},
+		})
+		if found := DetectAll(context.Background(), []Probe{{Name: "llama.cpp", URL: "127.0.0.1:8080"}}, 50*time.Millisecond, client); len(found) != 0 {
+			t.Fatalf("BurstyRouter DetectAll() = %#v, want skipped", found)
+		}
+	})
+}
+
 func TestDefaultProbesOllamaHostDefaultPort(t *testing.T) {
 	t.Parallel()
 
@@ -229,6 +304,7 @@ type probeResponse struct {
 	delay  time.Duration
 	status int
 	body   string
+	header http.Header
 }
 
 func probeClient(responses map[string]probeResponse) *http.Client {
@@ -240,7 +316,7 @@ type probeTransport map[string]probeResponse
 func (t probeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	response, ok := t[req.URL.Host]
 	if !ok || req.URL.Path != "/v1/models" {
-		return responseFromRecorder(req, http.StatusNotFound, `{"error":"missing"}`), nil
+		return responseFromRecorder(req, http.StatusNotFound, `{"error":"missing"}`, nil), nil
 	}
 	if response.delay > 0 {
 		select {
@@ -252,11 +328,16 @@ func (t probeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
-	return responseFromRecorder(req, response.status, response.body), nil
+	return responseFromRecorder(req, response.status, response.body, response.header), nil
 }
 
-func responseFromRecorder(req *http.Request, status int, body string) *http.Response {
+func responseFromRecorder(req *http.Request, status int, body string, header http.Header) *http.Response {
 	recorder := httptest.NewRecorder()
+	for k, vals := range header {
+		for _, v := range vals {
+			recorder.Header().Add(k, v)
+		}
+	}
 	recorder.Header().Set("Content-Type", "application/json")
 	recorder.WriteHeader(status)
 	_, _ = io.Copy(recorder, strings.NewReader(body))

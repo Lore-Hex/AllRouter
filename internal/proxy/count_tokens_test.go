@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
@@ -143,6 +144,59 @@ func TestCountTokensAliasedModelNotFoundDoesNotMarkEndpointMissing(t *testing.T)
 	if server.paths() != "/messages/count_tokens /messages/count_tokens" {
 		t.Fatalf("asked %q, want both requests to reach count_tokens", server.paths())
 	}
+
+	// LM Studio's error.code == "model_not_found" without naming the model also
+	// must not mark count_tokens missing.
+	server.answers[countTokensPath] = answer(404, jsonType, `{"error":{"message":"No models loaded.","code":"model_not_found"}}`)
+	resp, body = postJSON(t, proxy, countTokensPath, reqBody, "")
+	if resp.StatusCode != http.StatusOK || !proxy.pool.backends[0].speaks(endpointCountTokens) {
+		t.Fatalf("model_not_found code marked endpoint missing: status=%d speaks=%v body=%s", resp.StatusCode, proxy.pool.backends[0].speaks(endpointCountTokens), body)
+	}
+}
+
+func TestCountTokensConnectFailureOpensBreakerButTimeoutDoesNot(t *testing.T) {
+	t.Run("switched-off server is skipped after first connection error", func(t *testing.T) {
+		p := newProxyWithHandlers(t, config.Config{}, jsonHandler(200, okChat, nil), nil)
+		dead := &refusingTransport{}
+		pool := withPool(t, p, 4, handlerTransport{handler: http.NotFoundHandler()}, dead)
+		now := time.Unix(1_000, 0)
+		pool.now = func() time.Time { return now }
+		pool.setModels(0, "m")
+		pool.backends[1].modelsAt = now // its model list could not be read
+		for range 5 {
+			resp, body := postJSON(t, p, countTokensPath, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+			}
+		}
+		if got := dead.dials.Load(); got != 1 {
+			t.Fatalf("5 count_tokens calls dialed the switched-off server %d times, want 1", got)
+		}
+	})
+
+	t.Run("short timeout does not open breaker", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int64
+			slow := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})
+			p := newProxyWithTransports(t, config.Config{LocalURL: "http://local.test"}, slow, nil)
+			for range 2 {
+				resp, body := postJSON(t, p, countTokensPath, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, "")
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+				}
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("calls = %d, want 2 (timeout must not open breaker)", calls.Load())
+			}
+			if !p.pool.snapshot()[0].Reachable {
+				t.Fatal("timeout marked reachable server as failed")
+			}
+		})
+	})
 }
 
 func TestCountTokensCloudRouteEstimatesWithoutCallingCloud(t *testing.T) {

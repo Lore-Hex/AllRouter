@@ -771,6 +771,9 @@ func parseAliasPair(value string) (string, string, error) {
 	from, to, _ := strings.Cut(value, "=")
 	from = strings.ToLower(strings.TrimSpace(from))
 	to = strings.TrimSpace(to)
+	if len(to) >= len("local/") && strings.EqualFold(to[:len("local/")], "local/") {
+		to = strings.TrimSpace(to[len("local/"):])
+	}
 	if from == "" || to == "" {
 		return "", "", fmt.Errorf("alias %q must have non-empty from and to", value)
 	}

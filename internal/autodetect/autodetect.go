@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/upstream"
 )
@@ -79,7 +80,7 @@ func Detect(ctx context.Context, probes []Probe, timeout time.Duration, client *
 		client = http.DefaultClient
 	}
 	for _, probe := range probes {
-		result, err := ProbeServer(ctx, probe, timeout, client)
+		result, err := probeServer(ctx, probe, timeout, client, true)
 		if err == nil {
 			return result, true
 		}
@@ -96,7 +97,7 @@ func DetectAll(ctx context.Context, probes []Probe, timeout time.Duration, clien
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if result, err := ProbeServer(ctx, probe, timeout, client); err == nil {
+			if result, err := probeServer(ctx, probe, timeout, client, true); err == nil {
 				results[i] = &result
 			}
 		}()
@@ -136,6 +137,10 @@ type modelEntry struct {
 
 // ProbeServer performs one GET /v1/models probe.
 func ProbeServer(ctx context.Context, probe Probe, timeout time.Duration, client *http.Client) (Result, error) {
+	return probeServer(ctx, probe, timeout, client, false)
+}
+
+func probeServer(ctx context.Context, probe Probe, timeout time.Duration, client *http.Client, skipSelf bool) (Result, error) {
 	if timeout <= 0 {
 		timeout = DefaultProbeTimeout
 	}
@@ -157,6 +162,10 @@ func ProbeServer(ctx context.Context, probe Probe, timeout time.Duration, client
 		return Result{}, err
 	}
 	defer resp.Body.Close()
+	if skipSelf && resp.Header.Get(brand.Header("Proxy")) != "" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return Result{}, fmt.Errorf("%s is this program", config.DisplayURL(baseURL))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return Result{}, fmt.Errorf("%s returned %s", config.DisplayURL(baseURL), resp.Status)
@@ -248,12 +257,8 @@ func fallbackFlavor(name, baseURL string) string {
 
 // NormalizeBase returns an OpenAI-compatible base URL ending in /v1.
 func NormalizeBase(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return "", fmt.Errorf("probe URL is empty")
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
 	}
 	return upstream.NormalizeOpenAIBase(raw)
 }

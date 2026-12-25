@@ -292,6 +292,60 @@ func TestModelNotFound404ChecksRewrittenLocalAndCloudModels(t *testing.T) {
 	})
 }
 
+func TestModelNotFoundCodeMovesOnWithoutMarkingAPIMissing(t *testing.T) {
+	t.Parallel()
+
+	responses := map[string]struct {
+		status int
+		body   string
+	}{
+		"400 invalid identifier": {http.StatusBadRequest, `{"error":{"message":"Invalid model identifier \"openai/gpt-5\". Please specify a valid downloaded model (e.g. qwen/qwen3-8b).","type":"invalid_request_error","param":"model","code":"model_not_found"}}`},
+		"404 no models loaded":   {http.StatusNotFound, `{"error":{"message":"No models loaded. Please load a model in the developer page or use the lms load command.","type":"invalid_request_error","param":"model","code":"model_not_found"}}`},
+	}
+	endpoints := []struct {
+		name   string
+		path   string
+		family endpointFamily
+		req    string
+		okBody string
+	}{
+		{"chat", chatCompletionsPath, endpointChatCompletions, `{"model":"openai/gpt-5","messages":[{"role":"user","content":"hi"}]}`, okChat},
+		{"messages", messagesPath, endpointMessages, `{"model":"openai/gpt-5","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}`, okMessage},
+		{"responses", responsesPath, endpointResponses, `{"model":"openai/gpt-5","input":"hi"}`, `{"id":"r","object":"response","status":"completed"}`},
+	}
+	for respName, tc := range responses {
+		for _, ep := range endpoints {
+			t.Run(respName+"/"+ep.name, func(t *testing.T) {
+				t.Parallel()
+				var cloud atomic.Int64
+				server := &apiServer{answers: map[string]func(http.ResponseWriter){
+					ep.path:             answer(tc.status, jsonType, tc.body),
+					chatCompletionsPath: answer(tc.status, jsonType, tc.body),
+				}}
+				p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true}, allEndpoints{server}, jsonHandler(200, ep.okBody, &cloud))
+				resp, body := postJSON(t, p, ep.path, ep.req, "")
+				if resp.StatusCode != http.StatusOK || route(resp) != "trustedrouter/burst-error" || cloud.Load() != 1 {
+					t.Fatalf("status=%d route=%s cloud=%d body=%s", resp.StatusCode, route(resp), cloud.Load(), body)
+				}
+				if !p.pool.backends[0].speaks(ep.family) {
+					t.Fatalf("model_not_found %d mistakenly marked %s API missing", tc.status, ep.family)
+				}
+				wantPath := strings.TrimPrefix(ep.path, "/v1")
+				if server.paths() != wantPath {
+					t.Fatalf("asked %q, want only %q (must not translate on model_not_found)", server.paths(), wantPath)
+				}
+
+				// Once a model is loaded, the native endpoint is still used.
+				server.answers[ep.path] = answer(200, jsonType, ep.okBody)
+				resp, body = postJSON(t, p, ep.path, ep.req, "")
+				if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" {
+					t.Fatalf("after reload: status=%d route=%s body=%s", resp.StatusCode, route(resp), body)
+				}
+			})
+		}
+	}
+}
+
 func answerHandler(status int, contentType, body string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

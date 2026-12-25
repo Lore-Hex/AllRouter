@@ -1095,6 +1095,30 @@ func TestNonStreamedAndMissingUsageCloudRequestsEstimateSpend(t *testing.T) {
 		}
 	})
 
+	t.Run("client gives up after its request moved from a failing local server", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusInternalServerError, "application/json", io.NopCloser(strings.NewReader(`{"error":"out of memory"}`))), nil
+		})
+		cloud := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cancel()
+			return nil, r.Context().Err()
+		})
+		p := newProxyWithTransports(t, config.Config{
+			TRAPIKey: "k", BurstOnError: true, LocalURL: "http://a", Aliases: map[string]string{"openai/gpt-4o": "qwen"},
+		}, local, cloud)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p, pricedModel("openai/gpt-4o", "0.000002", "0.00001"))
+		req := httptest.NewRequest(http.MethodPost, "http://allrouter.test"+chatCompletionsPath,
+			strings.NewReader(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"`+prompt+`"}]}`)).WithContext(ctx)
+		p.ServeHTTP(httptest.NewRecorder(), req)
+		if got := p.savings.TodayCloudSpendMicro(now); got == 0 {
+			t.Fatal("the cloud finishes and charges for this request, but nothing was counted")
+		}
+	})
+
 	t.Run("client gives up while cloud handles non-streamed request", func(t *testing.T) {
 		t.Parallel()
 		calls := 0

@@ -339,6 +339,18 @@ func TestParseAliases(t *testing.T) {
 			args:    []string{"-alias", "gpt-4o=qwen", "-alias", "GPT-4o=other"},
 			wantErr: "duplicate alias",
 		},
+		{
+			name: "local prefix stripped from target in flag and env preserving case",
+			env:  map[string]string{envLocalURL: "http://local", envAliases: "gpt-4o=Local/Llama3"},
+			args: []string{"-alias", "claude-*=local/Qwen3-Coder"},
+			want: map[string]string{"gpt-4o": "Llama3", "claude-*": "Qwen3-Coder"},
+		},
+		{
+			name:    "target with only local prefix is rejected",
+			env:     map[string]string{envLocalURL: "http://local"},
+			args:    []string{"-alias", "claude-*=local/  "},
+			wantErr: "non-empty",
+		},
 	}
 
 	for _, tt := range tests {

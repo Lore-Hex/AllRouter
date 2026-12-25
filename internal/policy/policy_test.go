@@ -578,6 +578,27 @@ func TestDecideUnmappedLocalModelBurstPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("fallback model adds model when missing or null", func(t *testing.T) {
+		t.Parallel()
+		for name, raw := range map[string][]byte{
+			"missing": []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			"null":    []byte(`{"model":null,"messages":[{"role":"user","content":"hi"}]}`),
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				got, err := Decide(raw, true, true, Options{BurstFallbackModel: "z-ai/glm-5.4"})
+				if err != nil {
+					t.Fatalf("Decide() error = %v", err)
+				}
+				if got.Route != RouteLocal || !got.BurstAllowed || got.TRModel != "z-ai/glm-5.4" {
+					t.Fatalf("got = %+v", got)
+				}
+				assertJSONEqual(t, got.LocalBody, raw)
+				assertJSONEqual(t, got.TRBody, []byte(`{"messages":[{"role":"user","content":"hi"}],"model":"z-ai/glm-5.4"}`))
+			})
+		}
+	})
+
 	t.Run("namespaced model can burst without fallback", func(t *testing.T) {
 		t.Parallel()
 		raw := []byte(`{"model":"openai/gpt-4o","messages":[]}`)

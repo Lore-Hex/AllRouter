@@ -24,6 +24,10 @@ func TestNormalizeOpenAIBase(t *testing.T) {
 		"http://127.0.0.1:11434/v1":  "http://127.0.0.1:11434/v1",
 		"http://127.0.0.1:11434/v1/": "http://127.0.0.1:11434/v1",
 		"http://host/base":           "http://host/base/v1",
+		"127.0.0.1:11434":            "http://127.0.0.1:11434/v1",
+		"localhost:11434":            "http://localhost:11434/v1",
+		"localhost:11434/v1":         "http://localhost:11434/v1",
+		"[::1]:11434":                "http://[::1]:11434/v1",
 	}
 	for raw, want := range tests {
 		t.Run(raw, func(t *testing.T) {
@@ -37,6 +41,11 @@ func TestNormalizeOpenAIBase(t *testing.T) {
 			}
 		})
 	}
+	for _, invalid := range []string{"", "   ", "/only/path", "http://"} {
+		if got, err := NormalizeOpenAIBase(invalid); err == nil {
+			t.Fatalf("NormalizeOpenAIBase(%q) = %q, want error", invalid, got)
+		}
+	}
 }
 
 func TestSanitizedExtraHeadersJoinsMultipleValues(t *testing.T) {
@@ -48,6 +57,11 @@ func TestSanitizedExtraHeadersJoinsMultipleValues(t *testing.T) {
 		"Authorization":             {"Bearer inbound"},
 		"Connection":                {"X-Hop, keep-alive"},
 		"Cookie":                    {"session=secret"},
+		"Origin":                    {"https://app.example"},
+		"Referer":                   {"https://app.example/chat"},
+		"Sec-Fetch-Dest":            {"empty"},
+		"Sec-Fetch-Mode":            {"cors"},
+		"Sec-Fetch-Site":            {"cross-site"},
 		"Set-Cookie":                {"session=secret"},
 		"X-Api-Key":                 {"secret"},
 		"X-Hop":                     {"secret"},
@@ -56,7 +70,11 @@ func TestSanitizedExtraHeadersJoinsMultipleValues(t *testing.T) {
 	if got["Accept"] != "application/json, text/event-stream" {
 		t.Fatalf("Accept = %q, want joined values", got["Accept"])
 	}
-	for _, key := range []string{"Accept-Encoding", "Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Hop", "X-TrustedRouter-Workspace"} {
+	for _, key := range []string{
+		"Accept-Encoding", "Authorization", "Cookie", "Origin", "Referer",
+		"Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site",
+		"Set-Cookie", "X-Api-Key", "X-Hop", "X-TrustedRouter-Workspace",
+	} {
 		if _, ok := got[key]; ok {
 			t.Fatalf("%s forwarded: %#v", key, got)
 		}

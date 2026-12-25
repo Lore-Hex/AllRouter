@@ -36,30 +36,44 @@ type localEndpoint struct {
 	respond func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision, serverUsage func() usageCapture)
 }
 
-// maxFailureDiscardBytes bounds how much of a failed upstream error body is
-// drained when discarding an attempt.
-const maxFailureDiscardBytes = 4 << 10
-
-// localFailure is an attempt that did not produce a servable response. resp is
-// kept open so the original error can still reach the client if nothing else
-// can take the request.
+// localFailure is an attempt that did not produce a servable response. Any
+// error body is read and closed inside tryLocal so a failure is plain data
+// that can outlive the attempt without holding a connection or context.
 type localFailure struct {
 	reason  policy.Reason
-	resp    *http.Response
+	status  int
+	header  http.Header
+	body    []byte
 	message string
-	cancel  func()
 }
 
-func (f *localFailure) discard() {
-	if f == nil {
-		return
+func (f *localFailure) response() *http.Response {
+	hdr := f.header.Clone()
+	if hdr == nil {
+		hdr = make(http.Header)
 	}
-	if f.cancel != nil {
-		f.cancel()
+	hdr.Del("Content-Length")
+	return &http.Response{
+		StatusCode:    f.status,
+		Header:        hdr,
+		Body:          io.NopCloser(bytes.NewReader(f.body)),
+		ContentLength: int64(len(f.body)),
 	}
-	if f.resp != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(f.resp.Body, maxFailureDiscardBytes))
-		_ = f.resp.Body.Close()
+}
+
+// failurePriority orders kept failures so the client sees the most useful
+// reason when no server or cloud route answers: context overflow first, then
+// any HTTP error from a server, then a connection error.
+func failurePriority(f *localFailure) int {
+	switch {
+	case f == nil:
+		return 0
+	case f.reason == policy.ReasonBurstContext:
+		return 3
+	case f.status != 0:
+		return 2
+	default:
+		return 1
 	}
 }
 
@@ -96,13 +110,19 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 		failure  *localFailure
 		relisted bool
 		tried    = make(map[*localBackend]bool, len(pool.backends))
-		wait     = s.cfg.LocalQueueWait
+		deadline time.Time
 		mayskip  = s.cfg.BurstOnError && s.canBurst(decision)
 	)
+	if s.cfg.LocalQueueWait > 0 {
+		deadline = time.Now().Add(s.cfg.LocalQueueWait)
+	}
 	for {
+		var wait time.Duration
+		if !deadline.IsZero() {
+			wait = time.Until(deadline)
+		}
 		backend, slot := pool.acquire(r.Context(), decision.LocalModel, wait, tried, !mayskip)
 		if slot == localSlotCanceled {
-			failure.discard()
 			return
 		}
 		if slot == localSlotNoModel && !relisted {
@@ -115,19 +135,23 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 			s.finishLocal(w, r, decision, ep, failure, slot)
 			return
 		}
-		failure.discard()
-		failure = s.tryLocal(w, r, pool, decision, body, ep, backend)
-		if failure == nil {
+		next := s.tryLocal(w, r, pool, decision, body, ep, backend)
+		if next == nil {
 			return
 		}
+		if failurePriority(next) > failurePriority(failure) {
+			failure = next
+		}
 		tried[backend] = true
-		wait = 0
 	}
 }
 
 // finishLocal handles a request that no local server could take.
 func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, failure *localFailure, slot localSlotResult) {
 	writeErr := errorsFor(ep.family)
+	if slot == localSlotFull && failure != nil && failure.status == 0 {
+		failure = nil
+	}
 	if failure == nil {
 		if slot == localSlotFull {
 			if s.burst(w, r, decision, ep, policy.ReasonBurstFull, nil) {
@@ -146,26 +170,20 @@ func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision po
 		}
 		failure = &localFailure{reason: policy.ReasonBurstError, message: "local server is not reachable"}
 	}
-	if s.cfg.BurstOnError && s.burst(w, r, decision, ep, failure.reason, failure.discard) {
+	if s.cfg.BurstOnError && s.burst(w, r, decision, ep, failure.reason, nil) {
 		return
 	}
-	if failure.cancel != nil {
-		defer failure.cancel()
-	}
-	if failure.resp == nil {
+	if failure.status == 0 {
 		writeErr(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", failure.message, "api_error")
 		return
 	}
-	if decision.Reason == policy.ReasonForced && failure.reason == policy.ReasonBurstError && failure.resp.StatusCode >= 500 {
+	if decision.Reason == policy.ReasonForced && failure.reason == policy.ReasonBurstError && failure.status >= 500 {
 		// Say what the server said, such as that it ran out of memory.
-		said, _ := io.ReadAll(io.LimitReader(failure.resp.Body, maxFailureDiscardBytes))
-		message := fmt.Sprintf("%s: %s", failure.message, extractUpstreamErrorMessage(said, failure.resp.StatusCode))
-		failure.discard()
+		message := fmt.Sprintf("%s: %s", failure.message, extractUpstreamErrorMessage(failure.body, failure.status))
 		writeErr(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", message, "api_error")
 		return
 	}
-	defer func() { _ = failure.resp.Body.Close() }()
-	ep.respond(w, r, failure.resp, decision, nil)
+	ep.respond(w, r, failure.response(), decision, nil)
 }
 
 // tryLocal sends the request to one server. It returns nil once the client has
@@ -180,23 +198,11 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		})
 	}
 	ctx, cancel := context.WithCancel(r.Context())
-	keepCtx := false
 	defer func() {
-		if !keepCtx {
-			cancel()
-		}
+		cancel()
 		// Always return this server's slot before asking for another server.
 		release()
 	}()
-	// A failure with a response outlives this call because its response may
-	// still be sent on.
-	fail := func(reason policy.Reason, resp *http.Response, message string) *localFailure {
-		if resp == nil {
-			return &localFailure{reason: reason, message: message}
-		}
-		keepCtx = true
-		return &localFailure{reason: reason, resp: resp, message: message, cancel: cancel}
-	}
 
 	post := func(ctx context.Context) (*http.Response, func() usageCapture, error) {
 		return ep.post(ctx, backend, body, r.Header)
@@ -245,20 +251,45 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		if !result.errAfterResponse {
 			pool.connectFailed(backend)
 		}
-		return fail(policy.ReasonBurstError, nil, localErrorMessage(result.err))
+		return &localFailure{reason: policy.ReasonBurstError, message: localErrorMessage(result.err)}
 	}
 	pool.connected(backend)
 
 	resp := result.resp
+	defer func() { _ = resp.Body.Close() }()
+	var stop *time.Timer
+	if resp.StatusCode >= 400 {
+		stop = time.AfterFunc(s.errorBodyTimeout, cancel)
+	}
 	reason, err := classifyLocalResponse(resp, localModelName(decision))
 	if err != nil {
-		_ = resp.Body.Close()
-		return fail(policy.ReasonBurstError, nil, localErrorMessage(err))
+		if stop != nil {
+			stop.Stop()
+		}
+		if r.Context().Err() != nil {
+			return nil
+		}
+		return &localFailure{reason: policy.ReasonBurstError, message: localErrorMessage(err)}
 	}
 	if reason != "" {
-		return fail(reason, resp, fmt.Sprintf("local upstream returned status %d", resp.StatusCode))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
+		if stop != nil {
+			stop.Stop()
+		}
+		if r.Context().Err() != nil {
+			return nil
+		}
+		return &localFailure{
+			reason:  reason,
+			status:  resp.StatusCode,
+			header:  resp.Header.Clone(),
+			body:    errBody,
+			message: fmt.Sprintf("local upstream returned status %d", resp.StatusCode),
+		}
 	}
-	defer func() { _ = resp.Body.Close() }()
+	if stop != nil {
+		stop.Stop()
+	}
 	ep.respond(w, r, resp, decision, result.serverUsage)
 	return nil
 }
@@ -313,9 +344,10 @@ func (s *Server) canBurst(decision policy.Decision) bool {
 }
 
 // burst moves a request to the cloud if policy allows it. It returns true when
-// the client has been answered. before runs just ahead of the cloud call, to
-// give the local slot back first.
-func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, reason policy.Reason, before func()) bool {
+// the cloud took over (or the client went away), and false when the caller
+// should keep what the local side has to say. abandon, if non-nil, gives up an
+// in-flight slow local attempt once the cloud has answered.
+func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, reason policy.Reason, abandon func()) bool {
 	if decision.Reason == policy.ReasonForced || s.tr == nil {
 		return false
 	}
@@ -334,12 +366,7 @@ func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.D
 	if s.blockedByBudget() {
 		return false
 	}
-	if before != nil {
-		before()
-	}
-	s.stats.countBurst(reason)
-	s.serveTrustedRouterRaw(w, r, ep.trPath, decision.TRBody, decision.View.Stream, reason, ep.family, decision)
-	return true
+	return s.tryTrustedRouter(w, r, ep.trPath, decision.TRBody, decision.View.Stream, reason, ep.family, decision, true, abandon)
 }
 
 // hedgeAfter is how long to wait for the first local byte of a stream before
@@ -450,6 +477,9 @@ func classifyLocalResponse(resp *http.Response, model string) (policy.Reason, er
 	}
 	if mentionsContextOverflow(body) {
 		return policy.ReasonBurstContext, nil
+	}
+	if hasModelNotFoundCode(body) {
+		return policy.ReasonBurstError, nil
 	}
 	return "", nil
 }
