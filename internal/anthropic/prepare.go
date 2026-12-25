@@ -263,8 +263,8 @@ func appendBlocks(existing any, extra []any) ([]any, bool) {
 }
 
 // sanitizeBlocks strips cache_control (including inside tool_result content),
-// turns document blocks into plain text blocks so local servers do not drop
-// them or fail on PDFs, and drops empty/whitespace-only text blocks. When
+// turns document and tool_reference blocks into plain text, because local
+// servers drop them or fail on them, and drops empty/whitespace-only text blocks. When
 // keepNonEmpty is set, a message whose blocks were all empty keeps a single
 // space text block rather than ending up with "content": [].
 func sanitizeBlocks(blocks []any, keepNonEmpty bool) ([]any, bool) {
@@ -294,6 +294,13 @@ func sanitizeBlocksDepth(blocks []any, keepNonEmpty bool, depth int) ([]any, boo
 			}
 		case "document":
 			kept = append(kept, prepareDocumentBlocks(m, depth)...)
+			changed = true
+			continue
+		case "tool_reference":
+			// How tool search says that a tool can be used now.
+			if name := strings.TrimSpace(strVal(m["tool_name"])); name != "" {
+				kept = append(kept, textBlock("Tool "+name+" is now loaded and can be called."))
+			}
 			changed = true
 			continue
 		case "tool_result":
@@ -346,12 +353,7 @@ func prepareDocumentBlocks(block map[string]any, depth int) []any {
 			if depth < maxBlockDepth {
 				cleaned, _ = sanitizeBlocksDepth(content, false, depth+1)
 			}
-			if title != "" {
-				out := make([]any, 0, 1+len(cleaned))
-				out = append(out, textBlock(title))
-				return append(out, cleaned...)
-			}
-			return cleaned
+			return append(titledTextBlocks(title, ""), cleaned...)
 		default:
 			return []any{textBlock(documentNotice(srcType, mediaType))}
 		}
@@ -361,23 +363,11 @@ func prepareDocumentBlocks(block map[string]any, depth int) []any {
 }
 
 func titledTextBlocks(title, text string) []any {
-	combined := joinTitleText(title, text)
+	combined := strings.Trim(title+"\n"+text, "\n")
 	if strings.TrimSpace(combined) == "" {
 		return nil
 	}
 	return []any{textBlock(combined)}
-}
-
-func joinTitleText(title, text string) string {
-	title = strings.TrimSpace(title)
-	switch {
-	case title == "":
-		return text
-	case strings.TrimSpace(text) == "":
-		return title
-	default:
-		return title + "\n" + text
-	}
 }
 
 func documentMediaType(raw string) string {

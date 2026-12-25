@@ -333,9 +333,9 @@ func TestTranslateRequestImagesAndDocuments(t *testing.T) {
 				{"type":"text","text":"summarize"}
 			]}]
 		}`)
-		got, err := TranslateRequest(raw)
+		got, err := prepareAndTranslate(raw)
 		if err != nil {
-			t.Fatalf("TranslateRequest() error = %v", err)
+			t.Fatalf("prepareAndTranslate() error = %v", err)
 		}
 		want := []byte(`{
 			"model":"llama3","max_tokens":64,"stream":false,
@@ -349,12 +349,12 @@ func TestTranslateRequestImagesAndDocuments(t *testing.T) {
 			`{"type":"base64","media_type":"application/pdf","data":"JVBERi0x"}`,
 			`{"type":"url","url":"https://example.com/file.pdf"}`,
 		} {
-			got, err := TranslateRequest([]byte(`{
+			got, err := prepareAndTranslate([]byte(`{
 				"model":"llama3","max_tokens":64,
 				"messages":[{"role":"user","content":[{"type":"document","source":` + source + `}]}]
 			}`))
 			if err != nil {
-				t.Fatalf("TranslateRequest() error = %v", err)
+				t.Fatalf("prepareAndTranslate() error = %v", err)
 			}
 			var payload openAIChatRequest
 			if err := json.Unmarshal(got, &payload); err != nil {
@@ -365,18 +365,18 @@ func TestTranslateRequestImagesAndDocuments(t *testing.T) {
 			}
 		}
 		// Non-PDF binary document names its media type.
-		got, err := TranslateRequest([]byte(`{
+		got, err := prepareAndTranslate([]byte(`{
 			"model":"llama3","max_tokens":64,
 			"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/msword","data":"AA=="}}]}]
 		}`))
 		if err != nil {
-			t.Fatalf("TranslateRequest() error = %v", err)
+			t.Fatalf("prepareAndTranslate() error = %v", err)
 		}
 		if !strings.Contains(string(got), "application/msword") {
 			t.Fatalf("missing media type in %s", got)
 		}
 		// PDF inside tool_result becomes notice text too.
-		got, err = TranslateRequest([]byte(`{
+		got, err = prepareAndTranslate([]byte(`{
 			"model":"llama3","max_tokens":64,
 			"messages":[
 				{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read","input":{}}]},
@@ -565,7 +565,7 @@ func TestTranslateRequestToolReferenceBlocks(t *testing.T) {
 			]}]}
 		]
 	}`)
-	got, err := TranslateRequest(raw)
+	got, err := prepareAndTranslate(raw)
 	if err != nil {
 		t.Fatalf("TranslateRequest() error = %v", err)
 	}
@@ -1413,4 +1413,13 @@ func eventIndex(t *testing.T, event sseEvent) int {
 		t.Fatalf("index has type %T: %#v", value, value)
 		return 0
 	}
+}
+
+// prepareAndTranslate does what the proxy does for a server without /v1/messages.
+func prepareAndTranslate(raw []byte) ([]byte, error) {
+	_, body, err := Prepare(raw)
+	if err != nil {
+		return nil, err
+	}
+	return TranslateRequest(body)
 }

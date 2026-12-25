@@ -88,8 +88,6 @@ type contentBlock struct {
 	Thinking   string          `json:"thinking"`
 	ID         string          `json:"id"`
 	Name       string          `json:"name"`
-	ToolName   string          `json:"tool_name"`
-	Title      string          `json:"title"`
 	RawInput   json.RawMessage `json:"input"`
 	ToolUseID  string          `json:"tool_use_id"`
 	RawContent json.RawMessage `json:"content"`
@@ -98,11 +96,10 @@ type contentBlock struct {
 }
 
 type blockSource struct {
-	Type      string          `json:"type"`
-	MediaType string          `json:"media_type"`
-	Data      string          `json:"data"`
-	URL       string          `json:"url"`
-	Content   json.RawMessage `json:"content"`
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+	URL       string `json:"url"`
 }
 
 type openAIChatRequest struct {
@@ -446,6 +443,8 @@ func appendTextPart(parts []openAIContentPart, text string) []openAIContentPart 
 	return append(parts, openAIContentPart{Type: "text", Text: text})
 }
 
+// translateRichBlock reads a text or image block. Prepare has already turned
+// documents and tool references into text.
 func translateRichBlock(block contentBlock) (string, []openAIContentPart, error) {
 	switch block.Type {
 	case "text":
@@ -456,17 +455,6 @@ func translateRichBlock(block contentBlock) (string, []openAIContentPart, error)
 			return "", nil, err
 		}
 		return "", []openAIContentPart{part}, nil
-	case "document":
-		return translateDocumentBlock(block.Title, block.Source)
-	case "tool_reference":
-		name := strings.TrimSpace(block.ToolName)
-		if name == "" {
-			name = strings.TrimSpace(block.Name)
-		}
-		if name == "" {
-			return "", nil, nil
-		}
-		return fmt.Sprintf("Tool %s is now loaded and can be called.", name), nil, nil
 	default:
 		return "", nil, nil
 	}
@@ -504,7 +492,7 @@ func decodeContent(raw json.RawMessage) (string, []contentBlock, error) {
 	}
 	for _, block := range blocks {
 		switch block.Type {
-		case "text", "thinking", "redacted_thinking", "image", "document", "tool_use", "tool_result", "tool_reference":
+		case "text", "thinking", "redacted_thinking", "image", "tool_use", "tool_result":
 		default:
 			logOnce("content_block:"+block.Type, fmt.Sprintf("anthropic: dropping unsupported content block type %q on local /v1/messages path", block.Type))
 		}
@@ -536,33 +524,6 @@ func translateImageBlock(src *blockSource) (openAIContentPart, error) {
 		return openAIContentPart{}, invalidRequest(fmt.Sprintf("unsupported image source type %q; use base64 or url, or route to cloud", src.Type))
 	}
 	return openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: url}}, nil
-}
-
-func translateDocumentBlock(title string, src *blockSource) (string, []openAIContentPart, error) {
-	if src == nil {
-		return documentNotice("", ""), nil, nil
-	}
-	srcType := strings.ToLower(strings.TrimSpace(src.Type))
-	mediaType := documentMediaType(src.MediaType)
-	switch srcType {
-	case "text":
-		return joinTitleText(title, src.Data), nil, nil
-	case "content":
-		text, images, err := translateToolResultContent(src.Content)
-		if err != nil {
-			return "", nil, err
-		}
-		return joinTitleText(title, text), images, nil
-	case "base64":
-		if strings.HasPrefix(mediaType, "text/") {
-			if decoded, ok := decodeBase64Text(src.Data); ok {
-				return joinTitleText(title, decoded), nil, nil
-			}
-		}
-		return documentNotice(srcType, mediaType), nil, nil
-	default:
-		return documentNotice(srcType, mediaType), nil, nil
-	}
 }
 
 func translateResponseFormat(oc *anthropicOutputConfig) *openAIResponseFormat {
