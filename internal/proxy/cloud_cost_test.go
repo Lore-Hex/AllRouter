@@ -33,8 +33,8 @@ func TestCloudExplicitBlocksUnforcedMessagesAndResponses(t *testing.T) {
 		}, local, tr)
 
 		resp, body := postJSON(t, proxy, messagesPath, `{"model":"claude-sonnet-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, "")
-		if resp.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("unforced messages status = %d, want 429; body=%s", resp.StatusCode, body)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("unforced messages status = %d, want 403; body=%s", resp.StatusCode, body)
 		}
 		if !bytes.Contains(body, []byte(`"type":"error"`)) || !bytes.Contains(body, []byte("cloud disabled by -cloud=explicit")) {
 			t.Fatalf("unforced messages body = %s", body)
@@ -74,7 +74,7 @@ func TestCloudExplicitBlocksUnforcedMessagesAndResponses(t *testing.T) {
 			}, nil, tr)
 
 			resp, body := postJSON(t, proxy, tc.path, tc.unforced, "")
-			if resp.StatusCode != http.StatusTooManyRequests || trCalls.Load() != 0 {
+			if resp.StatusCode != http.StatusForbidden || trCalls.Load() != 0 {
 				t.Fatalf("%s unforced: status=%d trCalls=%d body=%s", tc.path, resp.StatusCode, trCalls.Load(), body)
 			}
 			resp, body = postJSON(t, proxy, tc.path, tc.forced, "")
@@ -515,15 +515,15 @@ func TestCloudOffNeverContactsCloud(t *testing.T) {
 			want int
 		}{
 			{chatCompletionsPath, `{"model":"openai/gpt-4o","messages":[]}`, http.StatusOK},
-			{chatCompletionsPath, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"messages":[]}`, http.StatusServiceUnavailable},
+			{chatCompletionsPath, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"messages":[]}`, http.StatusForbidden},
 			{embeddingsPath, `{"model":"openai/gpt-4o","input":"hi"}`, http.StatusOK},
-			{embeddingsPath, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"input":"hi"}`, http.StatusServiceUnavailable},
+			{embeddingsPath, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"input":"hi"}`, http.StatusForbidden},
 			{messagesPath, `{"model":"local/llama3","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, http.StatusOK},
-			{messagesPath, `{"model":"claude-sonnet-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, http.StatusServiceUnavailable},
-			{messagesPath, `{"model":"claude-sonnet-5","provider":{"only":["anthropic"]},"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, http.StatusServiceUnavailable},
+			{messagesPath, `{"model":"claude-sonnet-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, http.StatusForbidden},
+			{messagesPath, `{"model":"claude-sonnet-5","provider":{"only":["anthropic"]},"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, http.StatusForbidden},
 			{countTokensPath, `{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hi"}]}`, http.StatusOK},
 			{responsesPath, `{"model":"openai/gpt-4o","input":"hi"}`, http.StatusOK},
-			{responsesPath, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"input":"hi"}`, http.StatusServiceUnavailable},
+			{responsesPath, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"input":"hi"}`, http.StatusForbidden},
 		} {
 			resp, body := postJSON(t, proxy, tc.path, tc.body, "")
 			if resp.StatusCode != tc.want {

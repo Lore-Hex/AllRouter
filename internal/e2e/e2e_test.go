@@ -1323,7 +1323,7 @@ func TestBinaryCloudControlsAndBudget(t *testing.T) {
 			cloud:        "off",
 		})
 		resp, body := postChat(t, proc, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"messages":[]}`, nil)
-		if resp.StatusCode != http.StatusServiceUnavailable {
+		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
 		if !bytes.Contains(body, []byte("cloud disabled by -cloud=off")) {

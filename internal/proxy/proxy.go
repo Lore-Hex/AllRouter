@@ -617,23 +617,17 @@ func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason polic
 		return false
 	}
 	mode := s.cloud.EffectiveMode()
-	switch mode {
-	case config.CloudAuto:
-		return false
-	case config.CloudExplicit:
-		if reason == policy.ReasonForced {
-			return false
-		}
-		s.stats.cloudBlockedMode.Add(1)
-		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_disabled", "cloud disabled by -cloud=explicit", "rate_limit_error")
-		return true
-	case config.CloudOff:
-		s.stats.cloudBlockedMode.Add(1)
-		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusServiceUnavailable, "cloud_disabled", "cloud disabled by -cloud=off", "api_error")
-		return true
-	default:
+	if mode == config.CloudAuto || mode == config.CloudExplicit && reason == policy.ReasonForced {
 		return false
 	}
+	s.stats.cloudBlockedMode.Add(1)
+	message := fmt.Sprintf("cloud disabled by -cloud=%s", mode)
+	if s.localPool() == nil {
+		message += ", and no local server was found"
+	}
+	// Not a 429 or 503: clients would try again for minutes before they show it.
+	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusForbidden, "cloud_disabled", message, "permission_error")
+	return true
 }
 
 func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, writeErr errorWriter) bool {

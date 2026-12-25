@@ -1594,8 +1594,8 @@ func TestRunningProxySettingsMismatchStartsSeparateProxy(t *testing.T) {
 		if len(h.listenLog) != 1 {
 			t.Fatalf("expected separate embedded proxy, listenLog = %v", h.listenLog)
 		}
-		if statsMode != "off" || cloudStatus != http.StatusServiceUnavailable {
-			t.Fatalf("session proxy cloud_mode=%q cloudStatus=%d, want off / 503", statsMode, cloudStatus)
+		if statsMode != "off" || cloudStatus != http.StatusForbidden {
+			t.Fatalf("session proxy cloud_mode=%q cloudStatus=%d, want off / 403", statsMode, cloudStatus)
 		}
 		wantNotice := "starting a separate AllRouter for this session: its settings differ from the one at http://" + running.addr
 		if !strings.Contains(h.stderr.String(), wantNotice) {

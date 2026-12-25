@@ -1688,8 +1688,8 @@ func TestToggleCloudOffStopsRequestWaitingForPrice(t *testing.T) {
 			close(releasePrice)
 
 			got := <-done
-			if got.status != http.StatusServiceUnavailable || !strings.Contains(got.body, "cloud_disabled") {
-				t.Fatalf("status=%d body=%s, want 503 cloud_disabled", got.status, got.body)
+			if got.status != http.StatusForbidden || !strings.Contains(got.body, "-cloud=off, and no local server was found") {
+				t.Fatalf("status=%d body=%s, want 403 cloud disabled", got.status, got.body)
 			}
 			if cloudCalls.Load() != 0 {
 				t.Fatalf("cloudCalls = %d, want 0", cloudCalls.Load())

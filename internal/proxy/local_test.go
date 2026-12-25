@@ -260,7 +260,7 @@ func TestMessagesErrorsAlwaysHaveTheAnthropicShape(t *testing.T) {
 		status int
 		typ    string
 	}{
-		"cloud off":      {config.Config{Cloud: config.CloudOff}, jsonHandler(200, okChat, nil), forcedCloud, 503, "overloaded_error"},
+		"cloud off":      {config.Config{Cloud: config.CloudOff}, jsonHandler(200, okChat, nil), forcedCloud, 403, "permission_error"},
 		"cloud error":    {config.Config{}, jsonHandler(500, `{"error":{"message":"boom"}}`, nil), message, 500, "api_error"},
 		"no such route":  {config.Config{}, jsonHandler(404, `{"error":{"message":"nope"}}`, nil), message, 501, "invalid_request_error"},
 		"local overload": {config.Config{Aliases: map[string]string{"claude-*": "m"}, LocalMaxConcurrency: 1}, nil, message, 429, "rate_limit_error"},

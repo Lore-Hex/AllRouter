@@ -3544,7 +3544,7 @@ func TestCloudModesExplicitAndOff(t *testing.T) {
 			Cloud:        config.CloudOff,
 		}, local, tr)
 		resp, body := postChat(t, proxy, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"messages":[]}`, "")
-		if resp.StatusCode != http.StatusServiceUnavailable {
+		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
 		if !bytes.Contains(body, []byte("cloud disabled by -cloud=off")) {

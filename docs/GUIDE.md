@@ -88,7 +88,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | --- | --- |
 | `-cloud=auto` | Overflow moves to the cloud (default) |
 | `-cloud=explicit` | Only requests that name a cloud provider (`provider.only` or `provider.order`) go there. A model name alone is not enough |
-| `-cloud=off` | Nothing goes to the cloud |
+| `-cloud=off` | Nothing goes to the cloud. Here and with `explicit`, a request that only the cloud could answer gets status 403 |
 | `-max-cloud-spend 5` | Stop using the cloud after $5 per day (UTC). Local servers go on as before; a request that only the cloud can answer gets status 429 until midnight UTC |
 | `-local-slow-after 20s` | Also ask the cloud if there is no first token after 20 seconds, and use whichever answers first. An error from the cloud doesn't end the local attempt. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
