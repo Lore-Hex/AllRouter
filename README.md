@@ -16,11 +16,11 @@ allrouter codex      # Codex on your local model
 
 That is the whole setup if Ollama is running. It sets the model and its real context window for the session and leaves your own Claude Code and Codex settings as they are. `allrouter doctor` checks everything and tells you how to fix what is wrong, including the most common problem: a context window too small for a coding agent.
 
-To let requests overflow to the cloud, add a [TrustedRouter](https://trustedrouter.com) key and, if you like, a daily limit:
+To let requests overflow to the cloud, add a [TrustedRouter](https://trustedrouter.com) key, say which cloud model stands in for your local one, and set a daily limit if you like:
 
 ```bash
 export TRUSTEDROUTER_API_KEY="..."
-allrouter claude -max-cloud-spend 5
+allrouter claude -burst-fallback-model z-ai/glm-5.4 -max-cloud-spend 5
 ```
 
 ## What it does

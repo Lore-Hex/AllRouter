@@ -28,7 +28,7 @@ This puts `allrouter` in `$(go env GOPATH)/bin`; add that folder to your `PATH` 
 
 ## Local servers
 
-AllRouter looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports and uses every one it finds. If none is running at start, it checks again every 30 seconds until one appears. To choose yourself, or to use another computer:
+AllRouter looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports and uses every one it finds. If none is running at start and you have set a cloud key, it checks again every 30 seconds until one appears; without a key it says what is missing and exits. To choose yourself, or to use another computer:
 
 ```bash
 allrouter -local-url http://127.0.0.1:11434 -local-url http://mac-studio.local:1234
