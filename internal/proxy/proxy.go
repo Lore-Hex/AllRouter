@@ -370,6 +370,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var configErr *policy.ConfigError
 		if errors.As(err, &configErr) {
+			if configErr.Route == policy.RouteTrustedRouter && s.writeCloudModeBlockIfNeeded(w, policy.ReasonForced, errorsFor(endpointMessages)) {
+				return
+			}
 			writeAnthropicRoutedError(w, configErr.Route, policy.ReasonPolicy, http.StatusBadGateway, configErr.Message, configErr.Type)
 			return
 		}
@@ -385,6 +388,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		decision.TRModel = decision.View.Model
 	}
 	if decision.Route == policy.RouteTrustedRouter && s.tr == nil {
+		if s.writeCloudModeBlockIfNeeded(w, decision.Reason, errorsFor(endpointMessages)) {
+			return
+		}
 		writeAnthropicRoutedError(w, policy.RouteTrustedRouter, decision.Reason, http.StatusNotImplemented, "/v1/messages requires TrustedRouter for unmapped Claude model ids; use -alias or local/<model> for the local path", "invalid_request_error")
 		return
 	}
@@ -453,6 +459,9 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 	if err != nil {
 		var configErr *policy.ConfigError
 		if errors.As(err, &configErr) {
+			if configErr.Route == policy.RouteTrustedRouter && s.writeCloudModeBlockIfNeeded(w, policy.ReasonForced, errorsFor(endpoint.family)) {
+				return
+			}
 			writeRoutedError(w, configErr.Route, policy.ReasonPolicy, http.StatusBadGateway, configErr.Code, configErr.Message, configErr.Type)
 			return
 		}
@@ -570,6 +579,7 @@ func (s *Server) tryTrustedRouter(w http.ResponseWriter, r *http.Request, path s
 		if s.writeCloudBudgetBlockIfNeeded(w, reason, writeErr) {
 			return true
 		}
+		// Re-check in case cloud was toggled off while waiting for pending prices.
 		if s.writeCloudModeBlockIfNeeded(w, reason, writeErr) {
 			return true
 		}
@@ -824,26 +834,60 @@ func hasModelNotFoundCode(body []byte) bool {
 	return strings.EqualFold(strings.TrimSpace(code), "model_not_found")
 }
 
+var missingModelPhrases = []string{
+	"not found",
+	"not exist",
+	"no such model",
+	"unknown model",
+	"not loaded",
+	"not available",
+}
+
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	if hasModelNotFoundCode(body) {
 		return true
 	}
+	text, minLen := string(body), 3
 	if message, ok := jsonErrorMessage(body); ok {
-		return containsModelCandidate(message, model, 0)
+		text, minLen = message, 0
 	}
-	return containsModelCandidate(string(body), model, 3)
+	return containsModelCandidate(text, model, minLen) && mentionsMissingModel(text)
+}
+
+func mentionsMissingModel(text string) bool {
+	lower := strings.ToLower(text)
+	for _, phrase := range missingModelPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func jsonErrorMessage(body []byte) (string, bool) {
 	var payload struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.Error.Message == "" {
+	if json.Unmarshal(body, &payload) != nil {
 		return "", false
 	}
-	return payload.Error.Message, true
+	if len(payload.Error) > 0 {
+		var obj struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(payload.Error, &obj) == nil && strings.TrimSpace(obj.Message) != "" {
+			return obj.Message, true
+		}
+		var s string
+		if json.Unmarshal(payload.Error, &s) == nil && strings.TrimSpace(s) != "" {
+			return s, true
+		}
+	}
+	if strings.TrimSpace(payload.Message) != "" {
+		return payload.Message, true
+	}
+	return "", false
 }
 
 func containsModelCandidate(haystack, model string, minLen int) bool {
@@ -904,15 +948,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 	// Go by the response's content type: a JSON answer to a stream:true request
 	// is still JSON and must be read as JSON so its usage and cost are counted.
 	if isMessagesErr || isJSONResponse(resp.Header) {
-		var (
-			body []byte
-			err  error
-		)
-		if isMessagesErr {
-			body, err = io.ReadAll(io.LimitReader(resp.Body, maxLocalErrorBodyBytes))
-		} else {
-			body, err = readBoundedBody(resp.Body, maxUpstreamJSONBytes)
-		}
+		body, err := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
 		if err != nil {
 			if route == policy.RouteTrustedRouter && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				s.finishEstimatedCloud(reason, endpoint, decision, fallbackModel, meta.cloudBody)
@@ -1595,15 +1631,19 @@ const (
 	sseIgnore sseVerdict = iota
 	sseContent
 	sseError
+	sseDone
 )
+
+var emptyStreamErrorData = []byte(`{"message":"the stream ended without an answer"}`)
 
 // inspectEventStream holds back leading no-op SSE events (comments, ping,
 // message_start, empty text content_block_start, response.created,
-// response.in_progress, empty message response.output_item.added, and
-// role-only chat chunks) up to maxStreamSniffBytes until an event says
-// something or fails. If an error arrives first, resp is rewritten in place to
-// an HTTP 400 (context overflow) or 502 JSON error response so existing
-// failover and error formatting run.
+// response.in_progress, empty message response.output_item.added, empty text
+// response.content_part.added, and role-only or empty-choices chat chunks) up
+// to maxStreamSniffBytes until an event says something or fails. If an error
+// arrives first, or the stream ends before anything is said, resp is rewritten
+// in place to an HTTP 400 (context overflow) or 502 JSON error response so
+// existing failover and error formatting run.
 func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(eventType string, data []byte, verdict sseVerdict) bool) error {
 	orig := resp.Body
 	stop := context.AfterFunc(ctx, func() {
@@ -1621,6 +1661,14 @@ func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(e
 			return err
 		}
 		return context.Canceled
+	}
+	fail := func(data []byte) error {
+		if !stop() {
+			return cancelErr()
+		}
+		_ = orig.Close()
+		rewriteStreamError(resp, data)
+		return nil
 	}
 
 	var held []byte
@@ -1643,10 +1691,10 @@ func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(e
 			offset = len(held) - len(rest)
 			verdict, eventType, data := classifySSEEvent(block)
 			if verdict == sseError {
-				stop()
-				_ = orig.Close()
-				rewriteStreamError(resp, data)
-				return nil
+				return fail(data)
+			}
+			if verdict == sseDone {
+				return fail(emptyStreamErrorData)
 			}
 			if onEvent != nil && !onEvent(eventType, data, verdict) {
 				stop()
@@ -1669,20 +1717,25 @@ func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(e
 				if offset < len(held) {
 					verdict, eventType, data := classifySSEEvent(held[offset:])
 					if verdict == sseError {
-						stop()
-						_ = orig.Close()
-						rewriteStreamError(resp, data)
+						return fail(data)
+					}
+					if verdict == sseContent {
+						if onEvent != nil {
+							onEvent(eventType, data, verdict)
+						}
+						if !stop() {
+							return cancelErr()
+						}
+						restore(held)
 						return nil
 					}
-					if onEvent != nil {
-						onEvent(eventType, data, verdict)
+					if verdict != sseDone && onEvent != nil && !onEvent(eventType, data, verdict) {
+						stop()
+						restore(held)
+						return nil
 					}
 				}
-				if !stop() {
-					return cancelErr()
-				}
-				restore(held)
-				return nil
+				return fail(emptyStreamErrorData)
 			}
 			return readErr
 		}
@@ -1748,13 +1801,16 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 	if len(data) == 0 {
 		return sseIgnore, eventType, nil
 	}
+	if bytes.Equal(data, []byte("[DONE]")) {
+		return sseDone, eventType, data
+	}
 	if data[0] != '{' {
 		return sseContent, eventType, data
 	}
 	var payload struct {
-		Type         string            `json:"type"`
-		Error        json.RawMessage   `json:"error"`
-		Choices      []json.RawMessage `json:"choices"`
+		Type         string             `json:"type"`
+		Error        json.RawMessage    `json:"error"`
+		Choices      *[]json.RawMessage `json:"choices"`
 		ContentBlock *struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -1763,6 +1819,10 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			Type    string            `json:"type"`
 			Content []json.RawMessage `json:"content"`
 		} `json:"item"`
+		Part *struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"part"`
 	}
 	if json.Unmarshal(data, &payload) != nil {
 		return sseContent, eventType, data
@@ -1784,8 +1844,12 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		if payload.Item != nil && payload.Item.Type == "message" && len(payload.Item.Content) == 0 {
 			return sseIgnore, eventType, data
 		}
+	case "response.content_part.added":
+		if payload.Part != nil && (payload.Part.Type == "output_text" || payload.Part.Type == "text") && payload.Part.Text == "" {
+			return sseIgnore, eventType, data
+		}
 	}
-	if len(payload.Choices) > 0 && isRoleOnlyChatChunk(payload.Choices) {
+	if payload.Choices != nil && isRoleOnlyChatChunk(*payload.Choices) {
 		return sseIgnore, eventType, data
 	}
 	return sseContent, eventType, data

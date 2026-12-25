@@ -261,6 +261,7 @@ func TestAnswerNeverWaitsForPriceAndNegativeCachesFailure(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if req.Stream {
 				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"model\":\"llama3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
 				_, _ = io.WriteString(w, "data: {\"model\":\"llama3\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
 				return

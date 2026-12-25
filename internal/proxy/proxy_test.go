@@ -3278,6 +3278,7 @@ func TestStreamingLocalUsageSavingsAndStreamOptions(t *testing.T) {
 			t.Fatalf("stream_options.include_usage missing in %s", localBody)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	})
@@ -3415,6 +3416,7 @@ func TestFirstRequestAfterStartupIsPriced(t *testing.T) {
 	// catalog cache (no /v1/models warm-up call), must still be priced.
 	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	})

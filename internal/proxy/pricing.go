@@ -138,15 +138,27 @@ func (s *Server) resolveQuote(ctx context.Context, models []string, fetch bool) 
 }
 
 func findModelPrice(models []map[string]any, model string) (priceQuote, bool) {
-	for _, entry := range models {
-		if id, _ := entry["id"].(string); id == model {
-			if quote, ok := priceFromModel(entry); ok {
-				quote.Reference = id
-				return quote, true
+	exact := func(target string) (priceQuote, bool) {
+		for _, entry := range models {
+			if id, _ := entry["id"].(string); id == target {
+				if quote, ok := priceFromModel(entry); ok {
+					quote.Reference = id
+					return quote, true
+				}
 			}
 		}
+		return priceQuote{}, false
 	}
-	want, ok := plainClaudeName(model)
+	if quote, ok := exact(model); ok {
+		return quote, true
+	}
+	base := stripCloudModelSuffix(model)
+	if base != model {
+		if quote, ok := exact(base); ok {
+			return quote, true
+		}
+	}
+	want, ok := plainClaudeName(base)
 	if !ok {
 		return priceQuote{}, false
 	}

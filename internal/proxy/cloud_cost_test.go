@@ -1244,3 +1244,126 @@ func TestCatalogRequestsHaveTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestMessagesErrorOver1MiBRecordsCostAndShortensPlainText(t *testing.T) {
+	t.Parallel()
+
+	pad := strings.Repeat("a", maxLocalErrorBodyBytes+4096)
+
+	t.Run("large JSON error counts trailing cost", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			upstream    string
+			wantShorten bool
+		}{
+			{
+				name:        "OpenAI JSON error rewritten to short Anthropic shape",
+				upstream:    `{"error":{"message":"bad request"},"pad":"` + pad + `","usage":{"cost_microdollars":420}}`,
+				wantShorten: true,
+			},
+			{
+				name:     "Anthropic JSON error kept intact",
+				upstream: `{"type":"error","error":{"type":"invalid_request_error","message":"bad request"},"pad":"` + pad + `","usage":{"cost_microdollars":420}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, tc.upstream)
+				})
+				now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+				p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+				p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+
+				resp, body := postJSON(t, p, messagesPath, `{"model":"claude-sonnet-5.6","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, "")
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400", resp.StatusCode)
+				}
+				if got := p.savings.TodayCloudSpendMicro(now); got != 420 {
+					t.Fatalf("cloud spend = %d, want 420", got)
+				}
+				errType, errMsg := decodeAnthropicError(t, body)
+				if errType != "invalid_request_error" || errMsg != "bad request" {
+					t.Fatalf("error = (%q, %q), want (invalid_request_error, bad request)", errType, errMsg)
+				}
+				if tc.wantShorten && len(body) >= maxLocalErrorBodyBytes {
+					t.Fatalf("client body len = %d, want shortened Anthropic error", len(body))
+				}
+			})
+		}
+	})
+
+	t.Run("large plain-text error is still shortened for the client", func(t *testing.T) {
+		t.Parallel()
+		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, pad)
+		})
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+
+		resp, body := postJSON(t, p, messagesPath, `{"model":"claude-sonnet-5.6","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, "")
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", resp.StatusCode)
+		}
+		errType, errMsg := decodeAnthropicError(t, body)
+		if errType != "api_error" || len(errMsg) != maxPlainErrorTextBytes {
+			t.Fatalf("error = (%q, len=%d), want (api_error, len=%d)", errType, len(errMsg), maxPlainErrorTextBytes)
+		}
+	})
+}
+
+func TestPricingStripsRoutingSuffixWithExactMatchFirst(t *testing.T) {
+	t.Parallel()
+
+	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, http.StatusOK, map[string]any{
+			"id":    "c1",
+			"model": "vendor/m:nitro",
+			"choices": []any{
+				map[string]any{"message": map[string]any{"role": "assistant", "content": "ok"}},
+			},
+			"usage": map[string]any{"prompt_tokens": 1000, "completion_tokens": 500},
+		})
+	})
+
+	t.Run("falls back to base model price when suffix is absent from catalog", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p, pricedModel("vendor/m", "0.000001", "0.000002"))
+
+		resp, body := postChat(t, p, `{"model":"vendor/m:nitro","messages":[{"role":"user","content":"hi"}]}`, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		// 1000*1 + 500*2 = 2000 microdollars.
+		if got := p.savings.TodayCloudSpendMicro(now); got != 2000 {
+			t.Fatalf("cloud spend = %d, want 2000", got)
+		}
+	})
+
+	t.Run("prefers exact suffixed model price over base model", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p,
+			pricedModel("vendor/m", "0.000001", "0.000002"),
+			pricedModel("vendor/m:nitro", "0.000003", "0.000004"),
+		)
+
+		resp, body := postChat(t, p, `{"model":"vendor/m:nitro","messages":[{"role":"user","content":"hi"}]}`, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		// 1000*3 + 500*4 = 5000 microdollars.
+		if got := p.savings.TodayCloudSpendMicro(now); got != 5000 {
+			t.Fatalf("cloud spend = %d, want 5000", got)
+		}
+	})
+}

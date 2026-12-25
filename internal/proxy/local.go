@@ -233,7 +233,10 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 			select {
 			case result = <-attempt.done:
 			default:
-				return s.raceSlowBurst(w, r, pool, backend, resolved, ep, attempt, cancel, release, cloudTried)
+				if s.slowBurst(w, r, resolved, ep, attempt, cancel, release, cloudTried) {
+					return nil
+				}
+				result = attempt.wait()
 			}
 		} else {
 			result = attempt.wait()
@@ -256,124 +259,63 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 	return nil
 }
 
-type cloudAttemptResult struct {
-	resp *http.Response
-	err  error
-}
-
-// raceSlowBurst runs the cloud request alongside a still-running slow local
-// attempt and serves whichever produces a usable answer first. A local failure
-// does not cancel the cloud request, and exactly one side wins via select.
-func (s *Server) raceSlowBurst(
+// slowBurst asks the cloud once while a slow local attempt keeps running.
+// It returns true when the request is done (cloud answered, its body could not
+// be prepared, or the client went away), and false to wait for local.
+func (s *Server) slowBurst(
 	w http.ResponseWriter,
 	r *http.Request,
-	pool *localPool,
-	backend *localBackend,
 	decision policy.Decision,
 	ep localEndpoint,
 	attempt *localFirstByteAttempt,
 	cancelLocal context.CancelFunc,
 	releaseLocal func(),
 	cloudTried *bool,
-) *localFailure {
-	writeErr := errorsFor(ep.family)
-	cloudBody, cloudModel, stripUsageEvent, err := s.prepareCloudBody(decision.TRBody, decision.View.Stream, ep.family, decision)
-	if err != nil {
+) bool {
+	giveUpLocal := func() {
 		cancelLocal()
 		attempt.closeWhenDone()
-		writeErr(w, policy.RouteTrustedRouter, policy.ReasonBurstSlow, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-		return nil
+		releaseLocal()
+	}
+	cloudBody, cloudModel, stripUsageEvent, err := s.prepareCloudBody(decision.TRBody, decision.View.Stream, ep.family, decision)
+	if err != nil {
+		giveUpLocal()
+		errorsFor(ep.family)(w, policy.RouteTrustedRouter, policy.ReasonBurstSlow, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
+		return true
 	}
 	*cloudTried = true
 	cloudCtx, cancelCloud := context.WithCancel(r.Context())
 	defer cancelCloud()
-	cloudCh := make(chan cloudAttemptResult, 1)
-	go func() {
-		resp, err := s.tr.RawPost(cloudCtx, ep.trPath, cloudBody, r.Header)
-		cloudCh <- cloudAttemptResult{resp: resp, err: err}
-	}()
-
-	closeCloudWhenDone := func(ch <-chan cloudAttemptResult) {
-		if ch == nil {
-			return
+	resp, err := s.tr.RawPost(cloudCtx, ep.trPath, cloudBody, r.Header)
+	if err != nil {
+		if r.Context().Err() != nil {
+			giveUpLocal()
+			return true
 		}
-		go func() {
-			if cr := <-ch; cr.resp != nil {
-				_ = cr.resp.Body.Close()
-			}
-		}()
+		logf("cloud: unreachable during %s: %s", policy.ReasonBurstSlow, localErrorMessage(err))
+		return false
 	}
-
-	localCh := attempt.done
-	var localFail *localFailure
-	for localCh != nil || cloudCh != nil {
-		select {
-		case res := <-localCh:
-			localCh = nil
-			if r.Context().Err() != nil {
-				if res.resp != nil {
-					_ = res.resp.Body.Close()
-				}
-				cancelCloud()
-				closeCloudWhenDone(cloudCh)
-				return nil
-			}
-			fail := s.finishLocalAttempt(pool, backend, decision, res)
-			if fail != nil {
-				if r.Context().Err() != nil {
-					cancelCloud()
-					closeCloudWhenDone(cloudCh)
-					return nil
-				}
-				// A local failure leaves the cloud request running; free the
-				// local slot now instead of holding it while cloud answers.
-				releaseLocal()
-				localFail = fail
-				continue
-			}
-			// Local answered before cloud headers: cancel cloud and serve local.
-			cancelCloud()
-			closeCloudWhenDone(cloudCh)
-			defer func() { _ = res.resp.Body.Close() }()
-			ep.respond(w, r, res.resp, decision, res.serverUsage)
-			return nil
-
-		case cr := <-cloudCh:
-			cloudCh = nil
-			if cr.err != nil {
-				cancelCloud()
-				if r.Context().Err() != nil {
-					cancelLocal()
-					if localCh != nil {
-						attempt.closeWhenDone()
-					}
-					return nil
-				}
-				logf("cloud: unreachable during %s: %s", policy.ReasonBurstSlow, localErrorMessage(cr.err))
-				continue
-			}
-			if cr.resp.StatusCode >= 400 && localCh != nil {
-				// The local server is still working on it: its answer is worth more than this error.
-				logf("cloud: status %d during %s; waiting for the local server", cr.resp.StatusCode, policy.ReasonBurstSlow)
-				stop := time.AfterFunc(s.localErrorTimeout(), cancelCloud)
-				errBody, _ := readBoundedBody(cr.resp.Body, maxUpstreamJSONBytes)
-				stop.Stop()
-				_ = cr.resp.Body.Close()
-				s.countUnusedCloudAnswer(errBody, policy.ReasonBurstSlow, ep.family, decision, cloudModel)
-				continue
-			}
-			// Cloud answered first: give up the local attempt and free its slot.
-			cancelLocal()
-			if localCh != nil {
-				attempt.closeWhenDone()
-			}
-			releaseLocal()
-			s.stats.countBurst(policy.ReasonBurstSlow)
-			s.serveCloudResponse(w, r, cr.resp, policy.ReasonBurstSlow, ep.family, decision, cloudBody, cloudModel, stripUsageEvent)
-			return nil
+	if resp.StatusCode >= 400 {
+		logf("cloud: status %d during %s; waiting for the local server", resp.StatusCode, policy.ReasonBurstSlow)
+		stop := time.AfterFunc(s.localErrorTimeout(), cancelCloud)
+		errBody, _ := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
+		stop.Stop()
+		_ = resp.Body.Close()
+		s.countUnusedCloudAnswer(errBody, policy.ReasonBurstSlow, ep.family, decision, cloudModel)
+		if r.Context().Err() != nil {
+			giveUpLocal()
+			return true
 		}
+		return false
 	}
-	return localFail
+	giveUpLocal()
+	if r.Context().Err() != nil {
+		_ = resp.Body.Close()
+		return true
+	}
+	s.stats.countBurst(policy.ReasonBurstSlow)
+	s.serveCloudResponse(w, r, resp, policy.ReasonBurstSlow, ep.family, decision, cloudBody, cloudModel, stripUsageEvent)
+	return true
 }
 
 // finishLocalAttempt evaluates a completed local attempt. It returns nil when
@@ -703,16 +645,10 @@ func classifyLocalResponse(resp *http.Response, model string) (policy.Reason, er
 		return "", err
 	}
 	resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(body), resp.Body), Closer: resp.Body}
-	if resp.StatusCode == http.StatusNotFound {
-		if bodyMentionsModelNotFound(body, model) {
-			return policy.ReasonBurstError, nil
-		}
-		return "", nil
-	}
-	if mentionsContextOverflow(body) {
+	if resp.StatusCode != http.StatusNotFound && mentionsContextOverflow(body) {
 		return policy.ReasonBurstContext, nil
 	}
-	if hasModelNotFoundCode(body) {
+	if bodyMentionsModelNotFound(body, model) {
 		return policy.ReasonBurstError, nil
 	}
 	return "", nil
