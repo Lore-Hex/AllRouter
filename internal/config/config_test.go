@@ -107,7 +107,8 @@ func TestParseValidationAndUsage(t *testing.T) {
 			t.Fatalf("usage missing %q:\n%s", want, usage.String())
 		}
 	}
-	cfg, err := Parse([]string{"-version"}, envLookup(nil), &bytes.Buffer{})
+	// The container listens on all addresses and gets its token only when it runs.
+	cfg, err := Parse([]string{"-version"}, envLookup(map[string]string{"ALLROUTER_LISTEN": ":8383"}), &bytes.Buffer{})
 	if err != nil {
 		t.Fatalf("Parse(-version) error = %v", err)
 	}

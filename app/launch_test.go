@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,9 @@ import (
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/proxy"
 )
+
+// Windows protects a file through its folder and reports no such modes.
+const hasFileModes = runtime.GOOS != "windows"
 
 func fakeJSONResp(req *http.Request, status int, body string, headers map[string]string) *http.Response {
 	rec := httptest.NewRecorder()
@@ -220,7 +224,7 @@ func TestClaudeLaunchExactEnvArgsAndSecretsStripped(t *testing.T) {
 	if !reflect.DeepEqual(h.invoked.Args, wantArgs) {
 		t.Fatalf("Args = %q, want %q", h.invoked.Args, wantArgs)
 	}
-	if dirMode != 0o700 || settingsMode != 0o600 {
+	if hasFileModes && (dirMode != 0o700 || settingsMode != 0o600) {
 		t.Fatalf("settings dir/file modes = %o/%o, want 700/600", dirMode, settingsMode)
 	}
 	if _, err := os.Stat(settingsFile); !os.IsNotExist(err) {
@@ -709,7 +713,7 @@ func TestModelSelectionAllBranches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("last-models.json not created next to state.json: %v", err)
 		}
-		if lastInfo.Mode().Perm() != 0o600 {
+		if hasFileModes && lastInfo.Mode().Perm() != 0o600 {
 			t.Fatalf("last-models.json mode = %o, want 600", lastInfo.Mode().Perm())
 		}
 
@@ -1199,7 +1203,7 @@ func TestProxyLogFileModesReplacementCapAndReporting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat %s: %v", logFile, err)
 		}
-		if info.Mode().Perm() != 0o600 {
+		if hasFileModes && info.Mode().Perm() != 0o600 {
 			t.Fatalf("log mode = %o, want 600", info.Mode().Perm())
 		}
 		data, err := os.ReadFile(logFile)

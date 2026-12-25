@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -58,7 +59,7 @@ func TestBurstyRouterKeepsItsOwnNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.LocalURL != "http://bursty" || cfg.TRAPIKey != "key" || cfg.StateFile != "/home/me/.bursty/state.json" {
+	if cfg.LocalURL != "http://bursty" || cfg.TRAPIKey != "key" || filepath.ToSlash(cfg.StateFile) != "/home/me/.bursty/state.json" {
 		t.Fatalf("cfg = %q %q %q", cfg.LocalURL, cfg.TRAPIKey, cfg.StateFile)
 	}
 	_, _ = Parse([]string{"-h"}, envLookup(nil), &usage)

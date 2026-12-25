@@ -1732,6 +1732,7 @@ func startAllRouter(t *testing.T, cfg allRouterConfig) *allRouterProcess {
 	}
 	cmd := exec.Command(allRouterBinary, args...)
 	cmd.Dir = repoRoot
+	cmd.SysProcAttr = canInterrupt
 	stderr := &bytes.Buffer{}
 	cmd.Stderr = stderr
 	exited := make(chan error, 1)
@@ -1783,7 +1784,7 @@ func (p *allRouterProcess) stop(t *testing.T) {
 	t.Helper()
 	p.stopOnce.Do(func() {
 		if p.cmd.Process != nil {
-			_ = p.cmd.Process.Signal(os.Interrupt)
+			_ = interrupt(p.cmd.Process)
 		}
 		select {
 		case <-p.exited:

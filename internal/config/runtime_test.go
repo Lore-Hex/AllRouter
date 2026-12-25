@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -28,7 +29,7 @@ func TestRuntimeConfigRoundTripAndPrivatePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat runtime config: %v", err)
 	}
-	if gotMode := info.Mode().Perm(); gotMode != 0o600 {
+	if gotMode := info.Mode().Perm(); runtime.GOOS != "windows" && gotMode != 0o600 {
 		t.Fatalf("runtime config mode = %o, want 600", gotMode)
 	}
 	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(file), ".*.tmp")); err != nil || len(matches) != 0 {

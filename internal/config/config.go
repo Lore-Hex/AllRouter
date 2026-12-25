@@ -297,6 +297,9 @@ func ParseWithOptions(args []string, lookupEnv func(string) (string, bool), outp
 			cfg.hasRoutingSettings = true
 		}
 	})
+	if cfg.PrintVersion {
+		return cfg, fs.Args(), nil // nothing else is needed to print it
+	}
 	if !cfg.backupModelsExplicit {
 		models, found, err := LoadRuntimeConfig(cfg.ConfigFile)
 		if err != nil && (cfg.configFileExplicit || !errors.Is(err, os.ErrPermission)) {
