@@ -142,7 +142,7 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 
 	localCfg := cfg
 	if reusing && len(probed.LocalServers) > 0 {
-		localCfg.LocalURL = strings.Join(probed.LocalServers, ",")
+		localCfg.LocalURL = strings.Join(restoreLocalCredentials(probed.LocalServers, cfg.LocalURLs()), ",")
 	}
 	locals, discovered := discoverLocalServers(ctx, &localCfg, autodetect.DefaultProbeTimeout, true, deps)
 	if reusing && !probed.Local && len(probed.LocalServers) == 0 && len(locals) > 0 {
@@ -239,6 +239,30 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 		return &exitError{code: exitCode}
 	}
 	return runErr
+}
+
+// restoreLocalCredentials matches credential-stripped addresses from a running
+// proxy's /stats back to this process's configured URLs so model discovery can
+// authenticate to those servers.
+func restoreLocalCredentials(probed, configured []string) []string {
+	byDisplay := make(map[string]string, len(configured))
+	for _, raw := range configured {
+		byDisplay[normalizedDisplayURL(raw)] = raw
+	}
+	out := slices.Clone(probed)
+	for i, raw := range probed {
+		if match, ok := byDisplay[normalizedDisplayURL(raw)]; ok {
+			out[i] = match
+		}
+	}
+	return out
+}
+
+func normalizedDisplayURL(raw string) string {
+	if normalized, err := autodetect.NormalizeBase(raw); err == nil {
+		raw = normalized
+	}
+	return config.DisplayURL(raw)
 }
 
 // partitionChatModels filters out embedding models and splits chat models into
@@ -678,12 +702,28 @@ var ownSecretEnv = []string{
 	"BURSTY_TOKEN",
 }
 
+// ownURLEnv lists URL settings for both products that are dropped from child
+// environments when an address in them may carry a user name or password.
+var ownURLEnv = []string{
+	"ALLROUTER_LOCAL_URL",
+	"BURSTY_LOCAL_URL",
+	"ALLROUTER_TR_BASE_URL",
+	"BURSTY_TR_BASE_URL",
+	"ALLROUTER_TR_CATALOG_URL",
+	"BURSTY_TR_CATALOG_URL",
+}
+
+func isEnvName(names []string, key string) bool {
+	return slices.ContainsFunc(names, func(s string) bool { return strings.EqualFold(s, key) })
+}
+
 func buildChildEnv(base []string, set map[string]string, remove ...string) []string {
 	out := make([]string, 0, len(base)+len(set))
 	for _, entry := range base {
-		if key, _, ok := strings.Cut(entry, "="); ok {
+		if key, val, ok := strings.Cut(entry, "="); ok {
 			if _, replaced := set[key]; replaced || slices.Contains(remove, key) ||
-				slices.ContainsFunc(ownSecretEnv, func(s string) bool { return strings.EqualFold(s, key) }) {
+				isEnvName(ownSecretEnv, key) ||
+				(isEnvName(ownURLEnv, key) && strings.Contains(val, "@")) {
 				continue
 			}
 		}
@@ -744,13 +784,17 @@ func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing b
 	if choice.ServerKind != "" && choice.ServerURL != "" {
 		where += fmt.Sprintf(" -> %s (%s)", choice.ServerKind, config.DisplayURL(choice.ServerURL))
 	} else if len(locals) > 0 {
-		where += fmt.Sprintf(" -> %s (%s)", locals[0].Flavor, locals[0].URL)
+		where += fmt.Sprintf(" -> %s (%s)", locals[0].Flavor, config.DisplayURL(locals[0].URL))
 	}
 
 	var notes []string
-	opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
-	if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud {
-		notes = append(notes, fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel))
+	// Only promise requests stay local when this process started the proxy; a
+	// running proxy may have its own aliases or -burst-fallback-model.
+	if !reusing {
+		opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
+		if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud {
+			notes = append(notes, fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel))
+		}
 	}
 	if choice.Model.ContextWindow > 0 && choice.Model.ContextWindow < minRecommendedContext {
 		notes = append(notes, fmt.Sprintf("warning: context window is %d tokens (< 32k; %s needs more) — %s",

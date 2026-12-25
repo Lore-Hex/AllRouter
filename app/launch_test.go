@@ -2479,3 +2479,350 @@ func TestUnknownContextWindowNoteAndUserOverride(t *testing.T) {
 		}
 	})
 }
+
+func TestReusingRunningProxyOmitsLocalOnlyNote(t *testing.T) {
+	ollama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+
+	startRunning := func(t *testing.T, port int, extra ...string) (*startedProxy, *pipeListener) {
+		t.Helper()
+		pl := newPipeListener(port)
+		args := append([]string{
+			"-listen", pl.Addr().String(),
+			"-state-file", "", "-config-file", "",
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+		}, extra...)
+		cfg, err := config.Parse(args, func(string) (string, bool) { return "", false }, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deps := defaultDeps()
+		deps.warmPricing = false
+		deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+		srv, err := startProxyServer(cfg, deps, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = srv.stop() })
+		return srv, pl
+	}
+
+	makeRT := func(addr string, pl *pipeListener) http.RoundTripper {
+		pipeRT := &http.Transport{DialContext: pl.DialContext}
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == addr {
+				return pipeRT.RoundTrip(r)
+			}
+			return ollama.RoundTrip(r)
+		})
+	}
+
+	t.Run("reusing running proxy with burst fallback does not claim requests stay local", func(t *testing.T) {
+		running, pl := startRunning(t, 45850, "-burst-fallback-model", "openai/gpt-4o-mini")
+		h := newTestHarness(t, nil, makeRT(running.addr, pl))
+		if err := runWithDeps([]string{"claude", "-listen", running.addr}, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 0 {
+			t.Fatalf("expected reuse of running proxy, listenLog=%v", h.listenLog)
+		}
+		if strings.Contains(h.stderr.String(), "stay local") || strings.Contains(h.stderr.String(), "-burst-fallback-model") {
+			t.Fatalf("reusing running proxy should not promise requests stay local:\n%s", h.stderr.String())
+		}
+	})
+
+	t.Run("starting own proxy still prints local-only note when cloud has no fallback", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"}, ollama)
+		if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 1 {
+			t.Fatalf("expected embedded proxy, listenLog=%v", h.listenLog)
+		}
+		if !strings.Contains(h.stderr.String(), "long or failed requests stay local") {
+			t.Fatalf("embedded proxy missing local-only note:\n%s", h.stderr.String())
+		}
+	})
+}
+
+func TestLaunchRedactsLocalURLCredentialsAndStripsChildEnv(t *testing.T) {
+	t.Run("fallback locals[0].URL in launch summary hides credentials", func(t *testing.T) {
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "127.0.0.1:1234" {
+				return nil, errors.New("connection refused")
+			}
+			switch r.URL.Path {
+			case "/v1/models":
+				return fakeJSONResp(r, 200, `{"data":[{"id":"local-llm"}]}`, nil), nil
+			case "/api/v0/models":
+				return fakeJSONResp(r, 200, `{"data":[{"id":"local-llm","type":"llm","loaded_context_length":65536,"capabilities":["tool_use"]}]}`, nil), nil
+			}
+			return fakeJSONResp(r, 404, `{}`, nil), nil
+		})
+		// Choosing an explicit cloud model leaves choice.ServerURL empty so
+		// printLaunchSummary falls back to locals[0].URL.
+		h := newTestHarness(t, map[string]string{
+			"ALLROUTER_LOCAL_URL":   "http://alice:secretpw@127.0.0.1:1234",
+			"TRUSTEDROUTER_API_KEY": "tr_key",
+		}, rt)
+		if err := runWithDeps([]string{"claude", "-model", "openai/gpt-4o"}, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		out := h.stderr.String()
+		if strings.Contains(out, "alice") || strings.Contains(out, "secretpw") {
+			t.Fatalf("launch summary leaked credentials:\n%s", out)
+		}
+		if !strings.Contains(out, "http://127.0.0.1:1234/v1") {
+			t.Fatalf("launch summary missing redacted local URL:\n%s", out)
+		}
+	})
+
+	t.Run("strips brand URL vars with userinfo from child env and keeps plain ones", func(t *testing.T) {
+		ollama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+		credEnv := map[string]string{
+			"ALLROUTER_LOCAL_URL":      "http://alice:pw1@127.0.0.1:11434",
+			"BURSTY_LOCAL_URL":         "http://127.0.0.1:11434,http://bob:pw2@127.0.0.1:1234",
+			"ALLROUTER_TR_BASE_URL":    "https://carol:pw3@tr.example/v1",
+			"BURSTY_TR_BASE_URL":       "https://useronly@tr.example/v1",
+			"ALLROUTER_TR_CATALOG_URL": "https://:pw4@catalog.example/v1",
+			"BURSTY_TR_CATALOG_URL":    "https://dave:sec%zz@catalog.example/v1",
+		}
+		plainEnv := map[string]string{
+			"ALLROUTER_LOCAL_URL":      "http://127.0.0.1:11434,http://127.0.0.1:1234",
+			"BURSTY_LOCAL_URL":         "http://127.0.0.1:11434/v1",
+			"ALLROUTER_TR_BASE_URL":    "https://api.trustedrouter.com/v1",
+			"BURSTY_TR_BASE_URL":       "HTTP://127.0.0.1:9000/v1",
+			"ALLROUTER_TR_CATALOG_URL": "https://trustedrouter.com/v1",
+			"BURSTY_TR_CATALOG_URL":    "https://trustedrouter.com/v1",
+		}
+
+		for _, prod := range []Brand{AllRouter, BurstyRouter} {
+			for _, tool := range []string{"claude", "codex"} {
+				t.Run(prod.Slug+"/"+tool+"/strips credentials", func(t *testing.T) {
+					brand.Use(prod)
+					t.Cleanup(func() { brand.Use(AllRouter) })
+
+					h := newTestHarness(t, credEnv, ollama)
+					if err := runWithDeps([]string{tool, "-local-url", "http://127.0.0.1:11434"}, "v1", h.deps); err != nil {
+						t.Fatalf("err = %v", err)
+					}
+					env := envToMap(h.invoked.Env)
+					for k := range credEnv {
+						if v, present := env[k]; present {
+							t.Errorf("%s %s inherited %s=%q", prod.Slug, tool, k, v)
+						}
+					}
+				})
+
+				t.Run(prod.Slug+"/"+tool+"/keeps plain URLs", func(t *testing.T) {
+					brand.Use(prod)
+					t.Cleanup(func() { brand.Use(AllRouter) })
+
+					h := newTestHarness(t, plainEnv, ollama)
+					if err := runWithDeps([]string{tool, "-local-url", "http://127.0.0.1:11434"}, "v1", h.deps); err != nil {
+						t.Fatalf("err = %v", err)
+					}
+					env := envToMap(h.invoked.Env)
+					for k, want := range plainEnv {
+						if got := env[k]; got != want {
+							t.Errorf("%s %s env[%s] = %q, want %q", prod.Slug, tool, k, got, want)
+						}
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestReuseRunningProxyRestoresLocalCredentials(t *testing.T) {
+	// Serve an authenticated local server over an in-memory pipeListener so Go's
+	// real http.Transport encodes Basic auth on the wire.
+	localPL := newPipeListener(45861)
+	localMux := http.NewServeMux()
+	localMux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "alice" || pass != "secretpw" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"private-coder","owned_by":"vllm","max_model_len":65536}]}`)
+	})
+	localSrv := &http.Server{Handler: localMux}
+	go func() { _ = localSrv.Serve(localPL) }()
+	t.Cleanup(func() { _ = localSrv.Close() })
+
+	// Start a real proxy configured with the same credentials; its /stats
+	// returns local_servers with credentials stripped.
+	proxyPL := newPipeListener(45860)
+	localURLWithCreds := "http://alice:secretpw@" + localPL.Addr().String()
+	cfg, err := config.Parse([]string{
+		"-listen", proxyPL.Addr().String(),
+		"-state-file", "", "-config-file", "",
+		"-local-url", localURLWithCreds,
+	}, func(string) (string, bool) { return "", false }, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pDeps := defaultDeps()
+	pDeps.warmPricing = false
+	pDeps.listen = func(string, string) (net.Listener, error) { return proxyPL, nil }
+	running, err := startProxyServer(cfg, pDeps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = running.stop() })
+
+	rt := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case proxyPL.Addr().String():
+				return proxyPL.DialContext(ctx, network, addr)
+			case localPL.Addr().String():
+				return localPL.DialContext(ctx, network, addr)
+			}
+			return nil, errors.New("connection refused")
+		},
+	}
+
+	h := newTestHarness(t, map[string]string{
+		"ALLROUTER_LOCAL_URL": localURLWithCreds,
+	}, rt)
+	if err := runWithDeps([]string{"claude", "-listen", running.addr, "-state-file", ""}, "v1", h.deps); err != nil {
+		t.Fatalf("runWithDeps() error = %v\nstderr:\n%s", err, h.stderr.String())
+	}
+	if len(h.listenLog) != 0 {
+		t.Fatalf("expected reuse of running proxy, listenLog=%v", h.listenLog)
+	}
+	env := envToMap(h.invoked.Env)
+	if env["ANTHROPIC_BASE_URL"] != "http://"+running.addr {
+		t.Fatalf("ANTHROPIC_BASE_URL = %q, want http://%s", env["ANTHROPIC_BASE_URL"], running.addr)
+	}
+	if env["ANTHROPIC_MODEL"] != "private-coder" {
+		t.Fatalf("ANTHROPIC_MODEL = %q, want private-coder", env["ANTHROPIC_MODEL"])
+	}
+	if _, leaked := env["ALLROUTER_LOCAL_URL"]; leaked {
+		t.Fatal("ALLROUTER_LOCAL_URL with credentials leaked into child env")
+	}
+	if out := h.stderr.String(); strings.Contains(out, "alice") || strings.Contains(out, "secretpw") {
+		t.Fatalf("stderr leaked credentials:\n%s", out)
+	}
+}
+
+func TestSharedModelUsesSmallestKnownContextWindow(t *testing.T) {
+	// Server 1 (Ollama, richer metadata: tools=yes, max=131072) reports 65536
+	// for shared-coder and also carries a non-tool model to confirm tools=yes
+	// from Ollama is preserved when merging.
+	// Server 2 (vLLM, less metadata) reports 4096 for shared-coder.
+	makeRT := func(ollamaCtx, vllmCtx int) http.RoundTripper {
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "127.0.0.1:11434":
+				switch r.URL.Path {
+				case "/v1/models":
+					return fakeJSONResp(r, 200, `{"data":[{"id":"shared-coder"},{"id":"chat-only"}]}`, nil), nil
+				case "/api/tags":
+					return fakeJSONResp(r, 200, `{"models":[{"name":"shared-coder"},{"name":"chat-only"}]}`, nil), nil
+				case "/api/ps":
+					if ollamaCtx > 0 {
+						body, _ := json.Marshal(map[string]any{"models": []map[string]any{
+							{"name": "shared-coder", "context_length": ollamaCtx},
+							{"name": "chat-only", "context_length": 65536},
+						}})
+						return fakeJSONResp(r, 200, string(body), nil), nil
+					}
+					return fakeJSONResp(r, 200, `{"models":[]}`, nil), nil
+				case "/api/show":
+					var req struct{ Model string }
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					if req.Model == "chat-only" {
+						return fakeJSONResp(r, 200, `{"capabilities":["completion"],"model_info":{"qwen3.context_length":131072}}`, nil), nil
+					}
+					return fakeJSONResp(r, 200, `{"capabilities":["completion","tools"],"model_info":{"qwen3.context_length":131072}}`, nil), nil
+				}
+			case "127.0.0.1:8000":
+				if r.URL.Path == "/v1/models" {
+					item := map[string]any{"id": "shared-coder", "owned_by": "vllm"}
+					if vllmCtx > 0 {
+						item["max_model_len"] = vllmCtx
+					}
+					body, _ := json.Marshal(map[string]any{"data": []any{item}})
+					return fakeJSONResp(r, 200, string(body), nil), nil
+				}
+			}
+			return nil, errors.New("connection refused")
+		})
+	}
+
+	orders := []struct {
+		name string
+		urls string
+	}{
+		{"richer-larger first", "http://127.0.0.1:11434,http://127.0.0.1:8000"},
+		{"smaller-leaner first", "http://127.0.0.1:8000,http://127.0.0.1:11434"},
+	}
+
+	for _, ord := range orders {
+		t.Run(ord.name+"/claude", func(t *testing.T) {
+			h := newTestHarness(t, nil, makeRT(65536, 4096))
+			var settingsCtx string
+			h.onRun = func(inv toolInvocation) {
+				raw, err := os.ReadFile(inv.Args[1])
+				if err != nil {
+					t.Errorf("read settings: %v", err)
+					return
+				}
+				var parsed struct {
+					Env map[string]string `json:"env"`
+				}
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Errorf("unmarshal settings: %v", err)
+					return
+				}
+				settingsCtx = parsed.Env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+			}
+			if err := runWithDeps([]string{"claude", "-local-url", ord.urls}, "v1", h.deps); err != nil {
+				t.Fatalf("claude err = %v", err)
+			}
+			env := envToMap(h.invoked.Env)
+			if env["ANTHROPIC_MODEL"] != "shared-coder" {
+				t.Fatalf("ANTHROPIC_MODEL = %q, want shared-coder (tools=yes preserved)", env["ANTHROPIC_MODEL"])
+			}
+			if env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != "4096" || settingsCtx != "4096" {
+				t.Fatalf("context env=%q settings=%q, want 4096", env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], settingsCtx)
+			}
+			if !strings.Contains(h.stderr.String(), "4096 token") {
+				t.Fatalf("stderr missing 4096 context warning:\n%s", h.stderr.String())
+			}
+		})
+
+		t.Run(ord.name+"/codex", func(t *testing.T) {
+			h := newTestHarness(t, nil, makeRT(65536, 4096))
+			if err := runWithDeps([]string{"codex", "-local-url", ord.urls}, "v1", h.deps); err != nil {
+				t.Fatalf("codex err = %v", err)
+			}
+			if !containsPair(h.invoked.Args, "-c", `model="shared-coder"`) {
+				t.Fatalf("codex args missing model=shared-coder: %q", h.invoked.Args)
+			}
+			if !containsPair(h.invoked.Args, "-c", "model_context_window=4096") {
+				t.Fatalf("codex args = %q, want -c model_context_window=4096", h.invoked.Args)
+			}
+		})
+
+		t.Run(ord.name+"/unloaded richer server still keeps tools and uses known smaller window", func(t *testing.T) {
+			h := newTestHarness(t, nil, makeRT(0, 4096))
+			if err := runWithDeps([]string{"claude", "-local-url", ord.urls}, "v1", h.deps); err != nil {
+				t.Fatalf("claude err = %v", err)
+			}
+			env := envToMap(h.invoked.Env)
+			if env["ANTHROPIC_MODEL"] != "shared-coder" || env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != "4096" {
+				t.Fatalf("model=%q ctx=%q, want shared-coder / 4096", env["ANTHROPIC_MODEL"], env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"])
+			}
+			if !strings.Contains(h.stderr.String(), "max 131072") {
+				t.Fatalf("stderr missing richer server max context 131072:\n%s", h.stderr.String())
+			}
+		})
+	}
+}

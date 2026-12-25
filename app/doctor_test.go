@@ -836,3 +836,79 @@ func TestDoctorStripsOwnSecretsFromToolVersionCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestDoctorRedactsURLCredentialsInErrorsAndChildEnv(t *testing.T) {
+	t.Run("invalid -tr-base-url hides credentials", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{
+			"TRUSTEDROUTER_API_KEY": "tr_key",
+			"ALLROUTER_TR_BASE_URL": "alice:secretpw@badhost",
+		}, ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"}))
+
+		err := runWithDeps([]string{"doctor", "-json"}, "v1", h.deps)
+		var ee *exitError
+		if !errors.As(err, &ee) || ee.code != 1 {
+			t.Fatalf("err = %v, want exit 1", err)
+		}
+		out := h.stdout.String() + h.stderr.String()
+		if strings.Contains(out, "alice") || strings.Contains(out, "secretpw") {
+			t.Fatalf("doctor leaked credentials in invalid -tr-base-url error:\n%s", out)
+		}
+		if !strings.Contains(out, "badhost") {
+			t.Fatalf("doctor output missing host:\n%s", out)
+		}
+	})
+
+	t.Run("unreachable local and cloud URLs strip userinfo from *url.Error", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{
+			"TRUSTEDROUTER_API_KEY": "tr_key",
+			"ALLROUTER_TR_BASE_URL": "http://trtoken@tr.test/v1",
+			"ALLROUTER_LOCAL_URL":   "http://localtoken@127.0.0.1:1234",
+		}, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		}))
+
+		err := runWithDeps([]string{"doctor", "-json"}, "v1", h.deps)
+		var ee *exitError
+		if !errors.As(err, &ee) || ee.code != 1 {
+			t.Fatalf("err = %v, want exit 1", err)
+		}
+		out := h.stdout.String() + h.stderr.String()
+		for _, secret := range []string{"trtoken", "localtoken"} {
+			if strings.Contains(out, secret) {
+				t.Fatalf("doctor leaked %q in unreachable error:\n%s", secret, out)
+			}
+		}
+	})
+
+	t.Run("tool version check strips credential-bearing URL env vars and keeps plain ones", func(t *testing.T) {
+		var mu sync.Mutex
+		seenEnv := map[string]map[string]string{}
+		h := newTestHarness(t, map[string]string{
+			"ALLROUTER_LOCAL_URL":   "http://alice:pw@127.0.0.1:11434",
+			"BURSTY_TR_BASE_URL":    "https://api.trustedrouter.com/v1",
+			"BURSTY_TR_CATALOG_URL": "https://bob:pw2@catalog.example/v1",
+			"ALLROUTER_TR_BASE_URL": "https://api.trustedrouter.com/v1",
+		}, ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"}))
+		h.deps.commandOutput = func(_ context.Context, path string, env []string, _ ...string) ([]byte, error) {
+			mu.Lock()
+			seenEnv[path] = envToMap(env)
+			mu.Unlock()
+			return []byte("1.0.0\n"), nil
+		}
+		if err := runWithDeps([]string{"doctor", "-json", "-cloud=off", "-local-url", "http://127.0.0.1:11434"}, "v1", h.deps); err != nil {
+			t.Fatalf("doctor err = %v", err)
+		}
+		for _, tool := range []string{"/usr/local/bin/claude", "/usr/local/bin/codex"} {
+			env := seenEnv[tool]
+			if _, present := env["ALLROUTER_LOCAL_URL"]; present {
+				t.Errorf("%s inherited credential ALLROUTER_LOCAL_URL", tool)
+			}
+			if _, present := env["BURSTY_TR_CATALOG_URL"]; present {
+				t.Errorf("%s inherited credential BURSTY_TR_CATALOG_URL", tool)
+			}
+			if env["BURSTY_TR_BASE_URL"] != "https://api.trustedrouter.com/v1" || env["ALLROUTER_TR_BASE_URL"] != "https://api.trustedrouter.com/v1" {
+				t.Errorf("%s lost plain TR_BASE_URL vars: %#v", tool, env)
+			}
+		}
+	})
+}

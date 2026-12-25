@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -139,7 +140,7 @@ func doctorCheckLocals(ctx context.Context, cfg config.Config, deps runtimeDeps,
 	for _, srv := range servers {
 		name, address := fmt.Sprintf("local (%s)", srv.Flavor), config.DisplayURL(srv.URL)
 		if !srv.ModelCountKnown {
-			msg := fmt.Sprintf("%s unreachable (%s)", address, cleanErrorText(srv.probeErr.Error(), secrets...))
+			msg := fmt.Sprintf("%s unreachable (%s)", address, cleanError(srv.probeErr, secrets...))
 			checks = append(checks, fail(name, msg, localStartFix(srv.Flavor, address)))
 			continue
 		}
@@ -243,13 +244,13 @@ func doctorCheckCloud(ctx context.Context, cfg config.Config, deps runtimeDeps, 
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.TRBaseURL), "/")
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return fail("cloud", fmt.Sprintf("invalid -tr-base-url %q", cfg.TRBaseURL), "set -tr-base-url to a valid https://.../v1 URL")
+		return fail("cloud", fmt.Sprintf("invalid -tr-base-url %q", config.DisplayURL(cfg.TRBaseURL)), "set -tr-base-url to a valid https://.../v1 URL")
 	}
 	host := parsed.Host
 
 	status, _, body, err := httpGET(ctx, deps.httpClient, baseURL+"/key", strings.TrimSpace(cfg.TRAPIKey), doctorCheckTimeout, maxDoctorCloudBytes)
 	if err != nil {
-		return fail("cloud", fmt.Sprintf("cannot reach %s (%s)", host, cleanErrorText(err.Error(), secrets...)), "check network access or -tr-base-url")
+		return fail("cloud", fmt.Sprintf("cannot reach %s (%s)", host, cleanError(err, secrets...)), "check network access or -tr-base-url")
 	}
 	serverMsg := cleanErrorText(extractCloudErrorMessage(body), secrets...)
 	statusText := strings.TrimSpace(fmt.Sprintf("%d %s", status, http.StatusText(status)))
@@ -342,6 +343,15 @@ func extractCloudErrorMessage(body []byte) string {
 		return msg
 	}
 	return ""
+}
+
+// cleanError strips any userinfo from a *url.Error before cleaning the text.
+func cleanError(err error, secrets ...string) string {
+	msg := err.Error()
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		msg = fmt.Sprintf("%s %q: %s", ue.Op, config.DisplayURL(ue.URL), ue.Err)
+	}
+	return cleanErrorText(msg, secrets...)
 }
 
 // cleanErrorText reduces external error text to a single control-free line,

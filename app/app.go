@@ -517,9 +517,13 @@ func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout 
 	for _, list := range perServer {
 		for _, item := range list {
 			if idx, dup := seen[item.Model.Name]; dup {
+				// Use the smallest known context window across servers that carry
+				// this model so tools do not send prompts the smaller server rejects.
+				ctxWindow := smallestKnownContext(merged[idx].Model.ContextWindow, item.Model.ContextWindow)
 				if modelInfoRichness(item.Model) > modelInfoRichness(merged[idx].Model) {
 					merged[idx] = item
 				}
+				merged[idx].Model.ContextWindow = ctxWindow
 				continue
 			}
 			seen[item.Model.Name] = len(merged)
@@ -529,10 +533,20 @@ func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout 
 	return servers, merged
 }
 
+func smallestKnownContext(a, b int) int {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	return min(a, b)
+}
+
 func modelInfoRichness(m localinfo.Model) int {
 	score := 0
 	if m.ContextWindow > 0 {
-		score += 4
+		score++
 	}
 	if m.MaxContextWindow > 0 {
 		score += 2
