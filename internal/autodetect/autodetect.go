@@ -80,18 +80,18 @@ func DetectAll(ctx context.Context, probes []Probe, timeout time.Duration, clien
 	seen := make(map[string]bool, len(results))
 	var found []Result
 	for _, result := range results {
-		if result == nil || seen[canonicalLoopback(result.URL)] {
+		if result == nil || seen[CanonicalLoopback(result.URL)] {
 			continue
 		}
-		seen[canonicalLoopback(result.URL)] = true
+		seen[CanonicalLoopback(result.URL)] = true
 		found = append(found, *result)
 	}
 	return found
 }
 
-// canonicalLoopback treats localhost and 127.0.0.1 as one address, so
+// CanonicalLoopback treats localhost and 127.0.0.1 as one address, so
 // OLLAMA_HOST=localhost:11434 is not counted as a second server.
-func canonicalLoopback(baseURL string) string {
+func CanonicalLoopback(baseURL string) string {
 	parsed, err := url.Parse(baseURL)
 	if err != nil {
 		return baseURL
@@ -137,10 +137,37 @@ func ProbeServer(ctx context.Context, probe Probe, timeout time.Duration, client
 		return Result{}, err
 	}
 	return Result{
-		Name:       flavorName(probe.Name, baseURL),
+		Name:       detectFlavor(probe.Name, baseURL, resp.Header, payload.Data),
 		URL:        baseURL,
 		ModelCount: len(payload.Data),
 	}, nil
+}
+
+// detectFlavor keeps an explicit flavor, otherwise checks response hints
+// (for servers on non-default ports) before falling back to port guesses.
+func detectFlavor(name, baseURL string, header http.Header, data []json.RawMessage) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed != "" && trimmed != "OpenAI-compatible" {
+		return trimmed
+	}
+	if strings.Contains(strings.ToLower(header.Get("Server")), "llama.cpp") {
+		return "llama.cpp"
+	}
+	for _, raw := range data {
+		var item struct {
+			OwnedBy string `json:"owned_by"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(item.OwnedBy)) {
+		case "llamacpp":
+			return "llama.cpp"
+		case "vllm":
+			return "vLLM"
+		}
+	}
+	return flavorName("", baseURL)
 }
 
 // NormalizeBase returns an OpenAI-compatible base URL ending in /v1.

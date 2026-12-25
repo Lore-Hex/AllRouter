@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"flag"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -328,6 +330,63 @@ func TestParseAliases(t *testing.T) {
 				t.Fatalf("aliases=%#v, want %#v", cfg.Aliases, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseWithOptions(t *testing.T) {
+	t.Parallel()
+
+	var model string
+	cfg, rest, err := ParseWithOptions(
+		[]string{"-model", "qwen3:32b", "-local-url", "http://local", "--", "--resume", "-p", "hi"},
+		envLookup(nil),
+		&bytes.Buffer{},
+		ParseOptions{
+			Command: "claude",
+			Extra:   func(fs *flag.FlagSet) { fs.StringVar(&model, "model", "", "model name") },
+		},
+	)
+	if err != nil {
+		t.Fatalf("ParseWithOptions() error = %v", err)
+	}
+	if model != "qwen3:32b" || cfg.LocalURL != "http://local" {
+		t.Fatalf("model=%q local=%q", model, cfg.LocalURL)
+	}
+	wantRest := []string{"--resume", "-p", "hi"}
+	if !reflect.DeepEqual(rest, wantRest) {
+		t.Fatalf("rest = %q, want %q", rest, wantRest)
+	}
+
+	// Non-flag argument also stops flag parsing and passes everything onward.
+	model = ""
+	_, rest, err = ParseWithOptions(
+		[]string{"-model", "qwen3:32b", "fix", "--verbose"},
+		envLookup(nil),
+		&bytes.Buffer{},
+		ParseOptions{
+			Command: "claude",
+			Extra:   func(fs *flag.FlagSet) { fs.StringVar(&model, "model", "", "model name") },
+		},
+	)
+	if err != nil {
+		t.Fatalf("ParseWithOptions(non-flag) error = %v", err)
+	}
+	if !reflect.DeepEqual(rest, []string{"fix", "--verbose"}) {
+		t.Fatalf("rest = %q", rest)
+	}
+
+	// AllowInsecureListen lets doctor inspect exposed listeners without failing parse.
+	cfg, _, err = ParseWithOptions(
+		[]string{"-listen", "0.0.0.0:8383"},
+		envLookup(nil),
+		&bytes.Buffer{},
+		ParseOptions{Command: "doctor", AllowInsecureListen: true},
+	)
+	if err != nil {
+		t.Fatalf("ParseWithOptions(AllowInsecureListen) error = %v", err)
+	}
+	if cfg.Listen != "0.0.0.0:8383" || IsLoopback(cfg.Listen) {
+		t.Fatalf("listen = %q, IsLoopback = %v", cfg.Listen, IsLoopback(cfg.Listen))
 	}
 }
 

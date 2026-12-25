@@ -108,6 +108,23 @@ func TestNormalizeBase(t *testing.T) {
 	}
 }
 
+func TestProbeServerDetectsFlavorOnCustomPort(t *testing.T) {
+	t.Parallel()
+
+	client := probeClient(map[string]probeResponse{
+		"llama.test:9001": {status: http.StatusOK, body: `{"data":[{"id":"m","owned_by":"llamacpp"}]}`},
+		"vllm.test:9002":  {status: http.StatusOK, body: `{"data":[{"id":"m","owned_by":"vllm"}]}`},
+	})
+	res, err := ProbeServer(context.Background(), Probe{Name: "OpenAI-compatible", URL: "http://llama.test:9001"}, 20*time.Millisecond, client)
+	if err != nil || res.Name != "llama.cpp" {
+		t.Fatalf("ProbeServer(llama.cpp) = %#v, %v", res, err)
+	}
+	res, err = ProbeServer(context.Background(), Probe{URL: "http://vllm.test:9002"}, 20*time.Millisecond, client)
+	if err != nil || res.Name != "vLLM" {
+		t.Fatalf("ProbeServer(vLLM) = %#v, %v", res, err)
+	}
+}
+
 type probeResponse struct {
 	delay  time.Duration
 	status int

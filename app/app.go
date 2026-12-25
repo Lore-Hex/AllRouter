@@ -6,24 +6,33 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/autodetect"
 	"github.com/Lore-Hex/AllRouter/internal/brand"
 	"github.com/Lore-Hex/AllRouter/internal/config"
+	"github.com/Lore-Hex/AllRouter/internal/localinfo"
 	"github.com/Lore-Hex/AllRouter/internal/proxy"
 )
 
@@ -36,14 +45,78 @@ var (
 	BurstyRouter = brand.BurstyRouter
 )
 
+const (
+	proxyProbeTimeout  = 1500 * time.Millisecond
+	maxProxyProbeBytes = 256 << 10
+)
+
+// exitError carries a process exit status. When msg is empty the command has
+// already written its output (for example a child tool's exit code or doctor).
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e *exitError) Error() string { return e.msg }
+
+// runtimeDeps isolates OS, terminal, network, and process execution so
+// commands can be tested without real tools or open sockets.
+type runtimeDeps struct {
+	stdin         io.Reader
+	stdout        io.Writer
+	stderr        io.Writer
+	isTerminal    func() bool
+	lookupEnv     func(string) (string, bool)
+	environ       func() []string
+	lookPath      func(string) (string, error)
+	runTool       func(toolInvocation) (int, error)
+	commandOutput func(ctx context.Context, path string, args ...string) ([]byte, error)
+	httpClient    *http.Client
+	listen        func(network, address string) (net.Listener, error)
+	randReader    io.Reader
+	warmPricing   bool
+}
+
+func defaultDeps() runtimeDeps {
+	return runtimeDeps{
+		stdin:         os.Stdin,
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+		isTerminal:    func() bool { return isTerminalFile(os.Stdin) && isTerminalFile(os.Stderr) },
+		lookupEnv:     os.LookupEnv,
+		environ:       os.Environ,
+		lookPath:      exec.LookPath,
+		runTool:       defaultRunTool,
+		commandOutput: defaultCommandOutput,
+		httpClient:    &http.Client{},
+		listen:        net.Listen,
+		randReader:    rand.Reader,
+		warmPricing:   true,
+	}
+}
+
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 // Main runs the program for one product and exits on failure. An empty version
 // is replaced with the one Go recorded when it built the binary.
 func Main(product Brand, version string) {
 	brand.Use(product)
 	log.SetFlags(log.LstdFlags)
-	if err := run(os.Args[1:], resolveVersion(version)); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", product.Slug, err)
-		os.Exit(1)
+	if err := runWithDeps(os.Args[1:], resolveVersion(version), defaultDeps()); err != nil {
+		code, msg := 1, err.Error()
+		if ee, ok := errors.AsType[*exitError](err); ok {
+			code, msg = ee.code, ee.msg
+		}
+		if msg != "" {
+			fmt.Fprintf(os.Stderr, "%s: %s\n", product.Slug, msg)
+		}
+		os.Exit(code)
 	}
 }
 
@@ -64,135 +137,379 @@ type localBannerInfo struct {
 	ModelCount      int
 	ModelCountKnown bool
 	Autodetected    bool
+	rawURL          string
+	probeErr        error
 }
 
-func run(args []string, version string) error {
-	cfg, err := config.Parse(args, os.LookupEnv, os.Stderr)
+func parseCommandConfig(args []string, version string, deps runtimeDeps, opts config.ParseOptions) (config.Config, []string, bool, error) {
+	cfg, rest, err := config.ParseWithOptions(args, deps.lookupEnv, deps.stderr, opts)
 	if errors.Is(err, flag.ErrHelp) {
-		return nil
+		return config.Config{}, nil, true, nil
 	}
-	if err != nil {
-		return err
+	if err == nil && cfg.PrintVersion {
+		fmt.Fprintln(deps.stdout, version)
+		return config.Config{}, nil, true, nil
 	}
-	if cfg.PrintVersion {
-		fmt.Fprintln(os.Stdout, version)
-		return nil
+	return cfg, rest, false, err
+}
+
+func runWithDeps(args []string, version string, deps runtimeDeps) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "claude":
+			return runLaunch(toolClaude, args[1:], version, deps)
+		case "codex":
+			return runLaunch(toolCodex, args[1:], version, deps)
+		case "doctor":
+			return runDoctor(args[1:], version, deps)
+		}
 	}
 
-	locals := findLocalServers(context.Background(), &cfg)
+	cfg, _, done, err := parseCommandConfig(args, version, deps, config.ParseOptions{})
+	if done || err != nil {
+		return err
+	}
+
+	locals, _ := discoverLocalServers(context.Background(), &cfg, autodetect.DefaultProbeTimeout, false, deps)
 	if err := config.ValidateRuntime(cfg); err != nil {
 		return err
 	}
-	handler, err := proxy.New(cfg)
+	// Bind before printing the banner, so a busy port is reported instead of a
+	// URL that some other program is answering.
+	srv, err := startProxyServer(cfg, deps, nil)
 	if err != nil {
 		return err
 	}
-	defer handler.Close()
-	// Bind before the banner, so a busy port is reported instead of a URL
-	// that some other program is answering.
-	listener, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w (is another copy running? choose a port with -listen)", cfg.Listen, err)
+	defer srv.stop()
+	printBootBanner(deps.stderr, version, cfg, locals, srv.handler.SavingsTotals())
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	for {
+		select {
+		case err := <-srv.errCh:
+			return err
+		case sig := <-sigCh:
+			if sig == syscall.SIGHUP {
+				srv.handler.HandleSIGHUP()
+				continue
+			}
+			signal.Stop(sigCh) // a second interrupt ends the process at once
+			return srv.stop()
+		}
 	}
-	go handler.WarmPricingCatalog()
-	printBootBanner(os.Stderr, version, cfg, locals, handler.SavingsTotals())
-	return serve(listener, handler)
 }
 
-// serve runs until interrupted, then lets requests in progress finish.
-func serve(listener net.Listener, handler *proxy.Server) error {
+type startedProxy struct {
+	handler *proxy.Server
+	addr    string
+	errCh   <-chan error
+	stop    func() error
+}
+
+// startProxyServer constructs the proxy, binds cfg.Listen, and serves until stop
+// is called. stop shuts down gracefully, closes the proxy, and is idempotent.
+func startProxyServer(cfg config.Config, deps runtimeDeps, failed *atomic.Int64) (*startedProxy, error) {
+	handler, err := proxy.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	listener, err := deps.listen("tcp", cfg.Listen)
+	if err != nil {
+		handler.Close()
+		return nil, fmt.Errorf("listen on %s: %w (is another copy running? choose a port with -listen)", cfg.Listen, err)
+	}
+	if deps.warmPricing {
+		go handler.WarmPricingCatalog()
+	}
 	server := &http.Server{
-		Handler:           handler,
+		Handler:           proxyHandler(handler, failed),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
 
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(hup)
-	go func() {
-		for range hup {
-			handler.HandleSIGHUP()
-		}
-	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	errCh := make(chan error, 1)
-	go func() { errCh <- server.Serve(listener) }()
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-	}
-	stop() // a second interrupt ends the process at once
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("%s: closing connections that did not finish: %v", brand.Active().Slug, err)
-		_ = server.Close()
-	}
-	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
-}
-
-// findLocalServers fills in cfg.LocalURL from the servers running on this
-// computer when none is configured, and describes them for the banner.
-func findLocalServers(ctx context.Context, cfg *config.Config) []localBannerInfo {
-	var infos []localBannerInfo
-	if cfg.HasLocal() {
-		for _, url := range cfg.LocalURLs() {
-			if cfg.NoAutodetect {
-				infos = append(infos, configuredLocalInfo(url))
-			} else {
-				infos = append(infos, inspectConfiguredLocal(ctx, url))
+	var once sync.Once
+	var serveErr error
+	stop := func() error {
+		once.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := server.Shutdown(ctx); err != nil {
+				log.Printf("%s: closing connections that did not finish: %v", brand.Active().Slug, err)
+				_ = server.Close()
 			}
-		}
-		return infos
-	}
-	if cfg.NoAutodetect {
-		return nil
-	}
-	var urls []string
-	for _, result := range autodetect.DetectAll(ctx, autodetect.DefaultProbes(os.LookupEnv), 0, nil) {
-		urls = append(urls, result.URL)
-		infos = append(infos, localBannerInfo{
-			URL:             result.URL,
-			Flavor:          result.Name,
-			ModelCount:      result.ModelCount,
-			ModelCountKnown: true,
-			Autodetected:    true,
+			if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serveErr = err
+			}
+			handler.Close()
 		})
+		return serveErr
 	}
-	cfg.LocalURL = strings.Join(urls, ",")
-	return infos
+	return &startedProxy{handler: handler, addr: listener.Addr().String(), errCh: done, stop: stop}, nil
 }
 
-func inspectConfiguredLocal(ctx context.Context, rawURL string) localBannerInfo {
-	info := configuredLocalInfo(rawURL)
-	result, err := autodetect.ProbeServer(ctx, autodetect.Probe{Name: info.Flavor, URL: rawURL}, autodetect.DefaultProbeTimeout, nil)
+// proxyHandler tags every response with the active product slug so another copy
+// of this program can confirm identity before sending a token, and optionally
+// counts failed responses (HTTP status >= 400).
+func proxyHandler(next http.Handler, failed *atomic.Int64) http.Handler {
+	header, value := brand.Header("Proxy"), brand.Active().Slug
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(header, value)
+		if failed != nil {
+			w = &statusCounterWriter{ResponseWriter: w, failed: failed}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusCounterWriter struct {
+	http.ResponseWriter
+	failed *atomic.Int64
+	wrote  bool
+}
+
+func (w *statusCounterWriter) WriteHeader(status int) {
+	if !w.wrote {
+		w.wrote = true
+		if status >= http.StatusBadRequest {
+			w.failed.Add(1)
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusCounterWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCounterWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+type proxyProbeStatus int
+
+const (
+	proxyNotRunning proxyProbeStatus = iota
+	proxyRunning
+	proxyNeedsToken
+	proxyPortTaken
+)
+
+type runningProxyInfo struct {
+	Status        proxyProbeStatus
+	RootURL       string
+	Local         bool
+	TrustedRouter bool
+	CloudMode     string
+	LocalServers  []string
+	Savings       proxy.SavingsTotals
+}
+
+// probeProxy inspects listen to see if this program is already running there,
+// whether it needs a token, whether another program owns the port, or whether
+// the port is free. Only a server sending the matching brand header is treated
+// as this program; anything else never receives the token.
+func probeProxy(ctx context.Context, listen, token string, deps runtimeDeps, checkPort bool) runningProxyInfo {
+	info := runningProxyInfo{RootURL: clientRootURL(listen)}
+	status, hdr, body, err := httpGET(ctx, deps.httpClient, info.RootURL+"/healthz", "", proxyProbeTimeout, maxProxyProbeBytes)
 	if err != nil {
+		if checkPort && portInUse(listen, deps, err) {
+			info.Status = proxyPortTaken
+		}
 		return info
 	}
-	info.URL = result.URL
-	info.Flavor = result.Name
-	info.ModelCount = result.ModelCount
-	info.ModelCountKnown = true
+	var health struct{ OK, Local, TrustedRouter bool }
+	if status != http.StatusOK ||
+		strings.TrimSpace(hdr.Get(brand.Header("Proxy"))) != brand.Active().Slug ||
+		json.Unmarshal(body, &health) != nil || !health.OK {
+		info.Status = proxyPortTaken
+		return info
+	}
+	info.Local, info.TrustedRouter = health.Local, health.TrustedRouter
+	info.Status = probeProxyStats(ctx, info.RootURL, token, deps.httpClient, &info)
 	return info
+}
+
+func probeProxyStats(ctx context.Context, rootURL, token string, client *http.Client, dst *runningProxyInfo) proxyProbeStatus {
+	status, _, body, err := httpGET(ctx, client, rootURL+"/stats", token, proxyProbeTimeout, maxProxyProbeBytes)
+	if err != nil {
+		return proxyPortTaken
+	}
+	if status == http.StatusUnauthorized {
+		return proxyNeedsToken
+	}
+	var payload struct {
+		CloudMode    string                 `json:"cloud_mode"`
+		LocalServers []struct{ URL string } `json:"local_servers"`
+		Savings      *struct {
+			SavedUSD      float64          `json:"saved_usd"`
+			CloudSpendUSD float64          `json:"cloud_spend_usd"`
+			References    map[string]int64 `json:"references"`
+		} `json:"savings"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &payload) != nil {
+		return proxyPortTaken
+	}
+	dst.CloudMode = payload.CloudMode
+	for _, srv := range payload.LocalServers {
+		if u := strings.TrimSpace(srv.URL); u != "" {
+			dst.LocalServers = append(dst.LocalServers, u)
+		}
+	}
+	if s := payload.Savings; s != nil {
+		var topRef string
+		for _, k := range slices.Sorted(maps.Keys(s.References)) {
+			if topRef == "" || s.References[k] > s.References[topRef] {
+				topRef = k
+			}
+		}
+		dst.Savings = proxy.SavingsTotals{
+			SavedUSDMicro:      int64(math.Round(max(s.SavedUSD, 0) * 1_000_000)),
+			CloudSpendUSDMicro: int64(math.Round(max(s.CloudSpendUSD, 0) * 1_000_000)),
+			TopReference:       topRef,
+		}
+	}
+	return proxyRunning
+}
+
+func httpGET(ctx context.Context, client *http.Client, targetURL, bearer string, timeout time.Duration, maxBytes int64) (int, http.Header, []byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	return resp.StatusCode, resp.Header, body, err
+}
+
+func portInUse(listen string, deps runtimeDeps, httpErr error) bool {
+	if deps.listen != nil {
+		if ln, err := deps.listen("tcp", listen); err == nil {
+			_ = ln.Close()
+			return false
+		} else if errors.Is(err, syscall.EADDRINUSE) {
+			return true
+		}
+	}
+	// If the HTTP client connected and then failed to speak HTTP (for example a
+	// non-HTTP TCP service closed the socket), treat the port as occupied.
+	return errors.Is(httpErr, io.EOF) || errors.Is(httpErr, io.ErrUnexpectedEOF)
+}
+
+// discoverLocalServers finds local servers (configured or autodetected), probes
+// and inspects all of them concurrently, and merges their models once. When
+// cfg.LocalURL is empty and servers are autodetected, cfg.LocalURL is filled in.
+func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout time.Duration, inspectModels bool, deps runtimeDeps) ([]localBannerInfo, []discoveredModel) {
+	var servers []localBannerInfo
+	if rawURLs := cfg.LocalURLs(); len(rawURLs) > 0 {
+		for _, rawURL := range rawURLs {
+			servers = append(servers, configuredLocalInfo(rawURL))
+		}
+		if !inspectModels && cfg.NoAutodetect {
+			return servers, nil
+		}
+	} else if !cfg.NoAutodetect {
+		var urls []string
+		for _, res := range autodetect.DetectAll(ctx, autodetect.DefaultProbes(deps.lookupEnv), autodetect.DefaultProbeTimeout, deps.httpClient) {
+			urls = append(urls, res.URL)
+			servers = append(servers, localBannerInfo{
+				URL: res.URL, Flavor: res.Name, ModelCount: res.ModelCount,
+				ModelCountKnown: true, Autodetected: true,
+			})
+		}
+		cfg.LocalURL = strings.Join(urls, ",")
+		if !inspectModels {
+			return servers, nil
+		}
+	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
+
+	perServer := make([][]discoveredModel, len(servers))
+	var wg sync.WaitGroup
+	for i := range servers {
+		wg.Go(func() {
+			srv := &servers[i]
+			if !srv.ModelCountKnown {
+				res, err := autodetect.ProbeServer(ctx, autodetect.Probe{Name: srv.Flavor, URL: srv.rawURL}, probeTimeout, deps.httpClient)
+				if err != nil {
+					srv.probeErr = err
+					return
+				}
+				srv.URL, srv.Flavor = res.URL, res.Name
+				srv.ModelCount, srv.ModelCountKnown = res.ModelCount, true
+			}
+			if !inspectModels {
+				return
+			}
+			if models, err := localinfo.Inspect(ctx, srv.URL, srv.Flavor, deps.httpClient); err == nil {
+				srv.ModelCount = len(models)
+				for _, m := range models {
+					perServer[i] = append(perServer[i], discoveredModel{
+						Model: m, ServerURL: srv.URL, ServerKind: srv.Flavor,
+					})
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if !inspectModels {
+		return servers, nil
+	}
+
+	seen := make(map[string]int)
+	var merged []discoveredModel
+	for _, list := range perServer {
+		for _, item := range list {
+			if idx, dup := seen[item.Model.Name]; dup {
+				if modelInfoRichness(item.Model) > modelInfoRichness(merged[idx].Model) {
+					merged[idx] = item
+				}
+				continue
+			}
+			seen[item.Model.Name] = len(merged)
+			merged = append(merged, item)
+		}
+	}
+	return servers, merged
+}
+
+func modelInfoRichness(m localinfo.Model) int {
+	score := 0
+	if m.ContextWindow > 0 {
+		score += 4
+	}
+	if m.MaxContextWindow > 0 {
+		score += 2
+	}
+	if m.Tools != localinfo.Unknown {
+		score++
+	}
+	if m.Embedding != localinfo.Unknown {
+		score++
+	}
+	return score
 }
 
 func configuredLocalInfo(rawURL string) localBannerInfo {
-	info := localBannerInfo{
-		URL:             strings.TrimSpace(rawURL),
-		Flavor:          autodetect.GuessFlavor(rawURL),
-		ModelCountKnown: false,
-	}
+	u := strings.TrimSpace(rawURL)
 	if normalized, err := autodetect.NormalizeBase(rawURL); err == nil {
-		info.URL = normalized
+		u = normalized
 	}
-	return info
+	return localBannerInfo{URL: u, Flavor: autodetect.GuessFlavor(rawURL), rawURL: rawURL}
 }
 
 func printBootBanner(w io.Writer, version string, cfg config.Config, locals []localBannerInfo, savings proxy.SavingsTotals) {
@@ -201,11 +518,10 @@ func printBootBanner(w io.Writer, version string, cfg config.Config, locals []lo
 		fmt.Fprintln(w, "local: disabled (pure cloud passthrough)")
 	}
 	for _, local := range locals {
-		source := "configured"
+		source, models := "configured", "not answering yet"
 		if local.Autodetected {
 			source = "detected"
 		}
-		models := "not answering yet"
 		if local.ModelCountKnown {
 			models = fmt.Sprintf("%d models", local.ModelCount)
 		} else if cfg.NoAutodetect {
@@ -226,34 +542,34 @@ func printBootBanner(w io.Writer, version string, cfg config.Config, locals []lo
 	fmt.Fprintf(w, "Point your tools at %s\n", clientBaseURL(cfg.Listen))
 }
 
-func clientBaseURL(listen string) string {
-	listen = strings.TrimSpace(listen)
-	if listen == "" {
+func clientBaseURL(listen string) string { return clientRootURL(listen) + "/v1" }
+
+func clientRootURL(listen string) string {
+	if listen = strings.TrimSpace(listen); listen == "" {
 		listen = config.DefaultListen
 	}
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
-		return "http://localhost:8383/v1"
+		return "http://localhost:8383"
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "localhost"
 	}
-	return "http://" + net.JoinHostPort(host, port) + "/v1"
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func cloudDisplay(cfg config.Config) string {
 	if !cfg.HasTrustedRouter() || cfg.Cloud == config.CloudOff {
 		return "disabled"
 	}
-	parsed, err := url.Parse(cfg.TRBaseURL)
-	if err != nil || parsed.Host == "" {
-		return strings.TrimSpace(cfg.TRBaseURL)
+	if parsed, err := url.Parse(cfg.TRBaseURL); err == nil && parsed.Host != "" {
+		return parsed.Host
 	}
-	return parsed.Host
+	return strings.TrimSpace(cfg.TRBaseURL)
 }
 
 func modeDisplay(cfg config.Config) string {
-	parts := []string{}
+	var parts []string
 	if cfg.Preset != config.PresetNone {
 		parts = append(parts, "preset="+string(cfg.Preset))
 	}
@@ -269,6 +585,4 @@ func modeDisplay(cfg config.Config) string {
 	return strings.Join(parts, ", ")
 }
 
-func formatUSDMicro(value int64) string {
-	return fmt.Sprintf("%.6f", float64(value)/1_000_000)
-}
+func formatUSDMicro(value int64) string { return fmt.Sprintf("%.6f", float64(value)/1_000_000) }

@@ -129,18 +129,45 @@ func (c Config) HasTrustedRouter() bool {
 	return strings.TrimSpace(c.TRAPIKey) != ""
 }
 
+// ParseOptions customizes flag parsing for subcommands.
+type ParseOptions struct {
+	// Command is the subcommand name shown in flag errors, e.g. "claude".
+	Command string
+	// Extra registers subcommand-specific flags before parsing.
+	Extra func(fs *flag.FlagSet)
+	// UsageLine replaces the default usage header when non-empty.
+	UsageLine string
+	// AllowInsecureListen defers the non-loopback no-token check so
+	// diagnostic commands can report it instead of failing to parse.
+	AllowInsecureListen bool
+}
+
 // Parse parses flags with environment-variable fallbacks. Flag values win over
 // environment values because env/default values are installed as flag defaults.
 func Parse(args []string, lookupEnv func(string) (string, bool), output io.Writer) (Config, error) {
+	cfg, _, err := ParseWithOptions(args, lookupEnv, output, ParseOptions{})
+	return cfg, err
+}
+
+// ParseWithOptions parses the server flags plus any subcommand flags, returning
+// the Config and the remaining arguments after flags (or after "--").
+func ParseWithOptions(args []string, lookupEnv func(string) (string, bool), output io.Writer, opts ParseOptions) (Config, []string, error) {
 	rawLookup := lookupEnv
 	lookupEnv = func(name string) (string, bool) { return rawLookup(brand.Env(name)) }
 	cfg, err := defaultsFromEnv(lookupEnv)
 	if err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 
-	fs := flag.NewFlagSet(brand.Active().Slug, flag.ContinueOnError)
+	name := brand.Active().Slug
+	if opts.Command != "" {
+		name += " " + opts.Command
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(output)
+	if opts.Extra != nil {
+		opts.Extra(fs)
+	}
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "bind address")
 	fs.Var(&urlListValue{value: &cfg.LocalURL}, "local-url", "local OpenAI-compatible server; repeat or separate with commas to use several")
 	fs.StringVar(&cfg.TRAPIKey, "tr-api-key", cfg.TRAPIKey, "TrustedRouter API key")
@@ -165,24 +192,24 @@ func Parse(args []string, lookupEnv func(string) (string, bool), output io.Write
 	fs.BoolVar(&cfg.NoAutodetect, "no-autodetect", cfg.NoAutodetect, "disable local server autodetection when -local-url is unset")
 	fs.BoolVar(&cfg.InsecureNoAuth, "insecure-no-auth", cfg.InsecureNoAuth, "allow listening beyond this computer without a token")
 	fs.BoolVar(&cfg.PrintVersion, "version", cfg.PrintVersion, "print version and exit")
-	fs.Usage = func() { printUsage(output, fs) }
+	fs.Usage = func() { printUsage(output, fs, opts) }
 	if err := fs.Parse(args); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 	if cfg.Preset == PresetBackupRouter && !cfg.backupModelsExplicit {
 		models, found, err := LoadRuntimeConfig(cfg.ConfigFile)
 		if err != nil {
-			return Config{}, fmt.Errorf("-config-file: %w", err)
+			return Config{}, nil, fmt.Errorf("-config-file: %w", err)
 		}
 		if found {
 			cfg.BackupModels = models
 		}
 	}
 	applyPreset(&cfg)
-	if err := validate(cfg); err != nil {
-		return Config{}, err
+	if err := validate(cfg, opts.AllowInsecureListen); err != nil {
+		return Config{}, nil, err
 	}
-	return cfg, nil
+	return cfg, fs.Args(), nil
 }
 
 func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
@@ -308,11 +335,11 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	return cfg, nil
 }
 
-func validate(cfg Config) error {
+func validate(cfg Config, allowInsecureListen bool) error {
 	if strings.TrimSpace(cfg.Listen) == "" {
 		return errors.New("-listen must not be empty")
 	}
-	if cfg.Token == "" && !cfg.InsecureNoAuth && !IsLoopback(cfg.Listen) {
+	if !allowInsecureListen && cfg.Token == "" && !cfg.InsecureNoAuth && !IsLoopback(cfg.Listen) {
 		return fmt.Errorf("-listen %s accepts connections from other computers, which could then spend your credit: set %s (or -token), listen on %s, or pass -insecure-no-auth", cfg.Listen, brand.Env(envToken), DefaultListen)
 	}
 	if cfg.LocalMaxConcurrency < 1 {
@@ -360,7 +387,7 @@ func ValidateRuntime(cfg Config) error {
 	return errors.New("no local OpenAI-compatible server found and TRUSTEDROUTER_API_KEY is unset: start Ollama, LM Studio, llama.cpp, or vLLM; pass -local-url; or set TRUSTEDROUTER_API_KEY for cloud passthrough")
 }
 
-// IsLoopback reports whether a listen address only accepts connections from
+// IsLoopback reports whether a listen address accepts connections only from
 // this computer.
 func IsLoopback(listen string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))

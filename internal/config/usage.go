@@ -45,8 +45,34 @@ var flagGroups = []struct {
 	}},
 }
 
-func printUsage(w io.Writer, fs *flag.FlagSet) {
-	fmt.Fprintf(w, "Usage: %s [flags]\n", brand.Active().Slug)
+func printUsage(w io.Writer, fs *flag.FlagSet, opts ParseOptions) {
+	slug := brand.Active().Slug
+	if opts.UsageLine != "" {
+		fmt.Fprintf(w, "Usage: %s\n", opts.UsageLine)
+	} else {
+		fmt.Fprintf(w, "Usage: %s [flags]\n", slug)
+		fmt.Fprintf(w, "       %s claude [flags] [-- args...]\n", slug)
+		fmt.Fprintf(w, "       %s codex  [flags] [-- args...]\n", slug)
+		fmt.Fprintf(w, "       %s doctor [flags]\n", slug)
+	}
+	known := map[string]bool{}
+	for _, group := range flagGroups {
+		for _, item := range group.flags {
+			known[item.name] = true
+		}
+	}
+	var extras []*flag.Flag
+	fs.VisitAll(func(f *flag.Flag) {
+		if !known[f.Name] {
+			extras = append(extras, f)
+		}
+	})
+	if len(extras) > 0 {
+		fmt.Fprintf(w, "\nCommand:\n")
+		for _, f := range extras {
+			fmt.Fprintf(w, "  -%s\n      %s\n", f.Name, f.Usage)
+		}
+	}
 	for _, group := range flagGroups {
 		fmt.Fprintf(w, "\n%s:\n", group.title)
 		for _, item := range group.flags {
