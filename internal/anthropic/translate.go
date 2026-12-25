@@ -48,6 +48,7 @@ type anthropicRequest struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description,omitempty"`
 		InputSchema json.RawMessage `json:"input_schema"`
+		Strict      bool            `json:"strict"`
 	} `json:"tools"`
 	ToolChoice    *anthropicToolChoice   `json:"tool_choice"`
 	MaxTokens     *int                   `json:"max_tokens"`
@@ -168,6 +169,7 @@ type openAITool struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description,omitempty"`
 		Parameters  json.RawMessage `json:"parameters,omitempty"`
+		Strict      bool            `json:"strict,omitempty"` // omit false; some local servers reject strict:false
 	} `json:"function"`
 }
 
@@ -237,6 +239,7 @@ func TranslateRequest(raw []byte) ([]byte, error) {
 			t.Function.Name = tool.Name
 			t.Function.Description = tool.Description
 			t.Function.Parameters = trimJSON(tool.InputSchema)
+			t.Function.Strict = tool.Strict
 			out.Tools = append(out.Tools, t)
 		}
 	}

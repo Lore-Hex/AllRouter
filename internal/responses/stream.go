@@ -95,7 +95,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string, state *State
 	}
 
 	var streamErr error
-	if err := (&sse.Decoder{MaxBytes: maxSSELineBytes}).Read(r, func(data []byte) bool {
+	if err := (&sse.Decoder{MaxBytes: maxSSELineBytes, FailOnOversized: true}).Read(r, func(data []byte) bool {
 		payload := bytes.TrimSpace(data)
 		if len(payload) == 0 {
 			return true
@@ -126,6 +126,11 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string, state *State
 		}
 		return streamErr == nil
 	}); err != nil {
+		if errors.Is(err, sse.ErrEventTooLarge) {
+			msg := "the local server sent an event larger than 1 MiB"
+			_ = sw.fail(msg)
+			return fmt.Errorf("%s: %w", msg, err)
+		}
 		_ = sw.fail(fmt.Sprintf("upstream stream read failed: %v", err))
 		return err
 	}
@@ -158,7 +163,7 @@ func (s *streamWriter) processChunk(chunk chatPayload) error {
 	if err := s.writeText(kindReasoning, choice.Delta.reasoningText()); err != nil {
 		return err
 	}
-	if err := s.writeText(kindMessage, extractContentText(choice.Delta.Content)); err != nil {
+	if err := s.writeText(kindMessage, choice.Delta.text()); err != nil {
 		return err
 	}
 	for _, td := range choice.Delta.ToolCalls {
@@ -281,6 +286,11 @@ func (s *streamWriter) closeText(kind int, status string) {
 	s.finishOutputItem(st.index, spec.buildItem(st.id, status, text))
 }
 
+// waiting reports whether the call has content but was not announced yet.
+func (tc *streamToolCall) waiting() bool {
+	return !tc.added && (tc.rawName != "" || tc.rawArgs.Len() > 0)
+}
+
 func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, error) {
 	if td.Index != nil {
 		if tc, ok := s.toolByIndex[*td.Index]; ok {
@@ -289,6 +299,10 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 			newAfterComplete := td.ID == "" && td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
 			if !differentID && !newAfterComplete {
 				return tc, nil
+			}
+			// A new call in the same slot ends the one before it.
+			if tc.waiting() {
+				s.openToolCall(tc)
 			}
 		}
 	} else if td.ID != "" {
@@ -329,8 +343,15 @@ func (s *streamWriter) writeToolDelta(td chatToolCallRaw) error {
 	}
 	if !tc.added {
 		tc.upstreamID = firstNonEmpty(tc.upstreamID, td.ID)
-		tc.rawName += td.Function.Name
-		if tc.rawName != "" {
+		// Keep the name open until arguments arrive; skip chunks that repeat the full name so far.
+		if name := td.Function.Name; name != "" && name != tc.rawName {
+			if s.totalToolArgBytes+len(name) >= maxToolArgBytes {
+				return errors.New("tool call arguments exceed 8 MiB limit")
+			}
+			s.totalToolArgBytes += len(name)
+			tc.rawName += name
+		}
+		if tc.rawName != "" && tc.rawArgs.Len() > 0 {
 			s.openToolCall(tc)
 		}
 	} else if argChunk != "" {
@@ -389,9 +410,9 @@ func (s *streamWriter) finish() error {
 	s.ensureStarted()
 	status, incompleteReason := finishStatus(s.finishReason)
 
-	// Flush any tool call that received arguments without ever sending a name.
+	// Announce the calls that ended without arguments or without a name.
 	for _, tc := range s.toolOrder {
-		if !tc.added && tc.rawArgs.Len() > 0 {
+		if tc.waiting() {
 			s.openToolCall(tc)
 		}
 	}

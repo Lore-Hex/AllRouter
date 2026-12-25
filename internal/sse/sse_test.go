@@ -212,3 +212,102 @@ func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 func (f readerFunc) Close() error               { return nil }
 
 var _ io.Reader = readerFunc(nil)
+
+func TestDecoderFailOnOversized(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stops at oversized single-line and multi-line events across chunk splits", func(t *testing.T) {
+		t.Parallel()
+		exact := `"` + strings.Repeat("a", 30) + `"` // 32 bytes
+		over := `"` + strings.Repeat("b", 31) + `"`  // 33 bytes
+		cases := []struct {
+			name   string
+			stream string
+			want   []string
+		}{
+			{
+				name:   "single line limit+1 followed by valid event",
+				stream: "data: " + exact + "\n\ndata: " + over + "\n\ndata: {\"after\":1}\n\n",
+				want:   []string{exact},
+			},
+			{
+				name:   "single line far over limit",
+				stream: "data: " + exact + "\n\ndata: " + strings.Repeat("x", 200) + "\n\ndata: {\"after\":1}\n\n",
+				want:   []string{exact},
+			},
+			{
+				name:   "multi-line event exceeding limit",
+				stream: "data: " + exact + "\n\ndata: " + strings.Repeat("x", 20) + "\ndata: " + strings.Repeat("y", 20) + "\n\ndata: {\"after\":1}\n\n",
+				want:   []string{exact},
+			},
+			{
+				name:   "trailing oversized event without newline",
+				stream: "data: " + exact + "\n\ndata: " + over,
+				want:   []string{exact},
+			},
+		}
+		for _, tc := range cases {
+			for _, chunk := range []int{0, 1, 5, 17, 64} {
+				d := Decoder{MaxBytes: 32, FailOnOversized: true}
+				var got []string
+				onEvent := func(b []byte) bool {
+					got = append(got, string(b))
+					return true
+				}
+				raw := []byte(tc.stream)
+				ok := true
+				if chunk == 0 {
+					ok = d.Feed(raw, onEvent)
+				} else {
+					for len(raw) > 0 && ok {
+						n := min(chunk, len(raw))
+						ok = d.Feed(raw[:n], onEvent)
+						raw = raw[n:]
+					}
+				}
+				if ok {
+					ok = d.Finish(onEvent)
+				}
+				if ok || !errors.Is(d.Err(), ErrEventTooLarge) {
+					t.Fatalf("%s chunk=%d: ok=%v err=%v, want false / ErrEventTooLarge", tc.name, chunk, ok, d.Err())
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("%s chunk=%d: got=%q want=%q", tc.name, chunk, got, tc.want)
+				}
+				if d.BufferCap() != 0 {
+					t.Fatalf("%s chunk=%d: BufferCap=%d, want 0", tc.name, chunk, d.BufferCap())
+				}
+			}
+		}
+	})
+
+	t.Run("Read returns ErrEventTooLarge and allows large comments", func(t *testing.T) {
+		t.Parallel()
+		okStream := ": " + strings.Repeat("c", 200) + "\nevent: " + strings.Repeat("e", 200) + "\ndata: {\"ok\":1}\n\n"
+		var got []string
+		d := Decoder{MaxBytes: 32, FailOnOversized: true}
+		if err := d.Read(strings.NewReader(okStream), func(b []byte) bool {
+			got = append(got, string(b))
+			return true
+		}); err != nil {
+			t.Fatalf("Read(comment) err = %v", err)
+		}
+		if !reflect.DeepEqual(got, []string{`{"ok":1}`}) {
+			t.Fatalf("got = %q", got)
+		}
+
+		badStream := "data: {\"before\":1}\n\ndata: " + strings.Repeat("z", 40) + "\n\ndata: {\"after\":2}\n\n"
+		got = nil
+		d = Decoder{MaxBytes: 32, FailOnOversized: true}
+		err := d.Read(strings.NewReader(badStream), func(b []byte) bool {
+			got = append(got, string(b))
+			return true
+		})
+		if !errors.Is(err, ErrEventTooLarge) {
+			t.Fatalf("Read(oversized) err = %v, want ErrEventTooLarge", err)
+		}
+		if !reflect.DeepEqual(got, []string{`{"before":1}`}) {
+			t.Fatalf("got = %q, want only before", got)
+		}
+	})
+}

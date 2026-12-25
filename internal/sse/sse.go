@@ -5,8 +5,13 @@ package sse
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 )
+
+// ErrEventTooLarge is reported when FailOnOversized is set and an event's data
+// exceeds MaxBytes.
+var ErrEventTooLarge = errors.New("sse event exceeds maximum size")
 
 const (
 	// DefaultMaxEventBytes is the per-event data limit when MaxBytes is unset.
@@ -19,15 +24,20 @@ const (
 // Decoder parses SSE bytes fed in arbitrary chunks and passes each event's
 // joined data payload to a callback.
 type Decoder struct {
-	MaxBytes int // maximum data bytes per event; <= 0 uses DefaultMaxEventBytes
+	MaxBytes        int  // maximum data bytes per event; <= 0 uses DefaultMaxEventBytes
+	FailOnOversized bool // stop with ErrEventTooLarge instead of skipping oversized events
 
 	line     []byte // incomplete line carried across Feed calls
 	data     []byte // joined data: lines of the current event
 	dataCnt  int    // number of data: lines accumulated in data
 	skipLine bool   // discarding the rest of the current line until '\n'
 	drop     bool   // discarding an oversized event until a blank line
-	stopped  bool   // callback returned false
+	stopped  bool   // callback returned false or FailOnOversized tripped
+	err      error  // fatal decode error, if any
 }
+
+// Err reports the decode error that stopped the decoder, if any.
+func (d *Decoder) Err() error { return d.err }
 
 // Feed consumes p and invokes onEvent for each completed event. Returning false
 // from onEvent stops decoding immediately.
@@ -49,13 +59,16 @@ func (d *Decoder) Feed(p []byte, onEvent func([]byte) bool) bool {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
 			d.bufferPartial(p, limit)
-			return true
+			return !d.stopped
 		}
 		var line []byte
 		if len(d.line) == 0 {
 			line = p[:i]
 		} else {
 			d.bufferPartial(p[:i], limit)
+			if d.stopped {
+				return false
+			}
 			if d.skipLine {
 				d.skipLine = false
 				p = p[i+1:]
@@ -75,6 +88,8 @@ func (d *Decoder) Feed(p []byte, onEvent func([]byte) bool) bool {
 					cont := true
 					if len(val) <= limit {
 						cont = onEvent(val)
+					} else if d.FailOnOversized {
+						cont = d.dropEvent()
 					}
 					d.line = resetBuf(d.line)
 					if !cont {
@@ -106,7 +121,11 @@ func (d *Decoder) Finish(onEvent func([]byte) bool) bool {
 		if line[len(line)-1] == '\r' {
 			line = line[:len(line)-1]
 		}
-		d.handleLine(line, d.limit(), onEvent)
+		if !d.handleLine(line, d.limit(), onEvent) {
+			d.line = resetBuf(d.line)
+			d.stopped = true
+			return false
+		}
 	}
 	d.skipLine = false
 	d.line = resetBuf(d.line)
@@ -124,12 +143,12 @@ func (d *Decoder) Read(r io.Reader, onEvent func([]byte) bool) error {
 	for {
 		n, err := r.Read(buf)
 		if n > 0 && !d.Feed(buf[:n], onEvent) {
-			return nil
+			return d.err
 		}
 		if err != nil {
 			if err == io.EOF {
 				d.Finish(onEvent)
-				return nil
+				return d.err
 			}
 			return err
 		}
@@ -204,8 +223,7 @@ func (d *Decoder) handleLine(line []byte, limit int, onEvent func([]byte) bool) 
 		need++
 	}
 	if need > limit {
-		d.dropEvent()
-		return true
+		return d.dropEvent()
 	}
 	if d.dataCnt > 0 {
 		d.data = append(d.data, '\n')
@@ -244,11 +262,17 @@ func (d *Decoder) dispatch(onEvent func([]byte) bool) bool {
 	return cont
 }
 
-func (d *Decoder) dropEvent() {
-	d.drop = true
+func (d *Decoder) dropEvent() bool {
 	d.data = nil
 	d.dataCnt = 0
 	d.line = nil
+	if d.FailOnOversized {
+		d.err = ErrEventTooLarge
+		d.stopped = true
+		return false
+	}
+	d.drop = true
+	return true
 }
 
 func (d *Decoder) resetEvent() {

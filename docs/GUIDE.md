@@ -224,7 +224,7 @@ AllRouter has no analytics. You can choose to send TrustedRouter reliability dat
 | `GET /v1/models` | Local and cloud models |
 | `GET /ui`, `/stats`, `/metrics`, `/healthz` | About AllRouter itself |
 
-For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that same API. If the server doesn't have it, or refuses the request, AllRouter translates to chat completions and back. It also translates when it knows that the server would ignore a part of the request, such as a wanted JSON format.
+For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that same API. If the server doesn't have it, or refuses the request, AllRouter translates to chat completions and back; log probabilities are not translated. It also translates when it knows that the server would ignore a part of the request, such as a wanted JSON format.
 
 A local model can't do everything the cloud does, and AllRouter says so instead of pretending:
 

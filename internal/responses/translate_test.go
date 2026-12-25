@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Lore-Hex/AllRouter/internal/sse"
 )
 
 func decodeJSONMap(t *testing.T, data []byte) map[string]any {
@@ -367,10 +369,15 @@ func TestTranslateRequestOptionsAndNumbers(t *testing.T) {
 	if chat["max_tokens"] != json.Number("512") || chat["seed"] != json.Number("9007199254740993") ||
 		chat["temperature"] != json.Number("0.25") || chat["top_p"] != json.Number("0.9") ||
 		chat["reasoning_effort"] != "high" || chat["user"] != "u_42" ||
-		chat["top_logprobs"] != json.Number("3") || chat["logprobs"] != true ||
 		!reflect.DeepEqual(chat["stop"], []any{"END", "STOP"}) ||
 		chat["stream_options"].(map[string]any)["include_usage"] != true {
 		t.Fatalf("options mismatch: %#v", chat)
+	}
+	if _, hasTopLP := chat["top_logprobs"]; hasTopLP {
+		t.Fatalf("top_logprobs must not be sent to chat completions: %#v", chat)
+	}
+	if _, hasLP := chat["logprobs"]; hasLP {
+		t.Fatalf("logprobs must not be sent to chat completions: %#v", chat)
 	}
 	js := chat["response_format"].(map[string]any)["json_schema"].(map[string]any)
 	schemaMax := js["schema"].(map[string]any)["properties"].(map[string]any)["id"].(map[string]any)["maximum"]
@@ -386,6 +393,9 @@ func TestTranslateRequestOptionsAndNumbers(t *testing.T) {
 	resp := mustTranslateResp(t, `{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}`, "visible-m", state)
 	if resp["metadata"].(map[string]any)["big"] != json.Number("9007199254740993") {
 		t.Fatalf("echoed metadata = %#v", resp["metadata"])
+	}
+	if _, hasTopLP := resp["top_logprobs"]; hasTopLP {
+		t.Fatalf("top_logprobs must not be echoed on translated response: %#v", resp)
 	}
 }
 
@@ -1488,5 +1498,154 @@ func TestPromptRefRejectedLikeStateRefs(t *testing.T) {
 	var re *Error
 	if !errors.As(err, &re) || re.HTTPStatus() != 400 || !strings.Contains(re.Error(), "prompt") {
 		t.Fatalf("missing echoed prompt: err = %T %v, want 400 mentioning prompt", err, err)
+	}
+}
+
+func TestTranslateStreamToolNameInPieces(t *testing.T) {
+	t.Run("pieces joined before arguments and repeated full name ignored", func(t *testing.T) {
+		events := runStream(t, []string{
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"get_","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{\"city\":\"NYC\"}"}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "m", nil)
+		for _, ev := range events {
+			if ev.Event == "response.output_item.added" {
+				item := ev.Data["item"].(map[string]any)
+				if item["name"] != "get_weather" {
+					t.Fatalf("added item name = %q, want get_weather", item["name"])
+				}
+			}
+		}
+		out := finalStreamOutput(t, events)
+		if len(out) != 1 {
+			t.Fatalf("output = %#v", out)
+		}
+		fc := out[0].(map[string]any)
+		if fc["name"] != "get_weather" || fc["arguments"] != `{"city":"NYC"}` {
+			t.Fatalf("fc = %#v", fc)
+		}
+	})
+
+	t.Run("pieces announced on call end and stream end without arguments", func(t *testing.T) {
+		events := runStream(t, []string{
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"get_","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"time","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"ping_","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"now","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "m", nil)
+		out := finalStreamOutput(t, events)
+		if len(out) != 2 {
+			t.Fatalf("output = %#v", out)
+		}
+		if c0 := out[0].(map[string]any); c0["call_id"] != "c1" || c0["name"] != "get_time" || c0["arguments"] != "{}" {
+			t.Fatalf("call 0 = %#v", c0)
+		}
+		if c1 := out[1].(map[string]any); c1["call_id"] != "c2" || c1["name"] != "ping_now" || c1["arguments"] != "{}" {
+			t.Fatalf("call 1 = %#v", c1)
+		}
+	})
+
+	t.Run("arguments before the name wait for it", func(t *testing.T) {
+		out := finalStreamOutput(t, runStream(t, []string{
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{\"city\":"}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"get_weather","arguments":"\"NYC\"}"}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "m", nil))
+		if len(out) != 1 {
+			t.Fatalf("output = %#v", out)
+		}
+		if fc := out[0].(map[string]any); fc["name"] != "get_weather" || fc["arguments"] != `{"city":"NYC"}` {
+			t.Fatalf("fc = %#v", fc)
+		}
+	})
+
+	t.Run("custom tool name in pieces resolves before opening", func(t *testing.T) {
+		_, state := mustTranslateReq(t, `{"model":"m","stream":true,"input":"edit","tools":[{"type":"custom","name":"apply_patch"}]}`)
+		events := runStream(t, []string{
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"apply_","arguments":""}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"patch","arguments":"{\"input\":\"diff\"}"}}]}}]}`,
+			`data: {"id":"1","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "m", state)
+		out := finalStreamOutput(t, events)
+		if len(out) != 1 {
+			t.Fatalf("output = %#v", out)
+		}
+		it := out[0].(map[string]any)
+		if it["type"] != "custom_tool_call" || it["name"] != "apply_patch" || it["input"] != "diff" {
+			t.Fatalf("custom item = %#v", it)
+		}
+	})
+}
+
+func TestRefusalForwardedAsOrdinaryText(t *testing.T) {
+	t.Run("non-streaming message refusal", func(t *testing.T) {
+		resp := mustTranslateResp(t, `{"choices":[{"message":{"role":"assistant","content":null,"refusal":"I cannot assist with that."},"finish_reason":"stop"}]}`, "m", nil)
+		out := resp["output"].([]any)
+		if len(out) != 1 {
+			t.Fatalf("output = %#v", out)
+		}
+		part := out[0].(map[string]any)["content"].([]any)[0].(map[string]any)
+		if part["type"] != "output_text" || part["text"] != "I cannot assist with that." {
+			t.Fatalf("part = %#v", part)
+		}
+	})
+
+	t.Run("streaming delta refusal emits ordinary text events", func(t *testing.T) {
+		events := runStream(t, []string{
+			`data: {"id":"1","choices":[{"delta":{"role":"assistant","content":null,"refusal":"I cannot "}}]}`,
+			`data: {"id":"1","choices":[{"delta":{"refusal":"help with that."},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		}, "m", nil)
+		for _, ev := range events {
+			if strings.Contains(ev.Event, "refusal") {
+				t.Fatalf("unexpected refusal event: %q", ev.Event)
+			}
+		}
+		out := finalStreamOutput(t, events)
+		if len(out) != 1 {
+			t.Fatalf("output = %#v", out)
+		}
+		part := out[0].(map[string]any)["content"].([]any)[0].(map[string]any)
+		if part["type"] != "output_text" || part["text"] != "I cannot help with that." {
+			t.Fatalf("part = %#v", part)
+		}
+	})
+}
+
+func TestTranslateStreamOversizedEventFailsInsteadOfSkipping(t *testing.T) {
+	stream := "" +
+		`data: {"id":"1","choices":[{"delta":{"content":"before"}}]}` + "\n\n" +
+		`data: {"id":"1","choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes+16) + `"}}]}` + "\n\n" +
+		`data: {"id":"1","choices":[{"delta":{"content":"after"},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	var buf bytes.Buffer
+	err := TranslateStream(strings.NewReader(stream), &buf, "m", nil)
+	if !errors.Is(err, sse.ErrEventTooLarge) {
+		t.Fatalf("TranslateStream err = %v, want sse.ErrEventTooLarge", err)
+	}
+	events := parseResponsesSSE(t, buf.String())
+	assertSequenceNumbers(t, events)
+	for _, ev := range events {
+		if ev.Event == "response.completed" || ev.Event == "response.incomplete" {
+			t.Fatalf("oversized event stream must not complete: saw %q", ev.Event)
+		}
+	}
+	if strings.Contains(buf.String(), `"after"`) {
+		t.Fatalf("events after oversized frame leaked into output:\n%s", buf.String())
+	}
+	last := events[len(events)-1]
+	resp := last.Data["response"].(map[string]any)
+	errObj, _ := resp["error"].(map[string]any)
+	if last.Event != "response.failed" || resp["status"] != "failed" ||
+		!strings.Contains(stringVal(errObj["message"]), "the local server sent an event larger than") {
+		t.Fatalf("last = %q resp = %#v", last.Event, resp)
 	}
 }

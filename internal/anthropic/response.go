@@ -25,8 +25,13 @@ type openAIStopFields struct {
 
 type openAIMessageContent struct {
 	Content          json.RawMessage `json:"content"`
+	Refusal          json.RawMessage `json:"refusal"`
 	ReasoningContent json.RawMessage `json:"reasoning_content"`
 	Reasoning        json.RawMessage `json:"reasoning"`
+}
+
+func (m openAIMessageContent) text() string {
+	return responseContentText(m.Content) + responseContentText(m.Refusal)
 }
 
 // reasoningText prefers DeepSeek/Kimi's reasoning_content spelling over plain
@@ -141,7 +146,7 @@ func TranslateResponse(raw []byte, visibleModel string) ([]byte, Usage, error) {
 	if reasoning := choice.Message.reasoningText(); reasoning != "" {
 		blocks = append(blocks, responseBlock{Type: "thinking", Thinking: reasoning})
 	}
-	if text := responseContentText(choice.Message.Content); text != "" {
+	if text := choice.Message.text(); text != "" {
 		blocks = append(blocks, responseBlock{Type: "text", Text: text})
 	}
 	for _, call := range choice.Message.ToolCalls {
@@ -224,12 +229,14 @@ func responseContentText(raw json.RawMessage) string {
 		return rawString(trimmed)
 	}
 	var parts []struct {
-		Text string `json:"text"`
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
 	}
 	if err := json.Unmarshal(trimmed, &parts); err == nil {
 		var out strings.Builder
 		for _, part := range parts {
 			out.WriteString(part.Text)
+			out.WriteString(part.Refusal)
 		}
 		return out.String()
 	}
