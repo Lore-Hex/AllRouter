@@ -550,7 +550,7 @@ func TestTranslatedLocalAnswersCountServerUsageInSavings(t *testing.T) {
 		t.Parallel()
 		server := &apiServer{answers: map[string]func(http.ResponseWriter){
 			messagesPath:        answer(404, "text/plain", "not found"),
-			chatCompletionsPath: answer(200, "text/event-stream", "data: [DONE]\n\n"),
+			chatCompletionsPath: answer(200, "text/event-stream", "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
 		}}
 		proxy := newProxyWithHandlers(t, config.Config{LocalSlowAfter: time.Minute}, allEndpoints{server}, nil)
 		custom := translation{
@@ -1015,11 +1015,240 @@ func TestEmptyOpeningSSEEventsHeldBackForFailover(t *testing.T) {
 			{"tool_use block", "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}}\n\n"},
 			{"message with content", "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}\n\n"},
 			{"function_call item", "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"\"}}\n\n"},
+			{"content_part with text", "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"hi\"}}\n\n"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				if verdict, _, _ := classifySSEEvent([]byte(tc.block)); verdict != sseContent {
 					t.Fatalf("verdict = %v, want sseContent", verdict)
+				}
+			})
+		}
+	})
+}
+
+func TestEmptyStreamFailsOverAndFinishedEmptyPasses(t *testing.T) {
+	t.Parallel()
+
+	const (
+		chatOpeningOnly = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+			"data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0}}\n\n"
+		messagesOpeningOnly = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"q\",\"usage\":{\"input_tokens\":1}}}\n\n" +
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+		responsesOpeningOnly = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n" +
+			"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n" +
+			"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n" +
+			"event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n"
+		okResp = `{"id":"r2","object":"response","status":"completed","output":[]}`
+	)
+
+	t.Run("error after empty content_part.added or empty choices fails over", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			path    string
+			reqBody string
+			sse     string
+			okBody  string
+		}{
+			{
+				name:    "responses empty content_part.added then response.failed",
+				path:    responsesPath,
+				reqBody: `{"model":"local/q","stream":true,"input":"hi"}`,
+				sse:     responsesOpeningOnly + "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n",
+				okBody:  okResp,
+			},
+			{
+				name:    "chat empty choices then error",
+				path:    chatCompletionsPath,
+				reqBody: `{"model":"local/q","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+				sse:     chatOpeningOnly + "data: {\"error\":{\"message\":\"boom\"}}\n\n",
+				okBody:  okChat,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var secondHits atomic.Int64
+				first := allEndpoints{answerHandler(200, "text/event-stream", tc.sse)}
+				second := allEndpoints{jsonHandler(200, tc.okBody, &secondHits)}
+				p := newProxyWithHandlers(t, config.Config{BurstOnError: true, LocalURL: "http://a,http://b"}, first, nil)
+				pool := withPool(t, p, 1, handlerTransport{handler: first}, handlerTransport{handler: second})
+				pool.setModels(0, "q")
+				pool.setModels(1, "q")
+
+				resp, body := postJSON(t, p, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusOK || secondHits.Load() != 1 {
+					t.Fatalf("status=%d secondHits=%d body=%s", resp.StatusCode, secondHits.Load(), body)
+				}
+			})
+		}
+	})
+
+	t.Run("stream ending without an answer turns into 502 and fails over", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			path    string
+			reqBody string
+			sse     string
+			okBody  string
+		}{
+			{"chat DONE after opening events", chatCompletionsPath, `{"model":"q","stream":true,"messages":[]}`, chatOpeningOnly + "data: [DONE]\n\n", okChat},
+			{"chat EOF after opening events", chatCompletionsPath, `{"model":"q","stream":true,"messages":[]}`, chatOpeningOnly, okChat},
+			{"chat completely empty EOF", chatCompletionsPath, `{"model":"q","stream":true,"messages":[]}`, "", okChat},
+			{"messages EOF after opening events", messagesPath, `{"model":"q","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, messagesOpeningOnly, okMessage},
+			{"responses EOF after content_part.added", responsesPath, `{"model":"q","stream":true,"input":"hi"}`, responsesOpeningOnly, okResp},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				// Without another server, returns 502 with the expected message.
+				single := allEndpoints{answerHandler(200, "text/event-stream", tc.sse)}
+				pSingle := newProxyWithHandlers(t, config.Config{}, single, nil)
+				resp, body := postJSON(t, pSingle, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "the stream ended without an answer") {
+					t.Fatalf("single: status=%d body=%s", resp.StatusCode, body)
+				}
+
+				// With a second local server, fails over cleanly.
+				var secondHits atomic.Int64
+				second := allEndpoints{jsonHandler(200, tc.okBody, &secondHits)}
+				pFailover := newProxyWithHandlers(t, config.Config{BurstOnError: true, LocalURL: "http://a,http://b"}, single, nil)
+				pool := withPool(t, pFailover, 1, handlerTransport{handler: single}, handlerTransport{handler: second})
+				pool.setModels(0, "q")
+				pool.setModels(1, "q")
+				resp, body = postJSON(t, pFailover, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusOK || secondHits.Load() != 1 {
+					t.Fatalf("failover: status=%d secondHits=%d body=%s", resp.StatusCode, secondHits.Load(), body)
+				}
+			})
+		}
+	})
+
+	t.Run("empty but finished streams still pass", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			path    string
+			reqBody string
+			sse     string
+		}{
+			{
+				name:    "chat finish_reason stop",
+				path:    chatCompletionsPath,
+				reqBody: `{"model":"local/q","stream":true,"messages":[]}`,
+				sse:     chatOpeningOnly + "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+			},
+			{
+				name:    "messages message_delta and message_stop",
+				path:    messagesPath,
+				reqBody: `{"model":"local/q","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+				sse:     messagesOpeningOnly + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			},
+			{
+				name:    "messages message_stop only",
+				path:    messagesPath,
+				reqBody: `{"model":"local/q","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+				sse:     messagesOpeningOnly + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			},
+			{
+				name:    "responses response.completed",
+				path:    responsesPath,
+				reqBody: `{"model":"local/q","stream":true,"input":"hi"}`,
+				sse:     responsesOpeningOnly + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				local := allEndpoints{answerHandler(200, "text/event-stream", tc.sse)}
+				p := newProxyWithHandlers(t, config.Config{}, local, nil)
+				resp, body := postJSON(t, p, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "data:") {
+					t.Fatalf("status=%d body=%q", resp.StatusCode, body)
+				}
+			})
+		}
+	})
+}
+
+func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non-missing error mentioning model still translates and does not burst", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				t.Parallel()
+				var cloudCalls atomic.Int64
+				server := &apiServer{answers: map[string]func(http.ResponseWriter){
+					responsesPath:       answer(status, jsonType, `{"error":{"message":"model qwen does not support the Responses API"}}`),
+					chatCompletionsPath: answer(200, jsonType, okChat),
+				}}
+				p := newProxyWithHandlers(t, config.Config{
+					TRAPIKey:           "tr-key",
+					BurstOnError:       true,
+					BurstFallbackModel: "openai/gpt-4o",
+				}, allEndpoints{server}, jsonHandler(200, `{"id":"r","object":"response","output":[]}`, &cloudCalls))
+
+				resp, body := postJSON(t, p, responsesPath, `{"model":"qwen","input":"hi"}`, "")
+				if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || cloudCalls.Load() != 0 {
+					t.Fatalf("status=%d route=%s cloud=%d body=%s", resp.StatusCode, route(resp), cloudCalls.Load(), body)
+				}
+				if got, want := server.paths(), "/responses /chat/completions"; got != want {
+					t.Fatalf("paths = %q, want %q", got, want)
+				}
+			})
+		}
+
+		// On chat completions, a 404/400 naming the model without saying it is
+		// missing must stay local instead of bursting to the cloud.
+		for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+			var cloudCalls atomic.Int64
+			local := answerHandler(status, jsonType, `{"error":{"message":"model openai/gpt-4o does not support this feature"}}`)
+			p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true}, local, jsonHandler(200, okChat, &cloudCalls))
+			resp, body := postChat(t, p, `{"model":"openai/gpt-4o","messages":[]}`, "")
+			if resp.StatusCode != status || cloudCalls.Load() != 0 {
+				t.Fatalf("status=%d want %d cloud=%d body=%s", resp.StatusCode, status, cloudCalls.Load(), body)
+			}
+		}
+	})
+
+	t.Run("known missing-model texts and phrases burst without translating", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name   string
+			status int
+			model  string
+			body   string
+		}{
+			{"Ollama", http.StatusNotFound, "x", `{"error":{"message":"model \"x\" not found, try pulling it first"}}`},
+			{"Ollama string error", http.StatusNotFound, "x", `{"error":"model \"x\" not found, try pulling it first"}`},
+			{"vLLM", http.StatusNotFound, "x", `{"object":"error","message":"The model ` + "`x`" + ` does not exist.","type":"NotFoundError","code":404}`},
+			{"LM Studio", http.StatusNotFound, "x", `{"error":{"message":"Model \"x\" not found"}}`},
+			{"no such model", http.StatusBadRequest, "qwen", `{"error":{"message":"No Such Model: qwen"}}`},
+			{"unknown model", http.StatusBadRequest, "qwen", `{"error":{"message":"UNKNOWN MODEL qwen"}}`},
+			{"not loaded", http.StatusBadRequest, "qwen", `{"error":{"message":"model qwen is not loaded"}}`},
+			{"not available", http.StatusUnprocessableEntity, "qwen", `{"error":{"message":"model qwen is not available"}}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var cloudCalls atomic.Int64
+				server := &apiServer{answers: map[string]func(http.ResponseWriter){
+					responsesPath:       answer(tc.status, jsonType, tc.body),
+					chatCompletionsPath: answer(200, jsonType, okChat),
+				}}
+				p := newProxyWithHandlers(t, config.Config{
+					TRAPIKey:           "tr-key",
+					BurstOnError:       true,
+					BurstFallbackModel: "openai/gpt-4o",
+				}, allEndpoints{server}, jsonHandler(200, `{"id":"r","object":"response","output":[]}`, &cloudCalls))
+
+				resp, body := postJSON(t, p, responsesPath, `{"model":"`+tc.model+`","input":"hi"}`, "")
+				if resp.StatusCode != http.StatusOK || route(resp) != "trustedrouter/burst-error" || cloudCalls.Load() != 1 {
+					t.Fatalf("status=%d route=%s cloud=%d body=%s", resp.StatusCode, route(resp), cloudCalls.Load(), body)
+				}
+				if got := server.paths(); got != "/responses" {
+					t.Fatalf("paths = %q, want only \"/responses\" (must not translate missing model)", got)
 				}
 			})
 		}
