@@ -186,24 +186,18 @@ func TestSIGUSR1TogglesCloudEgress(t *testing.T) {
 	<-ready.ready
 	client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
 
-	// First toggle: auto -> off. Repeat until runWithDeps's signal.Notify is active.
-	for fetchPipeStatsMode(t, client, "http://127.0.0.1:45703") != "off" {
+	// One signal for each change: one too many would undo it.
+	for _, mode := range []string{"off", "auto"} {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
 			t.Fatal(err)
 		}
 		<-usr1Guard
-	}
-
-	// Second toggle: off -> auto.
-	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
-		t.Fatal(err)
-	}
-	<-usr1Guard
-	for fetchPipeStatsMode(t, client, "http://127.0.0.1:45703") != "auto" {
-		select {
-		case err := <-done:
-			t.Fatalf("server exited on SIGUSR1: %v", err)
-		default:
+		for fetchPipeStatsMode(t, client, "http://127.0.0.1:45703") != mode {
+			select {
+			case err := <-done:
+				t.Fatalf("server exited on SIGUSR1: %v", err)
+			default:
+			}
 		}
 	}
 

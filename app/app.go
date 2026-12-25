@@ -198,10 +198,6 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 			return autodetect.DetectAll(ctx, autodetect.DefaultProbes(deps.lookupEnv), 0, deps.httpClient)
 		})
 	}
-	if _, port, err := net.SplitHostPort(cfg.Listen); err == nil && strings.Trim(port, "0") == "" {
-		cfg.Listen = srv.addr // the system chose the port
-	}
-	printBootBanner(deps.stderr, version, cfg, locals, srv.handler.SavingsTotals())
 
 	stopCh := make(chan os.Signal, 1)
 	signal.Notify(stopCh, stopSignals()...)
@@ -213,6 +209,12 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 		signal.Notify(toggleCh, sigs...)
 		defer signal.Stop(toggleCh)
 	}
+
+	// Last, because who reads it may send a signal at once.
+	if _, port, err := net.SplitHostPort(cfg.Listen); err == nil && strings.Trim(port, "0") == "" {
+		cfg.Listen = srv.addr // the system chose the port
+	}
+	printBootBanner(deps.stderr, version, cfg, locals, srv.handler.SavingsTotals())
 	for {
 		select {
 		case <-srv.done:

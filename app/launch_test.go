@@ -2900,18 +2900,23 @@ func TestVersionNeedsNoValidSettings(t *testing.T) {
 }
 
 func TestLocalModelWithAClaudeNameStaysLocal(t *testing.T) {
+	const plain, full = "claude-sonnet-5", "anthropic/claude-sonnet-5"
 	for _, tc := range []struct {
-		args []string
-		want string // the model that the tool asks for
+		model string // on the local server
+		args  []string
+		want  string // the model that the tool asks for
+		hint  bool   // that -burst-fallback-model lets it use the cloud
 	}{
-		{[]string{"claude"}, "local/claude-sonnet-5"},
-		{[]string{"claude", "-model", "claude-sonnet-5"}, "local/claude-sonnet-5"},
-		{[]string{"claude", "-model", "local/claude-sonnet-5"}, "local/claude-sonnet-5"},
-		{[]string{"claude", "-model", "claude-sonnet-5", "-alias", "claude-*=claude-sonnet-5"}, "claude-sonnet-5"},
-		{[]string{"codex"}, "claude-sonnet-5"}, // /v1/responses has no special names
+		{plain, []string{"claude"}, "local/" + plain, false},
+		{full, []string{"claude"}, "local/" + full, false},
+		{plain, []string{"claude", "-model", plain}, "local/" + plain, false},
+		{plain, []string{"claude", "-model", "local/" + plain}, "local/" + plain, false},
+		{plain, []string{"claude", "-burst-fallback-model", "z-ai/glm-5.4"}, "local/" + plain, false},
+		{plain, []string{"claude", "-model", plain, "-alias", "claude-*=" + plain}, plain, false},
+		{plain, []string{"codex"}, plain, true}, // /v1/responses has no special names
 	} {
 		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"},
-			ollamaSingleModelRT("claude-sonnet-5", 65536, 131072, []string{"completion", "tools"}))
+			ollamaSingleModelRT(tc.model, 65536, 131072, []string{"completion", "tools"}))
 		if err := runWithDeps(tc.args, "v1", h.deps); err != nil {
 			t.Fatalf("%q: runWithDeps() error = %v", tc.args, err)
 		}
@@ -2923,11 +2928,8 @@ func TestLocalModelWithAClaudeNameStaysLocal(t *testing.T) {
 				}
 			}
 		}
-		if hint := strings.Contains(h.stderr.String(), "for claude-sonnet-5 use the cloud, pass -burst-fallback-model"); hint != (tc.args[0] == "codex") {
-			t.Errorf("%q: fallback hint = %v:\n%s", tc.args, hint, h.stderr.String())
-		}
-		if got != tc.want {
-			t.Errorf("%q: model = %q, want %q:\n%s", tc.args, got, tc.want, h.stderr.String())
+		if hint := strings.Contains(h.stderr.String(), "-burst-fallback-model"); got != tc.want || hint != tc.hint {
+			t.Errorf("%q: model = %q, hint = %v, want %q, %v:\n%s", tc.args, got, hint, tc.want, tc.hint, h.stderr.String())
 		}
 	}
 }

@@ -18,7 +18,7 @@ command -v allrouter     # must be the one just installed; if not, fix PATH
 allrouter doctor
 ```
 
-If an older copy is still running as a server, restart it. `doctor` names each problem with its fix. Work through them from the top. Exit code 0 means that nothing fails; read the warnings for the tool the user wants. `doctor -json` is easier to parse.
+If an older copy is still running as a server, leave it until the questions in step 2 are answered; then restart it with the settings that follow from them. `doctor` names each problem with its fix. Work through them from the top. Exit code 0 means that nothing fails; read the warnings for the tool the user wants. `doctor -json` is easier to parse.
 
 Common ones:
 
@@ -53,7 +53,7 @@ allrouter -local-slow-after 20s                       # move to the cloud when a
 allrouter -cloud=off                                  # use only your own servers
 ```
 
-The [guide](https://github.com/Lore-Hex/AllRouter/blob/main/docs/GUIDE.md) has the rest, including settings files for Codex and Claude Desktop.
+The [guide](https://github.com/Lore-Hex/AllRouter/blob/main/docs/GUIDE.md) has the rest, including settings for Codex and Claude Desktop.
 
 ## Cursor and other remote tools
 
