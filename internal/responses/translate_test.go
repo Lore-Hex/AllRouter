@@ -1569,6 +1569,36 @@ func TestTranslateStreamOversizedEventFailsInsteadOfSkipping(t *testing.T) {
 	}
 }
 
+// Without an index, the name and the ID may both come after the arguments.
+func TestTranslateStreamLateIDWithoutIndex(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ deltas, want []string }{
+		{[]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"x\":1}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","type":"function"}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"read","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"name":"write","arguments":"{}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c3","function":{"arguments":"{\"y\":2}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c4","function":{"name":"list","arguments":"{}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c3","function":{"name":"edit","arguments":""}}]}}]}`,
+		}, []string{`read{"x":1}`, "write{}", "list{}", `edit{"y":2}`}},
+		{[]string{ // the first call never gets a name, which leaves the second one whole
+			`data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"x\":1}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"name":"write","arguments":"{}"}}]}}]}`,
+		}, []string{"write{}", `{"x":1}`}},
+	} {
+		var got []string
+		for _, item := range finalStreamOutput(t, runStream(t, append(tc.deltas, `data: [DONE]`), "m", nil)) {
+			call := item.(map[string]any)
+			got = append(got, fmt.Sprint(call["name"], call["arguments"]))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("calls = %q, want %q", got, tc.want)
+		}
+	}
+}
+
 func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 	t.Parallel()
 

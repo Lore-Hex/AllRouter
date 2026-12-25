@@ -836,12 +836,13 @@ func (s *Server) now() time.Time {
 var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has|have|could|can|currently)\W+)*(?:not|cannot)\s+(?:been\s+|be\s+|currently\s+)?(?:found|exist|loaded|available)\b`)
 
 // apiFor matches what comes before a model's name when an API is what is
-// missing, as in: the Messages API for model x is not available. An error that
-// only begins with "API error:" is about the model.
-var apiFor = regexp.MustCompile(`\b(?:api|endpoint)\s+(?:for|of|with|on)\W+(?:(?:the|this|requested|model)\W+)*$`)
+// missing, as in: the Messages API for model x is not available. The name may be
+// the end of a longer one, such as org/x. An error that only begins with "API
+// error:" is about the model.
+var apiFor = regexp.MustCompile("\\b(?:api|endpoint)\\s+(?:for|of|with|on)\\W+(?:(?:the|this|requested|model)\\W+)*[^\\s\"'`]*$")
 
 // insideName matches what comes before the end of a name, as in my-model.
-var insideName = regexp.MustCompile("[^\\s\"'`]+$")
+var insideName = regexp.MustCompile("[^\\s\"'`(\\[{<]$")
 
 // anyMention reports whether found holds for the text around a mention of name.
 func anyMention(text, name string, found func(before, after string) bool) bool {
@@ -889,7 +890,7 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 		}
 	}
 	missing := func(before, after string) bool {
-		return missingAfter.MatchString(after) && !apiFor.MatchString(before) && !apiFor.MatchString(insideName.ReplaceAllString(before, ""))
+		return missingAfter.MatchString(after) && !apiFor.MatchString(before)
 	}
 	for _, name := range modelCandidates(strings.ToLower(model)) {
 		if anyMention(text, name, missing) {

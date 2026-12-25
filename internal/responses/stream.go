@@ -314,9 +314,13 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 			}
 		}
 		newest := s.toolOrder[n-1]
-		if td.ID == "" && td.Function.Name == "" ||
-			td.ID != "" && known == nil && !json.Valid([]byte(newest.rawArgs.String())) {
-			known = newest // more of it, perhaps with an ID that comes late
+		if td.ID == "" && td.Function.Name == "" {
+			known = newest
+		} else if td.ID != "" && known == nil {
+			// The ID may come late, for a call that still lacks arguments or only a name.
+			if newest.rawName == "" && decodeArgumentsRaw(td.Function.Arguments) == "" || !json.Valid([]byte(newest.rawArgs.String())) {
+				known = newest
+			}
 		}
 	}
 	if known != nil && !known.isNewCall(td) {
