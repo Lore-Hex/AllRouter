@@ -514,3 +514,111 @@ func TestParseVerifyCloudAndCloudImages(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsHashAndHasRoutingSettings(t *testing.T) {
+	t.Parallel()
+
+	base, err := Parse(nil, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("Parse(base) error = %v", err)
+	}
+	baseHash := base.SettingsHash()
+	if len(baseHash) != 16 {
+		t.Fatalf("SettingsHash() = %q, want 16-char hex hash", baseHash)
+	}
+	if base.HasRoutingSettings() {
+		t.Fatal("HasRoutingSettings() = true with no flags or env")
+	}
+
+	// Keys, tokens, listen, state, and non-routing settings must not change the hash
+	// or count as routing settings.
+	same, err := Parse(
+		[]string{"-listen", "127.0.0.1:9999", "-token", "secret-token", "-tr-api-key", "tr-secret", "-state-file", "/tmp/s.json", "-savings-reference", "openai/gpt-4o"},
+		envLookup(nil),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse(same) error = %v", err)
+	}
+	if same.HasRoutingSettings() {
+		t.Fatal("HasRoutingSettings() = true for non-routing flags")
+	}
+	if got := same.SettingsHash(); got != baseHash {
+		t.Fatalf("non-routing/secret settings changed hash: %q != %q", got, baseHash)
+	}
+
+	// Autodetected local URLs must hash like empty user local URLs.
+	auto := base
+	auto.LocalURL = "http://127.0.0.1:11434/v1"
+	auto.LocalURLAutodetected = true
+	if got := auto.SettingsHash(); got != baseHash {
+		t.Fatalf("autodetected LocalURL changed hash: %q != %q", got, baseHash)
+	}
+
+	// Credentials embedded in URLs must not change the hash.
+	credA, err := Parse([]string{"-local-url", "http://user:pass@127.0.0.1:11434"}, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credB, err := Parse([]string{"-local-url", "http://127.0.0.1:11434"}, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credA.SettingsHash() != credB.SettingsHash() {
+		t.Fatalf("URL credentials changed hash: %q != %q", credA.SettingsHash(), credB.SettingsHash())
+	}
+
+	// Image digest order and alias order must not change the hash.
+	digA := "sha256:" + strings.Repeat("a", 64)
+	digB := "sha256:" + strings.Repeat("b", 64)
+	orderA, err := Parse([]string{"-cloud-image", digA + "," + digB, "-alias", "a=1", "-alias", "b=2"}, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderB, err := Parse([]string{"-cloud-image", digB + "," + digA, "-alias", "b=2", "-alias", "a=1"}, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orderA.SettingsHash() != orderB.SettingsHash() {
+		t.Fatalf("order of images/aliases changed hash: %q != %q", orderA.SettingsHash(), orderB.SettingsHash())
+	}
+
+	// Every routing or cost setting must change the hash and set HasRoutingSettings.
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"cloud flag", []string{"-cloud=off"}, nil},
+		{"cloud env", nil, map[string]string{envCloud: "explicit"}},
+		{"max cloud spend flag", []string{"-max-cloud-spend", "1"}, nil},
+		{"max cloud spend env", nil, map[string]string{envMaxCloudSpend: "2.5"}},
+		{"verify cloud", []string{"-verify-cloud=always"}, nil},
+		{"cloud image", []string{"-cloud-image", digA}, nil},
+		{"alias", []string{"-alias", "claude-*=qwen3"}, nil},
+		{"local url", []string{"-local-url", "http://127.0.0.1:11434"}, nil},
+		{"tr base url", []string{"-tr-base-url", "https://alt.example/v1"}, nil},
+		{"burst on error", []string{"-burst-on-error=false"}, nil},
+		{"burst fallback", []string{"-burst-fallback-model", "z-ai/glm-5.4"}, nil},
+		{"backup model", []string{"-backup-model", "z-ai/glm-5.4"}, nil},
+		{"preset", []string{"-preset", "backuprouter"}, nil},
+		{"local slow after", []string{"-local-slow-after", "5s"}, nil},
+		{"local queue wait", []string{"-local-queue-wait", "2s"}, nil},
+		{"local max concurrency", []string{"-local-max-concurrency", "2"}, nil},
+		{"no autodetect", []string{"-no-autodetect"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse(tc.args, envLookup(tc.env), &bytes.Buffer{})
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if !cfg.HasRoutingSettings() {
+				t.Fatal("HasRoutingSettings() = false, want true")
+			}
+			if got := cfg.SettingsHash(); got == baseHash {
+				t.Fatalf("SettingsHash() = %q, unchanged from base", got)
+			}
+		})
+	}
+}

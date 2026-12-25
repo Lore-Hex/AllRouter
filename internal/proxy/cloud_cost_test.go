@@ -549,7 +549,7 @@ func TestCloudOffNeverContactsCloud(t *testing.T) {
 		proxy.WarmPricingCatalog()
 
 		// Switch cloud off at runtime and advance clock past cache TTL.
-		proxy.HandleSIGHUP()
+		proxy.ToggleCloud()
 		blockCloud.Store(true)
 		now = now.Add(2 * time.Hour)
 

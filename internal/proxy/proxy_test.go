@@ -3176,7 +3176,7 @@ func TestSavingsStateRoundTripCorruptRecoveryAndAtomicWrite(t *testing.T) {
 	}
 }
 
-func TestBudgetArithmeticRetryAfterAndModeSIGHUP(t *testing.T) {
+func TestBudgetArithmeticRetryAfterAndModeToggle(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 5, 23, 59, 59, 500_000_000, time.UTC)
@@ -3197,10 +3197,10 @@ func TestBudgetArithmeticRetryAfterAndModeSIGHUP(t *testing.T) {
 	if got := control.EffectiveMode(); got != config.CloudExplicit {
 		t.Fatalf("initial mode = %s", got)
 	}
-	if got := control.HandleSIGHUP(); got != config.CloudOff {
+	if got := control.ToggleCloud(); got != config.CloudOff {
 		t.Fatalf("after disable mode = %s", got)
 	}
-	if got := control.HandleSIGHUP(); got != config.CloudExplicit {
+	if got := control.ToggleCloud(); got != config.CloudExplicit {
 		t.Fatalf("after restore mode = %s", got)
 	}
 }

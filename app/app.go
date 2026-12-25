@@ -199,19 +199,24 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 	}
 	printBootBanner(deps.stderr, version, cfg, locals, srv.handler.SavingsTotals())
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
+	stopCh := make(chan os.Signal, 1)
+	signal.Notify(stopCh, stopSignals()...)
+	defer signal.Stop(stopCh)
+
+	var toggleCh chan os.Signal
+	if sigs := cloudToggleSignals(); len(sigs) > 0 {
+		toggleCh = make(chan os.Signal, 1)
+		signal.Notify(toggleCh, sigs...)
+		defer signal.Stop(toggleCh)
+	}
 	for {
 		select {
 		case err := <-srv.errCh:
 			return err
-		case sig := <-sigCh:
-			if sig == syscall.SIGHUP {
-				srv.handler.HandleSIGHUP()
-				continue
-			}
-			signal.Stop(sigCh) // a second interrupt ends the process at once
+		case <-toggleCh:
+			srv.handler.ToggleCloud()
+		case <-stopCh:
+			signal.Stop(stopCh) // a second interrupt ends the process at once
 			return srv.stop()
 		}
 	}
@@ -320,6 +325,7 @@ type runningProxyInfo struct {
 	Local         bool
 	TrustedRouter bool
 	CloudMode     string
+	SettingsHash  string
 	LocalServers  []string
 	Savings       proxy.SavingsTotals
 }
@@ -359,6 +365,7 @@ func probeProxyStats(ctx context.Context, rootURL, token string, client *http.Cl
 	}
 	var payload struct {
 		CloudMode    string                 `json:"cloud_mode"`
+		SettingsHash string                 `json:"settings_hash"`
 		LocalServers []struct{ URL string } `json:"local_servers"`
 		Savings      *struct {
 			SavedUSD      float64          `json:"saved_usd"`
@@ -370,6 +377,7 @@ func probeProxyStats(ctx context.Context, rootURL, token string, client *http.Cl
 		return proxyPortTaken
 	}
 	dst.CloudMode = payload.CloudMode
+	dst.SettingsHash = strings.TrimSpace(payload.SettingsHash)
 	for _, srv := range payload.LocalServers {
 		if u := strings.TrimSpace(srv.URL); u != "" {
 			dst.LocalServers = append(dst.LocalServers, u)
@@ -446,6 +454,7 @@ func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout 
 			})
 		}
 		cfg.LocalURL = strings.Join(urls, ",")
+		cfg.LocalURLAutodetected = true
 		if !inspectModels {
 			return servers, nil
 		}

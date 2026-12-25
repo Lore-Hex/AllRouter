@@ -9,11 +9,11 @@ import (
 )
 
 type cloudControl struct {
-	mu            sync.Mutex
-	configured    config.CloudMode
-	effective     config.CloudMode
-	disabledByHUP bool
-	budgetLogDay  string
+	mu               sync.Mutex
+	configured       config.CloudMode
+	effective        config.CloudMode
+	disabledBySignal bool
+	budgetLogDay     string
 }
 
 func newCloudControl(mode config.CloudMode) *cloudControl {
@@ -29,18 +29,18 @@ func (c *cloudControl) EffectiveMode() config.CloudMode {
 	return c.effective
 }
 
-func (c *cloudControl) HandleSIGHUP() config.CloudMode {
+func (c *cloudControl) ToggleCloud() config.CloudMode {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.effective == config.CloudOff && c.disabledByHUP {
+	if c.effective == config.CloudOff && c.disabledBySignal {
 		c.effective = c.configured
-		c.disabledByHUP = false
-		log.Printf("cloud egress restored via SIGHUP")
+		c.disabledBySignal = false
+		log.Printf("cloud egress restored via SIGUSR1")
 		return c.effective
 	}
 	c.effective = config.CloudOff
-	c.disabledByHUP = true
-	log.Printf("cloud egress DISABLED via SIGHUP")
+	c.disabledBySignal = true
+	log.Printf("cloud egress DISABLED via SIGUSR1")
 	return c.effective
 }
 

@@ -77,15 +77,15 @@ func Inspect(ctx context.Context, baseURL, kind string, client *http.Client) ([]
 	}
 	switch normalizeKind(kind) {
 	case "ollama":
-		return inspectOllama(ctx, rootURL, client)
+		return inspectOllama(ctx, rootURL, v1URL, client)
 	case "llama.cpp":
 		return inspectLlamaCpp(ctx, rootURL, v1URL, client)
 	case "lm studio":
 		return inspectLMStudio(ctx, rootURL, v1URL, client)
 	case "vllm":
-		return inspectVLLM(ctx, v1URL, client)
+		return inspectOpenAI(ctx, rootURL, v1URL, client, false)
 	default:
-		return inspectOpenAI(ctx, v1URL, client)
+		return inspectOpenAI(ctx, rootURL, v1URL, client, true)
 	}
 }
 
@@ -191,14 +191,17 @@ func splitServerURL(raw string) (rootURL, v1URL string, err error) {
 	return rootURL, rootURL + "/v1", nil
 }
 
-func inspectOllama(ctx context.Context, rootURL string, client *http.Client) ([]Model, error) {
+func inspectOllama(ctx context.Context, rootURL, v1URL string, client *http.Client) ([]Model, error) {
 	var tags struct {
 		Models []struct {
 			Name  string `json:"name"`
 			Model string `json:"model"`
 		} `json:"models"`
 	}
-	if _, err := getJSON(ctx, client, rootURL+"/api/tags", &tags); err != nil {
+	if status, err := getJSON(ctx, client, rootURL+"/api/tags", &tags); err != nil {
+		if status == http.StatusNotFound {
+			return inspectOpenAI(ctx, rootURL, v1URL, client, false)
+		}
 		return nil, err
 	}
 	loaded, _ := fetchOllamaPS(ctx, rootURL, client)
@@ -398,19 +401,14 @@ func inspectLlamaCpp(ctx context.Context, rootURL, v1URL string, client *http.Cl
 	if modelsErr == nil && len(list.Data) > 0 {
 		out := make([]Model, 0, len(list.Data))
 		for _, item := range list.Data {
-			id := strings.TrimSpace(item.ID)
-			if id == "" {
+			m := modelFromOpenAIItem(item)
+			if m.Name == "" {
 				continue
 			}
-			ctxWin := numberToPositiveInt(item.Meta.NCtx)
-			if ctxWin == 0 {
-				ctxWin = propsNCtx
+			if m.ContextWindow == 0 {
+				m.ContextWindow = propsNCtx
 			}
-			out = append(out, Model{
-				Name:             id,
-				ContextWindow:    ctxWin,
-				MaxContextWindow: numberToPositiveInt(item.Meta.NCtxTrain),
-			})
+			out = append(out, m)
 		}
 		return out, nil
 	}
@@ -430,6 +428,59 @@ func inspectLlamaCpp(ctx context.Context, rootURL, v1URL string, client *http.Cl
 }
 
 func inspectLMStudio(ctx context.Context, rootURL, v1URL string, client *http.Client) ([]Model, error) {
+	models, status, err := inspectLMStudioModels(ctx, rootURL, client)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return inspectOpenAI(ctx, rootURL, v1URL, client, false)
+		}
+		return nil, err
+	}
+	return models, nil
+}
+
+func inspectOpenAI(ctx context.Context, rootURL, v1URL string, client *http.Client, probeFallbackEndpoints bool) ([]Model, error) {
+	var list openAIModelList
+	if _, err := getJSON(ctx, client, v1URL+"/models", &list); err != nil {
+		return nil, err
+	}
+	out := make([]Model, 0, len(list.Data))
+	missingWindow := false
+	for _, item := range list.Data {
+		m := modelFromOpenAIItem(item)
+		if m.Name == "" {
+			continue
+		}
+		if m.ContextWindow == 0 {
+			missingWindow = true
+		}
+		out = append(out, m)
+	}
+	if !probeFallbackEndpoints || !missingWindow {
+		return out, nil
+	}
+	// When the server kind is unknown and /v1/models omitted a window, check
+	// LM Studio's /api/v0/models and llama.cpp's /props so custom ports work.
+	if lms, _, err := inspectLMStudioModels(ctx, rootURL, client); err == nil && len(lms) > 0 {
+		return lms, nil
+	}
+	var props struct {
+		DefaultGenerationSettings struct {
+			NCtx json.Number `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+	}
+	if _, err := getJSON(ctx, client, rootURL+"/props", &props); err == nil {
+		if nCtx := numberToPositiveInt(props.DefaultGenerationSettings.NCtx); nCtx > 0 {
+			for i := range out {
+				if out[i].ContextWindow == 0 {
+					out[i].ContextWindow = nCtx
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func inspectLMStudioModels(ctx context.Context, rootURL string, client *http.Client) ([]Model, int, error) {
 	var payload struct {
 		Data []struct {
 			ID                  string      `json:"id"`
@@ -441,10 +492,7 @@ func inspectLMStudio(ctx context.Context, rootURL, v1URL string, client *http.Cl
 	}
 	status, err := getJSON(ctx, client, rootURL+"/api/v0/models", &payload)
 	if err != nil {
-		if status == http.StatusNotFound {
-			return inspectOpenAI(ctx, v1URL, client)
-		}
-		return nil, err
+		return nil, status, err
 	}
 	out := make([]Model, 0, len(payload.Data))
 	for _, item := range payload.Data {
@@ -476,61 +524,50 @@ func inspectLMStudio(ctx context.Context, rootURL, v1URL string, client *http.Cl
 		}
 		out = append(out, m)
 	}
-	return out, nil
-}
-
-func inspectVLLM(ctx context.Context, v1URL string, client *http.Client) ([]Model, error) {
-	var list openAIModelList
-	if _, err := getJSON(ctx, client, v1URL+"/models", &list); err != nil {
-		return nil, err
-	}
-	out := make([]Model, 0, len(list.Data))
-	for _, item := range list.Data {
-		id := strings.TrimSpace(item.ID)
-		if id == "" {
-			continue
-		}
-		out = append(out, Model{
-			Name:          id,
-			ContextWindow: numberToPositiveInt(item.MaxModelLen),
-		})
-	}
-	return out, nil
-}
-
-func inspectOpenAI(ctx context.Context, v1URL string, client *http.Client) ([]Model, error) {
-	var list openAIModelList
-	if _, err := getJSON(ctx, client, v1URL+"/models", &list); err != nil {
-		return nil, err
-	}
-	out := make([]Model, 0, len(list.Data))
-	for _, item := range list.Data {
-		id := strings.TrimSpace(item.ID)
-		if id == "" {
-			continue
-		}
-		ctxWin := numberToPositiveInt(item.MaxModelLen)
-		if ctxWin == 0 {
-			ctxWin = numberToPositiveInt(item.Meta.NCtx)
-		}
-		out = append(out, Model{
-			Name:             id,
-			ContextWindow:    ctxWin,
-			MaxContextWindow: numberToPositiveInt(item.Meta.NCtxTrain),
-		})
-	}
-	return out, nil
+	return out, status, nil
 }
 
 type openAIModelList struct {
-	Data []struct {
-		ID          string      `json:"id"`
-		MaxModelLen json.Number `json:"max_model_len"`
-		Meta        struct {
-			NCtxTrain json.Number `json:"n_ctx_train"`
-			NCtx      json.Number `json:"n_ctx"`
-		} `json:"meta"`
-	} `json:"data"`
+	Data []openAIModelItem `json:"data"`
+}
+
+type openAIModelItem struct {
+	ID                  string      `json:"id"`
+	MaxModelLen         json.Number `json:"max_model_len"`
+	ContextLength       json.Number `json:"context_length"`
+	LoadedContextLength json.Number `json:"loaded_context_length"`
+	MaxContextLength    json.Number `json:"max_context_length"`
+	NCtx                json.Number `json:"n_ctx"`
+	Meta                struct {
+		NCtxTrain json.Number `json:"n_ctx_train"`
+		NCtx      json.Number `json:"n_ctx"`
+	} `json:"meta"`
+}
+
+func modelFromOpenAIItem(item openAIModelItem) Model {
+	return Model{
+		Name: strings.TrimSpace(item.ID),
+		ContextWindow: firstPositiveNumber(
+			item.LoadedContextLength,
+			item.ContextLength,
+			item.MaxModelLen,
+			item.NCtx,
+			item.Meta.NCtx,
+		),
+		MaxContextWindow: firstPositiveNumber(
+			item.MaxContextLength,
+			item.Meta.NCtxTrain,
+		),
+	}
+}
+
+func firstPositiveNumber(nums ...json.Number) int {
+	for _, n := range nums {
+		if v := numberToPositiveInt(n); v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func getJSON(ctx context.Context, client *http.Client, targetURL string, dst any) (int, error) {

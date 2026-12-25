@@ -14,7 +14,7 @@ allrouter claude     # Claude Code on your local model
 allrouter codex      # Codex on your local model
 ```
 
-That is the whole setup if Ollama is running. `allrouter doctor` checks everything and tells you how to fix what is wrong, including the most common problem: a context window too small for a coding agent.
+That is the whole setup if Ollama is running. Each command reuses a running AllRouter when its settings match (or starts a separate one for the session), sets the model and its real context window, overrides conflicting provider or gateway settings without editing your config files, and exempts the local proxy from `HTTP_PROXY`/`HTTPS_PROXY`. `allrouter doctor` checks everything and tells you how to fix what is wrong, including the most common problem: a context window too small for a coding agent.
 
 To let requests overflow to the cloud, add a [TrustedRouter](https://trustedrouter.com) key and, if you like, a daily limit:
 

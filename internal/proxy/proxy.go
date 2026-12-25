@@ -265,6 +265,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := s.stats.snapshot()
+	statsCfg := s.cfg
+	statsCfg.BackupModels = s.currentBackupModels()
+	payload["settings_hash"] = statsCfg.SettingsHash()
 	if s.savings != nil {
 		payload["savings"] = s.savings.Snapshot(s.stats.localShare())
 	}
@@ -634,10 +637,10 @@ func (s *Server) Close() {
 	})
 }
 
-// HandleSIGHUP toggles cloud egress between the configured mode and off.
-func (s *Server) HandleSIGHUP() {
+// ToggleCloud switches cloud egress between the configured mode and off.
+func (s *Server) ToggleCloud() {
 	if s.cloud != nil {
-		s.cloud.HandleSIGHUP()
+		s.cloud.ToggleCloud()
 	}
 }
 

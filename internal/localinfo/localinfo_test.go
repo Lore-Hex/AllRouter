@@ -420,3 +420,68 @@ func TestInspectBoundsOversizedBody(t *testing.T) {
 		t.Fatal("Inspect(oversized) error = nil, want truncated JSON error")
 	}
 }
+
+func TestInspectReadsKnownWindowFieldsForAnyKind(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		kind      string
+		responses map[string]string
+		wantCtx   int
+	}{
+		{
+			name: "max_model_len under llama.cpp kind",
+			kind: "llama.cpp",
+			responses: map[string]string{
+				"/v1/models": `{"data":[{"id":"Qwen/Qwen3","max_model_len":8192}]}`,
+			},
+			wantCtx: 8192,
+		},
+		{
+			name: "context_length under vLLM kind",
+			kind: "vLLM",
+			responses: map[string]string{
+				"/v1/models": `{"data":[{"id":"mlx-qwen","context_length":16384}]}`,
+			},
+			wantCtx: 16384,
+		},
+		{
+			name: "LM Studio on custom port under OpenAI-compatible kind",
+			kind: "OpenAI-compatible",
+			responses: map[string]string{
+				"/v1/models":     `{"data":[{"id":"lms-model"}]}`,
+				"/api/v0/models": `{"data":[{"id":"lms-model","type":"llm","loaded_context_length":12288,"capabilities":["tool_use"]}]}`,
+			},
+			wantCtx: 12288,
+		},
+		{
+			name: "llama.cpp on custom port under OpenAI-compatible kind",
+			kind: "OpenAI-compatible",
+			responses: map[string]string{
+				"/v1/models": `{"data":[{"id":"m.gguf"}]}`,
+				"/props":     `{"default_generation_settings":{"n_ctx":4096}}`,
+			},
+			wantCtx: 4096,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if body, ok := tt.responses[r.URL.Path]; ok {
+					return jsonResponse(r, http.StatusOK, body), nil
+				}
+				return jsonResponse(r, http.StatusNotFound, `{}`), nil
+			})}
+			got, err := Inspect(context.Background(), "http://127.0.0.1:9999/v1", tt.kind, client)
+			if err != nil {
+				t.Fatalf("Inspect() error = %v", err)
+			}
+			if len(got) != 1 || got[0].ContextWindow != tt.wantCtx {
+				t.Fatalf("Inspect() = %#v, want ContextWindow=%d", got, tt.wantCtx)
+			}
+		})
+	}
+}

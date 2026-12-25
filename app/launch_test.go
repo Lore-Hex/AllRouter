@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/brand"
+	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/proxy"
 )
 
@@ -154,9 +156,11 @@ func ollamaSingleModelRT(modelName string, psCtx, maxCtx int, caps []string) htt
 		}
 		switch r.URL.Path {
 		case "/v1/models":
-			return fakeJSONResp(r, 200, `{"data":[{"id":"`+modelName+`"}]}`, nil), nil
+			body, _ := json.Marshal(map[string]any{"data": []map[string]string{{"id": modelName}}})
+			return fakeJSONResp(r, 200, string(body), nil), nil
 		case "/api/tags":
-			return fakeJSONResp(r, 200, `{"models":[{"name":"`+modelName+`"}]}`, nil), nil
+			body, _ := json.Marshal(map[string]any{"models": []map[string]string{{"name": modelName}}})
+			return fakeJSONResp(r, 200, string(body), nil), nil
 		case "/api/ps":
 			if psCtx > 0 {
 				body, _ := json.Marshal(map[string]any{"models": []map[string]any{{"name": modelName, "context_length": psCtx}}})
@@ -183,6 +187,22 @@ func TestClaudeLaunchExactEnvArgsAndSecretsStripped(t *testing.T) {
 		"USER_CUSTOM":           "keepme",
 	}, rt)
 
+	var settingsFile string
+	var settingsData []byte
+	var settingsMode, dirMode os.FileMode
+	h.onRun = func(inv toolInvocation) {
+		if len(inv.Args) >= 2 && inv.Args[0] == "--settings" {
+			settingsFile = inv.Args[1]
+			if info, err := os.Stat(settingsFile); err == nil {
+				settingsMode = info.Mode().Perm()
+			}
+			if info, err := os.Stat(filepath.Dir(settingsFile)); err == nil {
+				dirMode = info.Mode().Perm()
+			}
+			settingsData, _ = os.ReadFile(settingsFile)
+		}
+	}
+
 	err := runWithDeps([]string{
 		"claude", "-burst-fallback-model", "openai/gpt-4o-mini", "--", "--resume", "-p", "fix bug",
 	}, "v1.0.0", h.deps)
@@ -195,9 +215,18 @@ func TestClaudeLaunchExactEnvArgsAndSecretsStripped(t *testing.T) {
 	if h.invoked.Path != "/usr/local/bin/claude" {
 		t.Fatalf("Path = %q", h.invoked.Path)
 	}
-	wantArgs := []string{"--resume", "-p", "fix bug"}
+	if settingsFile == "" {
+		t.Fatalf("Args = %q, want leading --settings FILE", h.invoked.Args)
+	}
+	wantArgs := []string{"--settings", settingsFile, "--resume", "-p", "fix bug"}
 	if !reflect.DeepEqual(h.invoked.Args, wantArgs) {
 		t.Fatalf("Args = %q, want %q", h.invoked.Args, wantArgs)
+	}
+	if dirMode != 0o700 || settingsMode != 0o600 {
+		t.Fatalf("settings dir/file modes = %o/%o, want 700/600", dirMode, settingsMode)
+	}
+	if _, err := os.Stat(settingsFile); !os.IsNotExist(err) {
+		t.Fatalf("settings file %s was not deleted after tool exit", settingsFile)
 	}
 	env := envToMap(h.invoked.Env)
 	if _, leaked := env["TRUSTEDROUTER_API_KEY"]; leaked {
@@ -212,6 +241,7 @@ func TestClaudeLaunchExactEnvArgsAndSecretsStripped(t *testing.T) {
 		"ANTHROPIC_DEFAULT_HAIKU_MODEL":            "qwen2.5-coder:32b",
 		"ANTHROPIC_DEFAULT_SONNET_MODEL":           "qwen2.5-coder:32b",
 		"ANTHROPIC_DEFAULT_OPUS_MODEL":             "qwen2.5-coder:32b",
+		"ANTHROPIC_DEFAULT_FABLE_MODEL":            "qwen2.5-coder:32b",
 		"CLAUDE_CODE_MAX_CONTEXT_TOKENS":           "65536",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 		"USER_CUSTOM":                              "keepme",
@@ -226,6 +256,22 @@ func TestClaudeLaunchExactEnvArgsAndSecretsStripped(t *testing.T) {
 	}
 	if len(env["ANTHROPIC_AUTH_TOKEN"]) != 48 {
 		t.Fatalf("ANTHROPIC_AUTH_TOKEN = %q, want 48-char random hex token", env["ANTHROPIC_AUTH_TOKEN"])
+	}
+	for _, arg := range h.invoked.Args {
+		if strings.Contains(arg, env["ANTHROPIC_AUTH_TOKEN"]) {
+			t.Fatalf("run token appeared on claude command line: %q", arg)
+		}
+	}
+	var parsedSettings struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(settingsData, &parsedSettings); err != nil {
+		t.Fatalf("invalid --settings JSON: %v\n%s", err, settingsData)
+	}
+	if parsedSettings.Env["ANTHROPIC_AUTH_TOKEN"] != env["ANTHROPIC_AUTH_TOKEN"] ||
+		parsedSettings.Env["ANTHROPIC_DEFAULT_FABLE_MODEL"] != "qwen2.5-coder:32b" ||
+		parsedSettings.Env["ANTHROPIC_API_KEY"] != "" {
+		t.Fatalf("unexpected --settings env: %#v", parsedSettings.Env)
 	}
 	if !reflect.DeepEqual(h.listenLog, []string{"tcp:127.0.0.1:0"}) {
 		t.Fatalf("listenLog = %v, want [tcp:127.0.0.1:0]", h.listenLog)
@@ -272,7 +318,7 @@ func TestCodexLaunchExactArgsTOMLAndSecretsStripped(t *testing.T) {
 		"-c", `model_provider="allrouter"`,
 		"-c", `model_providers.allrouter={name="AllRouter",base_url="http://127.0.0.1:45678/v1",env_key="ALLROUTER_TOKEN",wire_api="responses"}`,
 		"-c", "model_context_window=49152",
-		"-m", "qwen-coder.gguf",
+		"-c", `model="qwen-coder.gguf"`,
 		"fix tests", "--full-auto",
 	}
 	if !reflect.DeepEqual(h.invoked.Args, wantArgs) {
@@ -531,7 +577,7 @@ func TestModelSelectionAllBranches(t *testing.T) {
 		})
 	}
 
-	t.Run("explicit -model strips local/ prefix", func(t *testing.T) {
+	t.Run("explicit -model keeps local/ prefix", func(t *testing.T) {
 		rt := multiOllama([]struct {
 			name string
 			ctx  int
@@ -544,8 +590,8 @@ func TestModelSelectionAllBranches(t *testing.T) {
 		if err := runWithDeps([]string{"claude", "-model", "local/beta:32b"}, "v1", h.deps); err != nil {
 			t.Fatalf("err = %v", err)
 		}
-		if got := envToMap(h.invoked.Env)["ANTHROPIC_MODEL"]; got != "beta:32b" {
-			t.Fatalf("ANTHROPIC_MODEL = %q, want beta:32b", got)
+		if got := envToMap(h.invoked.Env)["ANTHROPIC_MODEL"]; got != "local/beta:32b" {
+			t.Fatalf("ANTHROPIC_MODEL = %q, want local/beta:32b", got)
 		}
 	})
 
@@ -690,8 +736,8 @@ func TestModelSelectionAllBranches(t *testing.T) {
 		if err := runWithDeps([]string{"codex"}, "v1", h3.deps); err != nil {
 			t.Fatalf("codex run err = %v", err)
 		}
-		if !containsPair(h3.invoked.Args, "-m", "coder-a:32b") {
-			t.Fatalf("codex args = %q, want -m coder-a:32b", h3.invoked.Args)
+		if !containsPair(h3.invoked.Args, "-c", `model="coder-a:32b"`) {
+			t.Fatalf("codex args = %q, want -c model=\"coder-a:32b\"", h3.invoked.Args)
 		}
 	})
 
@@ -719,8 +765,8 @@ func TestModelSelectionAllBranches(t *testing.T) {
 		if err := runWithDeps([]string{"codex"}, "v1", hCodex.deps); err != nil {
 			t.Fatalf("codex cloud-only err = %v", err)
 		}
-		if !containsPair(hCodex.invoked.Args, "-m", "trustedrouter/auto") {
-			t.Fatalf("codex cloud-only args = %q, want -m trustedrouter/auto", hCodex.invoked.Args)
+		if !containsPair(hCodex.invoked.Args, "-c", `model="trustedrouter/auto"`) {
+			t.Fatalf("codex cloud-only args = %q, want -c model=\"trustedrouter/auto\"", hCodex.invoked.Args)
 		}
 	})
 }
@@ -1100,7 +1146,7 @@ type pipeListener struct {
 func newPipeListener(port int) *pipeListener {
 	return &pipeListener{
 		addr:   &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
-		conns:  make(chan net.Conn, 4),
+		conns:  make(chan net.Conn),
 		closed: make(chan struct{}),
 	}
 }
@@ -1121,7 +1167,7 @@ func (l *pipeListener) Close() error {
 
 func (l *pipeListener) Addr() net.Addr { return l.addr }
 
-func (l *pipeListener) DialContext(context.Context, string, string) (net.Conn, error) {
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
 	c1, c2 := net.Pipe()
 	select {
 	case l.conns <- c2:
@@ -1130,6 +1176,10 @@ func (l *pipeListener) DialContext(context.Context, string, string) (net.Conn, e
 		_ = c1.Close()
 		_ = c2.Close()
 		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
 	}
 }
 
@@ -1444,4 +1494,588 @@ func containsPair(args []string, a, b string) bool {
 		}
 	}
 	return false
+}
+
+func TestRunningProxySettingsMismatchStartsSeparateProxy(t *testing.T) {
+	ollama := ollamaSingleModelRT("openai/gpt-oss-20b", 65536, 65536, []string{"completion", "tools"})
+
+	startRunning := func(t *testing.T, extra []string) (*startedProxy, *pipeListener) {
+		t.Helper()
+		pl := newPipeListener(45800)
+		args := append([]string{
+			"-listen", "127.0.0.1:45800", "-state-file", "", "-config-file", "",
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+		}, extra...)
+		cfg, err := config.Parse(args, func(string) (string, bool) { return "", false }, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deps := defaultDeps()
+		deps.warmPricing = false
+		deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+		srv, err := startProxyServer(cfg, deps, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = srv.stop() })
+		return srv, pl
+	}
+
+	makeTransport := func(runningAddr string, runningPL *pipeListener) http.RoundTripper {
+		pipeRT := &http.Transport{DialContext: runningPL.DialContext}
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == runningAddr {
+				return pipeRT.RoundTrip(r)
+			}
+			return ollama.RoundTrip(r)
+		})
+	}
+
+	dialEither := func(runningAddr string, runningPL, sessionPL *pipeListener) *http.Client {
+		return &http.Client{Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == runningAddr {
+					return runningPL.DialContext(ctx, network, addr)
+				}
+				return sessionPL.DialContext(ctx, network, addr)
+			},
+		}}
+	}
+
+	t.Run("flag -cloud=off starts separate proxy with cloud off", func(t *testing.T) {
+		running, runningPL := startRunning(t, nil)
+		sessionPL := newPipeListener(45801)
+		h := newTestHarness(t, nil, makeTransport(running.addr, runningPL))
+		h.deps.listen = func(network, address string) (net.Listener, error) {
+			h.listenLog = append(h.listenLog, network+":"+address)
+			return sessionPL, nil
+		}
+		var statsMode string
+		var cloudStatus int
+		h.onRun = func(inv toolInvocation) {
+			e := envToMap(inv.Env)
+			client := dialEither(running.addr, runningPL, sessionPL)
+			req, _ := http.NewRequest("GET", e["ANTHROPIC_BASE_URL"]+"/stats", nil)
+			req.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Errorf("GET /stats error = %v", err)
+				return
+			}
+			var payload struct {
+				CloudMode string `json:"cloud_mode"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&payload)
+			resp.Body.Close()
+			statsMode = payload.CloudMode
+
+			// Sending an unmapped Claude model hits the cloud path; -cloud=off must block with 503.
+			mreq, _ := http.NewRequest("POST", e["ANTHROPIC_BASE_URL"]+"/v1/messages",
+				strings.NewReader(`{"model":"claude-sonnet-5-5","max_tokens":9,"messages":[{"role":"user","content":"hi"}]}`))
+			mreq.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+			mresp, err := client.Do(mreq)
+			if err != nil {
+				t.Errorf("POST /v1/messages error = %v", err)
+				return
+			}
+			cloudStatus = mresp.StatusCode
+			mresp.Body.Close()
+		}
+
+		args := []string{
+			"claude", "-listen", running.addr,
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-cloud=off",
+		}
+		if err := runWithDeps(args, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 1 {
+			t.Fatalf("expected separate embedded proxy, listenLog = %v", h.listenLog)
+		}
+		if statsMode != "off" || cloudStatus != http.StatusServiceUnavailable {
+			t.Fatalf("session proxy cloud_mode=%q cloudStatus=%d, want off / 503", statsMode, cloudStatus)
+		}
+		wantNotice := "starting a separate AllRouter for this session: its settings differ from the one at http://" + running.addr
+		if !strings.Contains(h.stderr.String(), wantNotice) {
+			t.Fatalf("stderr missing %q:\n%s", wantNotice, h.stderr.String())
+		}
+	})
+
+	t.Run("flag -max-cloud-spend starts separate proxy with daily budget", func(t *testing.T) {
+		running, runningPL := startRunning(t, nil)
+		sessionPL := newPipeListener(45802)
+		h := newTestHarness(t, nil, makeTransport(running.addr, runningPL))
+		h.deps.listen = func(network, address string) (net.Listener, error) {
+			h.listenLog = append(h.listenLog, network+":"+address)
+			return sessionPL, nil
+		}
+		var budget float64
+		h.onRun = func(inv toolInvocation) {
+			e := envToMap(inv.Env)
+			client := dialEither(running.addr, runningPL, sessionPL)
+			req, _ := http.NewRequest("GET", e["ANTHROPIC_BASE_URL"]+"/stats", nil)
+			req.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Errorf("GET /stats error = %v", err)
+				return
+			}
+			var payload struct {
+				Budget float64 `json:"cloud_budget_usd"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&payload)
+			resp.Body.Close()
+			budget = payload.Budget
+		}
+
+		args := []string{
+			"claude", "-listen", running.addr,
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-max-cloud-spend", "1",
+		}
+		if err := runWithDeps(args, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 1 || budget != 1 {
+			t.Fatalf("listenLog=%v budget=%v, want separate proxy with budget=1", h.listenLog, budget)
+		}
+	})
+
+	t.Run("env ALLROUTER_CLOUD=off starts separate proxy", func(t *testing.T) {
+		running, runningPL := startRunning(t, nil)
+		h := newTestHarness(t, map[string]string{"ALLROUTER_CLOUD": "off"}, makeTransport(running.addr, runningPL))
+		if err := runWithDeps([]string{"claude", "-listen", running.addr}, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 1 {
+			t.Fatalf("expected separate proxy when ALLROUTER_CLOUD=off differs, listenLog=%v", h.listenLog)
+		}
+	})
+
+	t.Run("matching settings reuse running proxy", func(t *testing.T) {
+		running, runningPL := startRunning(t, []string{"-cloud=off"})
+		h := newTestHarness(t, nil, makeTransport(running.addr, runningPL))
+		args := []string{
+			"claude", "-listen", running.addr,
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-cloud=off",
+		}
+		if err := runWithDeps(args, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 0 {
+			t.Fatalf("matching settings should reuse running proxy, got listenLog=%v", h.listenLog)
+		}
+		if got := envToMap(h.invoked.Env)["ANTHROPIC_BASE_URL"]; got != "http://"+running.addr {
+			t.Fatalf("ANTHROPIC_BASE_URL = %q, want http://%s", got, running.addr)
+		}
+	})
+
+	t.Run("running proxy without settings_hash starts separate proxy when settings given", func(t *testing.T) {
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.URL.Host == "127.0.0.1:8383" && r.URL.Path == "/healthz":
+				return fakeJSONResp(r, 200, `{"ok":true,"local":true,"trustedrouter":true}`, map[string]string{"X-AllRouter-Proxy": "allrouter"}), nil
+			case r.URL.Host == "127.0.0.1:8383" && r.URL.Path == "/stats":
+				return fakeJSONResp(r, 200, `{"cloud_mode":"auto","local_servers":[{"url":"http://127.0.0.1:11434/v1"}]}`, nil), nil
+			case r.URL.Host == "127.0.0.1:11434":
+				return ollama.RoundTrip(r)
+			}
+			return nil, errors.New("connection refused")
+		})
+		h := newTestHarness(t, nil, rt)
+		if err := runWithDeps([]string{"claude", "-cloud=off"}, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if len(h.listenLog) != 1 {
+			t.Fatalf("expected separate proxy when running proxy reports no hash, listenLog=%v", h.listenLog)
+		}
+	})
+}
+
+func TestRunningProxyWithoutLocalStartsSeparateWhenLocalAppears(t *testing.T) {
+	ollama := ollamaSingleModelRT("qwen3:8b", 65536, 65536, []string{"completion", "tools"})
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "127.0.0.1:11434":
+			return ollama.RoundTrip(r)
+		case r.URL.Host == "127.0.0.1:8383" && r.URL.Path == "/healthz":
+			return fakeJSONResp(r, 200, `{"ok":true,"local":false,"trustedrouter":true}`, map[string]string{"X-AllRouter-Proxy": "allrouter"}), nil
+		case r.URL.Host == "127.0.0.1:8383" && r.URL.Path == "/stats":
+			return fakeJSONResp(r, 200, `{"cloud_mode":"auto","local_capacity":0}`, nil), nil
+		}
+		return nil, errors.New("connection refused")
+	})
+	h := newTestHarness(t, nil, rt)
+	if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
+		t.Fatal(err)
+	}
+	e := envToMap(h.invoked.Env)
+	if e["ANTHROPIC_MODEL"] != "qwen3:8b" {
+		t.Fatalf("ANTHROPIC_MODEL = %q, want qwen3:8b\n%s", e["ANTHROPIC_MODEL"], h.stderr)
+	}
+	if len(h.listenLog) != 1 || e["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8383" {
+		t.Fatalf("expected private proxy, listenLog=%v base=%q", h.listenLog, e["ANTHROPIC_BASE_URL"])
+	}
+
+	// If no local server is running anywhere, still reuse the running cloud-only proxy.
+	cloudOnlyRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:8383" {
+			return rt.RoundTrip(r)
+		}
+		return nil, errors.New("connection refused")
+	})
+	hReuse := newTestHarness(t, nil, cloudOnlyRT)
+	if err := runWithDeps([]string{"claude"}, "v1", hReuse.deps); err != nil {
+		t.Fatal(err)
+	}
+	if len(hReuse.listenLog) != 0 || envToMap(hReuse.invoked.Env)["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8383" {
+		t.Fatalf("expected reuse of cloud-only running proxy when no local server exists: listenLog=%v", hReuse.listenLog)
+	}
+}
+
+func TestClaudeSanitizesProviderVarsFableModelAndSettingsFile(t *testing.T) {
+	ollama := ollamaSingleModelRT("qwen3", 65536, 65536, []string{"completion", "tools"})
+	dirtyEnv := map[string]string{
+		"CLAUDE_CODE_USE_BEDROCK":       "1",
+		"CLAUDE_CODE_USE_VERTEX":        "1",
+		"CLAUDE_CODE_USE_FOUNDRY":       "1",
+		"CLAUDE_CODE_USE_ANTHROPIC_AWS": "1",
+		"CLAUDE_CODE_USE_MANTLE":        "1",
+		"CLAUDE_CODE_USE_CUSTOM_GW":     "1",
+		"ANTHROPIC_CUSTOM_HEADERS":      "X-Corp-Key: corp-secret",
+		"ANTHROPIC_SMALL_FAST_MODEL":    "claude-haiku-4-5",
+		"CLAUDE_CODE_SUBAGENT_MODEL":    "claude-sonnet-5-5",
+		"ANTHROPIC_API_KEY":             "sk-ant-user",
+	}
+
+	t.Run("strips conflicting vars, writes 0600 settings file, routes all four model slots locally", func(t *testing.T) {
+		pl := newPipeListener(45810)
+		h := newTestHarness(t, dirtyEnv, ollama)
+		h.deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+
+		var settingsPath string
+		var settingsEnv map[string]string
+		h.onRun = func(inv toolInvocation) {
+			if len(inv.Args) < 2 || inv.Args[0] != "--settings" {
+				t.Errorf("expected --settings FILE in args, got %q", inv.Args)
+				return
+			}
+			settingsPath = inv.Args[1]
+			raw, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Errorf("read settings file: %v", err)
+				return
+			}
+			var parsed struct {
+				Env map[string]string `json:"env"`
+			}
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Errorf("unmarshal settings file: %v", err)
+				return
+			}
+			settingsEnv = parsed.Env
+
+			// Send requests for all four Claude Code model slots through the real proxy.
+			// With -cloud=off, any request routed to cloud returns 503 with X-AllRouter-Route=trustedrouter.
+			e := envToMap(inv.Env)
+			client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
+			for _, slot := range [][2]string{
+				{"ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-5-5"},
+				{"ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"},
+				{"ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-1"},
+				{"ANTHROPIC_SMALL_FAST_MODEL", "qwen3"},
+			} {
+				model := e[slot[0]]
+				if model == "" {
+					model = slot[1]
+				}
+				req, _ := http.NewRequest("POST", e["ANTHROPIC_BASE_URL"]+"/v1/messages",
+					strings.NewReader(`{"model":"`+model+`","max_tokens":9,"messages":[{"role":"user","content":"hi"}]}`))
+				req.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Errorf("%s request failed: %v", slot[0], err)
+					continue
+				}
+				resp.Body.Close()
+				if route := resp.Header.Get("X-AllRouter-Route"); route != "local" {
+					t.Errorf("%s=%q (model %q) routed to %q, want local", slot[0], e[slot[0]], model, route)
+				}
+			}
+		}
+
+		if err := runWithDeps([]string{"claude", "-cloud=off", "-tr-api-key", "k"}, "v1", h.deps); err != nil {
+			t.Fatalf("runWithDeps() error = %v", err)
+		}
+		if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
+			t.Fatalf("settings file %q still exists after tool exit", settingsPath)
+		}
+		if _, err := os.Stat(filepath.Dir(settingsPath)); !os.IsNotExist(err) {
+			t.Fatalf("settings temp dir still exists after tool exit")
+		}
+
+		e := envToMap(h.invoked.Env)
+		for k := range dirtyEnv {
+			if _, present := e[k]; present {
+				t.Errorf("env still has %s=%q", k, e[k])
+			}
+			v, inSettings := settingsEnv[k]
+			if !inSettings || v != "" {
+				t.Errorf("settings.env[%q] = %q (present=%v), want empty string", k, v, inSettings)
+			}
+		}
+		for _, k := range []string{
+			"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+			"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+		} {
+			if e[k] != "qwen3" || settingsEnv[k] != "qwen3" {
+				t.Errorf("%s: env=%q settings=%q, want qwen3", k, e[k], settingsEnv[k])
+			}
+		}
+	})
+
+	t.Run("user --settings after -- omits ours and prints one-line note", func(t *testing.T) {
+		for _, userArgs := range [][]string{
+			{"--settings", "/tmp/my-settings.json", "-p", "hi"},
+			{"--settings=/tmp/my-settings.json"},
+		} {
+			h := newTestHarness(t, dirtyEnv, ollama)
+			args := append([]string{"claude", "--"}, userArgs...)
+			if err := runWithDeps(args, "v1", h.deps); err != nil {
+				t.Fatalf("runWithDeps(%v) error = %v", userArgs, err)
+			}
+			if !reflect.DeepEqual(h.invoked.Args, userArgs) {
+				t.Fatalf("Args = %q, want %q (without our --settings)", h.invoked.Args, userArgs)
+			}
+			if !strings.Contains(h.stderr.String(), "using your --settings") {
+				t.Fatalf("stderr missing user --settings notice:\n%s", h.stderr.String())
+			}
+		}
+	})
+}
+
+func TestNoProxyExemptsLoopbackAndProxyHost(t *testing.T) {
+	ollama := ollamaSingleModelRT("qwen3:8b", 65536, 65536, []string{"completion", "tools"})
+	for _, tool := range []string{"claude", "codex"} {
+		h := newTestHarness(t, map[string]string{
+			"HTTPS_PROXY": "http://corp:3128",
+			"HTTP_PROXY":  "http://corp:3128",
+			"NO_PROXY":    ".corp.example",
+			"no_proxy":    ".internal.example",
+		}, ollama)
+		if err := runWithDeps([]string{tool}, "v1", h.deps); err != nil {
+			t.Fatalf("%s error = %v", tool, err)
+		}
+		e := envToMap(h.invoked.Env)
+		for _, key := range []string{"NO_PROXY", "no_proxy"} {
+			entries := strings.Split(e[key], ",")
+			for _, want := range []string{".corp.example", ".internal.example", "127.0.0.1", "localhost", "::1"} {
+				if !slices.Contains(entries, want) {
+					t.Errorf("%s %s=%q missing %q", tool, key, e[key], want)
+				}
+			}
+		}
+	}
+
+	// Custom host of a reused proxy is also added to NO_PROXY / no_proxy.
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "mybox.local:8383" && r.URL.Path == "/healthz":
+			return fakeJSONResp(r, 200, `{"ok":true,"local":true,"trustedrouter":false}`, map[string]string{"X-AllRouter-Proxy": "allrouter"}), nil
+		case r.URL.Host == "mybox.local:8383" && r.URL.Path == "/stats":
+			return fakeJSONResp(r, 200, `{"cloud_mode":"auto","local_servers":[{"url":"http://127.0.0.1:11434/v1"}]}`, nil), nil
+		case r.URL.Host == "127.0.0.1:11434":
+			return ollama.RoundTrip(r)
+		}
+		return nil, errors.New("connection refused")
+	})
+	h := newTestHarness(t, map[string]string{"HTTPS_PROXY": "http://corp:3128"}, rt)
+	if err := runWithDeps([]string{"claude", "-listen", "mybox.local:8383", "-token", "tok"}, "v1", h.deps); err != nil {
+		t.Fatal(err)
+	}
+	e := envToMap(h.invoked.Env)
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !slices.Contains(strings.Split(e[key], ","), "mybox.local") {
+			t.Errorf("%s=%q missing mybox.local", key, e[key])
+		}
+	}
+}
+
+func TestLocalPrefixPinsSessionAndRefusesWithoutLocalServer(t *testing.T) {
+	for _, tt := range []struct {
+		name, model string
+		extra       []string
+	}{
+		{"slash model name", "openai/gpt-oss-20b", nil},
+		{"plain name with fallback", "qwen3", []string{"-burst-fallback-model", "z-ai/glm-5.4"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pl := newPipeListener(45820)
+			h := newTestHarness(t, nil, ollamaSingleModelRT(tt.model, 65536, 65536, []string{"completion", "tools"}))
+			h.deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+
+			var gotRoute, gotReason string
+			h.onRun = func(inv toolInvocation) {
+				e := envToMap(inv.Env)
+				if e["ANTHROPIC_MODEL"] != "local/"+tt.model {
+					t.Errorf("ANTHROPIC_MODEL = %q, want local/%s", e["ANTHROPIC_MODEL"], tt.model)
+				}
+				client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
+				req, _ := http.NewRequest("POST", e["ANTHROPIC_BASE_URL"]+"/v1/messages",
+					strings.NewReader(`{"model":"`+e["ANTHROPIC_MODEL"]+`","max_tokens":9,"messages":[{"role":"user","content":"private"}]}`))
+				req.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Errorf("request error = %v", err)
+					return
+				}
+				gotRoute = resp.Header.Get("X-AllRouter-Route")
+				gotReason = resp.Header.Get("X-AllRouter-Reason")
+				resp.Body.Close()
+			}
+
+			args := append([]string{
+				"claude", "-model", "local/" + tt.model,
+				"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			}, tt.extra...)
+			if err := runWithDeps(args, "v1", h.deps); err != nil {
+				t.Fatalf("runWithDeps() error = %v", err)
+			}
+			// Even when the local upstream fails, local/ must stay forced local and never burst to cloud.
+			if gotRoute != "local" || gotReason != "forced" {
+				t.Fatalf("route=%q reason=%q, want local/forced", gotRoute, gotReason)
+			}
+			if strings.Contains(h.stderr.String(), "-burst-fallback-model") {
+				t.Fatalf("stderr should not advise -burst-fallback-model for a local/-pinned model:\n%s", h.stderr.String())
+			}
+		})
+	}
+
+	t.Run("refuses when no local server exists", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "k"}, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		}))
+		err := runWithDeps([]string{"claude", "-no-autodetect", "-model", "local/openai/gpt-oss-20b"}, "v1", h.deps)
+		if err == nil || !strings.Contains(err.Error(), "local") {
+			t.Fatalf("err = %v, want clear refusal for local/ without a local server", err)
+		}
+		if h.invoked != nil {
+			t.Fatal("tool must not be launched when local/ has no local server")
+		}
+	})
+}
+
+func TestContextWindowDetectedIndependentOfPort(t *testing.T) {
+	for _, tt := range []struct {
+		name, host, want, wantHint string
+		args                       []string
+		paths                      map[string]string
+	}{
+		{
+			name:     "Ollama on 11500 via owned_by",
+			host:     "127.0.0.1:11500",
+			want:     "4096",
+			wantHint: "OLLAMA_CONTEXT_LENGTH",
+			args:     []string{"claude", "-local-url", "http://127.0.0.1:11500"},
+			paths: map[string]string{
+				"/v1/models": `{"object":"list","data":[{"id":"qwen3:8b","object":"model","created":1,"owned_by":"library"}]}`,
+				"/api/tags":  `{"models":[{"name":"qwen3:8b"}]}`,
+				"/api/ps":    `{"models":[{"name":"qwen3:8b","context_length":4096}]}`,
+				"/api/show":  `{"capabilities":["completion","tools"]}`,
+			},
+		},
+		{
+			name:     "Ollama on 11501 via /api/version",
+			host:     "127.0.0.1:11501",
+			want:     "8192",
+			wantHint: "OLLAMA_CONTEXT_LENGTH",
+			args:     []string{"claude", "-local-url", "http://127.0.0.1:11501"},
+			paths: map[string]string{
+				"/v1/models":   `{"object":"list","data":[{"id":"me/qwen3:8b","owned_by":"me"}]}`,
+				"/api/version": `{"version":"0.40.21"}`,
+				"/api/tags":    `{"models":[{"name":"me/qwen3:8b"}]}`,
+				"/api/ps":      `{"models":[{"name":"me/qwen3:8b","context_length":8192}]}`,
+				"/api/show":    `{"capabilities":["completion","tools"]}`,
+			},
+		},
+		{
+			name:     "llama.cpp on 8000",
+			host:     "127.0.0.1:8000",
+			want:     "4096",
+			wantHint: "llama-server with -c",
+			args:     []string{"claude"},
+			paths: map[string]string{
+				"/v1/models": `{"data":[{"id":"q.gguf","owned_by":"llamacpp","meta":{"n_ctx_train":131072}}]}`,
+				"/props":     `{"default_generation_settings":{"n_ctx":4096}}`,
+			},
+		},
+		{
+			name:     "vLLM on 8080",
+			host:     "127.0.0.1:8080",
+			want:     "8192",
+			wantHint: "--max-model-len",
+			args:     []string{"claude"},
+			paths: map[string]string{
+				"/v1/models": `{"data":[{"id":"Qwen/Qwen3","owned_by":"vllm","max_model_len":8192}]}`,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestHarness(t, nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != tt.host {
+					return nil, errors.New("connection refused")
+				}
+				if body, ok := tt.paths[r.URL.Path]; ok {
+					return fakeJSONResp(r, 200, body, nil), nil
+				}
+				return fakeJSONResp(r, 404, `{}`, nil), nil
+			}))
+			if err := runWithDeps(tt.args, "v1", h.deps); err != nil {
+				t.Fatalf("error = %v", err)
+			}
+			if got := envToMap(h.invoked.Env)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]; got != tt.want {
+				t.Fatalf("CLAUDE_CODE_MAX_CONTEXT_TOKENS = %q, want %s\n%s", got, tt.want, h.stderr)
+			}
+			if !strings.Contains(h.stderr.String(), tt.wantHint) {
+				t.Errorf("stderr missing %q warning hint:\n%s", tt.wantHint, h.stderr)
+			}
+		})
+	}
+}
+
+func TestCodexUsesConfigModelSoUserModelFlagWins(t *testing.T) {
+	for _, own := range [][]string{{"-m", "gpt-oss:20b", "fix tests"}, {"--model=gpt-oss:20b"}} {
+		h := newTestHarness(t, nil, ollamaSingleModelRT("gpt-oss:20b", 65536, 65536, []string{"completion", "tools"}))
+		if err := runWithDeps(append([]string{"codex", "--"}, own...), "v1", h.deps); err != nil {
+			t.Fatal(err)
+		}
+		if !containsPair(h.invoked.Args, "-c", `model="gpt-oss:20b"`) {
+			t.Fatalf("codex args missing -c model=\"gpt-oss:20b\": %q", h.invoked.Args)
+		}
+		n := 0
+		for _, a := range h.invoked.Args {
+			if a == "-m" || a == "--model" || strings.HasPrefix(a, "--model=") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("codex gets the -m/--model option %d times: %q", n, h.invoked.Args)
+		}
+	}
+
+	// Model name with quotes and backslashes is quoted for TOML.
+	h := newTestHarness(t, nil, ollamaSingleModelRT(`odd"name\1`, 65536, 65536, []string{"completion", "tools"}))
+	if err := runWithDeps([]string{"codex"}, "v1", h.deps); err != nil {
+		t.Fatal(err)
+	}
+	if !containsPair(h.invoked.Args, "-c", `model="odd\"name\\1"`) {
+		t.Fatalf("codex TOML model quoting failed: %q", h.invoked.Args)
+	}
 }

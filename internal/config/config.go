@@ -1,7 +1,9 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -118,8 +120,123 @@ type Config struct {
 	NoAutodetect         bool
 	PrintVersion         bool
 	InsecureNoAuth       bool
+	LocalURLAutodetected bool
+	hasRoutingSettings   bool
 	backupModelsExplicit bool
 	configFileExplicit   bool
+}
+
+// HasRoutingSettings reports whether the user set any routing or cost setting
+// via flag or environment variable when parsing this Config.
+func (c Config) HasRoutingSettings() bool {
+	return c.hasRoutingSettings
+}
+
+// SettingsHash returns a short deterministic hash of the settings that decide
+// where requests go and what they cost. It never includes keys, tokens, or URL
+// credentials.
+func (c Config) SettingsHash() string {
+	cloud := c.Cloud
+	if cloud == "" {
+		cloud = CloudAuto
+	}
+	verify := c.VerifyCloud
+	if verify == "" {
+		verify = VerifyCloudAuto
+	}
+	trBase := strings.TrimSpace(c.TRBaseURL)
+	if trBase == "" {
+		trBase = trustedrouter.DefaultAPIBaseURL
+	}
+	trBase = strings.TrimRight(DisplayURL(trBase), "/")
+
+	var images []string
+	if len(c.CloudImages) > 0 {
+		images = make([]string, 0, len(c.CloudImages))
+		for _, img := range c.CloudImages {
+			if pin := strings.ToLower(strings.TrimSpace(img)); pin != "" {
+				images = append(images, pin)
+			}
+		}
+		sort.Strings(images)
+	}
+
+	var aliases [][2]string
+	if len(c.Aliases) > 0 {
+		aliases = make([][2]string, 0, len(c.Aliases))
+		for k, v := range c.Aliases {
+			aliases = append(aliases, [2]string{strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)})
+		}
+		sort.Slice(aliases, func(i, j int) bool {
+			if aliases[i][0] != aliases[j][0] {
+				return aliases[i][0] < aliases[j][0]
+			}
+			return aliases[i][1] < aliases[j][1]
+		})
+	}
+
+	var localURLs []string
+	if !c.LocalURLAutodetected {
+		for _, u := range c.LocalURLs() {
+			localURLs = append(localURLs, DisplayURL(u))
+		}
+	}
+
+	var backups []string
+	if len(c.BackupModels) > 0 {
+		backups = make([]string, 0, len(c.BackupModels))
+		for _, m := range c.BackupModels {
+			backups = append(backups, strings.TrimSpace(m))
+		}
+	}
+
+	payload := struct {
+		Cloud               CloudMode       `json:"cloud"`
+		MaxCloudSpendMicro  int64           `json:"max_cloud_spend_micro"`
+		VerifyCloud         VerifyCloudMode `json:"verify_cloud"`
+		CloudImages         []string        `json:"cloud_images"`
+		Aliases             [][2]string     `json:"aliases"`
+		LocalURLs           []string        `json:"local_urls"`
+		TRBaseURL           string          `json:"tr_base_url"`
+		BurstOnError        bool            `json:"burst_on_error"`
+		BurstFallbackModel  string          `json:"burst_fallback_model"`
+		BackupModels        []string        `json:"backup_models"`
+		Preset              Preset          `json:"preset"`
+		LocalSlowAfter      time.Duration   `json:"local_slow_after"`
+		LocalQueueWait      time.Duration   `json:"local_queue_wait"`
+		LocalMaxConcurrency int             `json:"local_max_concurrency"`
+		NoAutodetect        bool            `json:"no_autodetect"`
+	}{
+		Cloud:               cloud,
+		MaxCloudSpendMicro:  c.MaxCloudSpendMicro,
+		VerifyCloud:         verify,
+		CloudImages:         images,
+		Aliases:             aliases,
+		LocalURLs:           localURLs,
+		TRBaseURL:           trBase,
+		BurstOnError:        c.BurstOnError,
+		BurstFallbackModel:  strings.TrimSpace(c.BurstFallbackModel),
+		BackupModels:        backups,
+		Preset:              c.Preset,
+		LocalSlowAfter:      c.LocalSlowAfter,
+		LocalQueueWait:      c.LocalQueueWait,
+		LocalMaxConcurrency: c.LocalMaxConcurrency,
+		NoAutodetect:        c.NoAutodetect,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func isRoutingFlag(name string) bool {
+	switch name {
+	case "local-url", "tr-base-url", "local-max-concurrency", "local-queue-wait",
+		"local-slow-after", "burst-on-error", "burst-fallback-model", "preset",
+		"backup-model", "alias", "cloud", "verify-cloud", "cloud-image",
+		"max-cloud-spend", "no-autodetect":
+		return true
+	}
+	return false
 }
 
 // HasLocal reports whether local upstream routing is configured.
@@ -217,6 +334,9 @@ func ParseWithOptions(args []string, lookupEnv func(string) (string, bool), outp
 		if f.Name == "config-file" {
 			cfg.configFileExplicit = true
 		}
+		if isRoutingFlag(f.Name) {
+			cfg.hasRoutingSettings = true
+		}
 	})
 	if !cfg.backupModelsExplicit {
 		models, found, err := LoadRuntimeConfig(cfg.ConfigFile)
@@ -255,12 +375,18 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	}
 	if value, ok := lookupEnv(envLocalURL); ok {
 		cfg.LocalURL = value
+		if strings.TrimSpace(value) != "" {
+			cfg.hasRoutingSettings = true
+		}
 	}
 	if value, ok := lookupEnv(envTRAPIKey); ok {
 		cfg.TRAPIKey = value
 	}
 	if value, ok := lookupEnv(envTRBaseURL); ok {
 		cfg.TRBaseURL = value
+		if strings.TrimSpace(value) != "" {
+			cfg.hasRoutingSettings = true
+		}
 	}
 	if value, ok := lookupEnv(envTRCatalogURL); ok {
 		cfg.TRCatalogURL = value
@@ -271,6 +397,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envLocalMaxConcurrency), err)
 		}
 		cfg.LocalMaxConcurrency = parsed
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envLocalQueueWait); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
@@ -278,6 +405,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envLocalQueueWait), err)
 		}
 		cfg.LocalQueueWait = parsed
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envLocalSlowAfter); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
@@ -285,6 +413,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envLocalSlowAfter), err)
 		}
 		cfg.LocalSlowAfter = parsed
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envSSEBatchWindow); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
@@ -306,13 +435,20 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envBurstOnError), err)
 		}
 		cfg.BurstOnError = parsed
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envBurstFallbackModel); ok {
 		cfg.BurstFallbackModel = value
+		if strings.TrimSpace(value) != "" {
+			cfg.hasRoutingSettings = true
+		}
 	}
 	if value, ok := lookupEnv(envPreset); ok {
 		if err := parsePreset(value, &cfg.Preset); err != nil {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envPreset), err)
+		}
+		if strings.TrimSpace(value) != "" {
+			cfg.hasRoutingSettings = true
 		}
 	}
 	if value, ok := lookupEnv(envBackupModels); ok {
@@ -323,6 +459,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 			}
 			cfg.BackupModels = models
 			cfg.backupModelsExplicit = true
+			cfg.hasRoutingSettings = true
 		}
 	}
 	if value, ok := lookupEnv(envToken); ok {
@@ -331,6 +468,9 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	if value, ok := lookupEnv(envAliases); ok {
 		if err := parseAliasList(value, cfg.Aliases); err != nil {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envAliases), err)
+		}
+		if strings.TrimSpace(value) != "" {
+			cfg.hasRoutingSettings = true
 		}
 	}
 	if value, ok := lookupEnv(envSavingsReference); ok {
@@ -347,16 +487,19 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 		if err := enumFlag(&cfg.Cloud, "-cloud must be one of auto, explicit, off", CloudAuto, CloudExplicit, CloudOff).Set(value); err != nil {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envCloud), err)
 		}
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envVerifyCloud); ok {
 		if err := enumFlag(&cfg.VerifyCloud, "-verify-cloud must be one of auto, always", VerifyCloudAuto, VerifyCloudAlways).Set(value); err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envVerifyCloud, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envVerifyCloud), err)
 		}
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envCloudImage); ok && strings.TrimSpace(value) != "" {
 		if err := (&cloudImageListValue{values: &cfg.CloudImages}).Set(value); err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envCloudImage, err)
+			return Config{}, fmt.Errorf("%s: %w", brand.Env(envCloudImage), err)
 		}
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envMaxCloudSpend); ok {
 		parsed, err := parseUSDMicro(value)
@@ -364,6 +507,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s: %w", brand.Env(envMaxCloudSpend), err)
 		}
 		cfg.MaxCloudSpendMicro = parsed
+		cfg.hasRoutingSettings = true
 	}
 
 	return cfg, nil

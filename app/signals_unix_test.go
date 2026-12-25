@@ -1,0 +1,241 @@
+//go:build !windows
+
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+)
+
+type readyNoticeWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	ready   chan struct{}
+	marked  bool
+	trigger string
+}
+
+func (w *readyNoticeWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	if !w.marked && strings.Contains(w.buf.String(), w.trigger) {
+		w.marked = true
+		close(w.ready)
+	}
+	return len(p), nil
+}
+
+func fetchPipeStatsMode(t *testing.T, client *http.Client, baseURL string) string {
+	t.Helper()
+	resp, err := client.Get(baseURL + "/stats")
+	if err != nil {
+		t.Fatalf("GET /stats error = %v", err)
+	}
+	defer resp.Body.Close()
+	var stats struct {
+		CloudMode string `json:"cloud_mode"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		t.Fatalf("decode /stats: %v", err)
+	}
+	return stats.CloudMode
+}
+
+func TestHangupStopsServerCleanly(t *testing.T) {
+	// Keep an early SIGHUP from terminating the test binary before runWithDeps
+	// installs its own handler.
+	hupGuard := make(chan os.Signal, 1)
+	signal.Notify(hupGuard, syscall.SIGHUP)
+	defer signal.Stop(hupGuard)
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
+
+	pl := newPipeListener(45701)
+	ready := &readyNoticeWriter{ready: make(chan struct{}), trigger: "Point your tools at"}
+
+	h := newTestHarness(t, nil, http.DefaultTransport)
+	h.deps.stderr = ready
+	h.deps.stdout = io.Discard
+	h.deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	var runErr error
+	exited := make(chan struct{})
+	go func() {
+		runErr = runWithDeps([]string{
+			"-listen", "127.0.0.1:0", "-no-autodetect",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-state-file", "", "-config-file", "",
+		}, "v1", h.deps)
+		cancelReq()
+		close(exited)
+	}()
+
+	<-ready.ready
+	client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext, DisableKeepAlives: true}}
+	for {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		<-hupGuard
+		select {
+		case <-exited:
+			if runErr != nil {
+				t.Fatalf("runWithDeps() error = %v", runErr)
+			}
+			if strings.Contains(logBuf.String(), "SIGHUP") {
+				t.Fatalf("unexpected SIGHUP cloud-toggle log: %s", logBuf.String())
+			}
+			return
+		default:
+			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://127.0.0.1:45701/stats", nil)
+			if resp, err := client.Do(req); err == nil {
+				var stats struct {
+					Mode string `json:"cloud_mode"`
+				}
+				_ = json.NewDecoder(resp.Body).Decode(&stats)
+				resp.Body.Close()
+				if stats.Mode == "off" {
+					t.Fatal("SIGHUP toggled cloud off instead of stopping the server")
+				}
+			}
+		}
+	}
+}
+
+func TestIgnoredHangupUnderNohupKeepsServerRunning(t *testing.T) {
+	signal.Ignore(syscall.SIGHUP)
+	defer signal.Reset(syscall.SIGHUP)
+
+	termGuard := make(chan os.Signal, 1)
+	signal.Notify(termGuard, syscall.SIGTERM)
+	defer signal.Stop(termGuard)
+
+	pl := newPipeListener(45702)
+	ready := &readyNoticeWriter{ready: make(chan struct{}), trigger: "Point your tools at"}
+
+	h := newTestHarness(t, nil, http.DefaultTransport)
+	h.deps.stderr = ready
+	h.deps.stdout = io.Discard
+	h.deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithDeps([]string{
+			"-listen", "127.0.0.1:0", "-no-autodetect",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-state-file", "", "-config-file", "",
+		}, "v1", h.deps)
+	}()
+
+	<-ready.ready
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
+	if mode := fetchPipeStatsMode(t, client, "http://127.0.0.1:45702"); mode != "auto" {
+		t.Fatalf("cloud_mode after ignored SIGHUP = %q, want auto", mode)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("server exited after ignored SIGHUP: %v", err)
+	default:
+	}
+
+	for {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		<-termGuard
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runWithDeps() shutdown error = %v", err)
+			}
+			return
+		default:
+		}
+	}
+}
+
+func TestSIGUSR1TogglesCloudEgress(t *testing.T) {
+	usr1Guard := make(chan os.Signal, 1)
+	signal.Notify(usr1Guard, syscall.SIGUSR1)
+	defer signal.Stop(usr1Guard)
+
+	termGuard := make(chan os.Signal, 1)
+	signal.Notify(termGuard, syscall.SIGTERM)
+	defer signal.Stop(termGuard)
+
+	pl := newPipeListener(45703)
+	ready := &readyNoticeWriter{ready: make(chan struct{}), trigger: "Point your tools at"}
+
+	h := newTestHarness(t, nil, http.DefaultTransport)
+	h.deps.stderr = ready
+	h.deps.stdout = io.Discard
+	h.deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithDeps([]string{
+			"-listen", "127.0.0.1:0", "-no-autodetect",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-state-file", "", "-config-file", "",
+		}, "v1", h.deps)
+	}()
+
+	<-ready.ready
+	client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
+
+	// First toggle: auto -> off. Repeat until runWithDeps's signal.Notify is active.
+	for fetchPipeStatsMode(t, client, "http://127.0.0.1:45703") != "off" {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+			t.Fatal(err)
+		}
+		<-usr1Guard
+	}
+
+	// Second toggle: off -> auto.
+	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	<-usr1Guard
+	for fetchPipeStatsMode(t, client, "http://127.0.0.1:45703") != "auto" {
+		select {
+		case err := <-done:
+			t.Fatalf("server exited on SIGUSR1: %v", err)
+		default:
+		}
+	}
+
+	for {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		<-termGuard
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runWithDeps() shutdown error = %v", err)
+			}
+			return
+		default:
+		}
+	}
+}

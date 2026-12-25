@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,7 +55,7 @@ type discoveredModel struct {
 }
 
 type modelChoice struct {
-	// ToolModel is the model id passed to claude/codex (never prefixed with "local/").
+	// ToolModel is the model id passed to claude/codex (keeps "local/" when the user typed it).
 	ToolModel string
 	discoveredModel
 	CloudOnly bool
@@ -127,18 +130,23 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 			brand.Active().Name, probed.RootURL, brand.Env("ALLROUTER_TOKEN"))
 	}
 	reusing := probed.Status == proxyRunning
+	if reusing && cfg.HasRoutingSettings() && (probed.SettingsHash == "" || probed.SettingsHash != cfg.SettingsHash()) {
+		reusing = false
+		fmt.Fprintf(deps.stderr, "%s: starting a separate %s for this session: its settings differ from the one at %s\n",
+			brand.Active().Slug, brand.Active().Name, probed.RootURL)
+	}
 
-	var locals []localBannerInfo
-	var discovered []discoveredModel
-	if !reusing || len(probed.LocalServers) > 0 || probed.Local {
-		localCfg := cfg
-		if reusing && len(probed.LocalServers) > 0 {
-			localCfg.LocalURL = strings.Join(probed.LocalServers, ",")
-		}
-		locals, discovered = discoverLocalServers(ctx, &localCfg, autodetect.DefaultProbeTimeout, true, deps)
-		if !reusing {
-			cfg.LocalURL = localCfg.LocalURL
-		}
+	localCfg := cfg
+	if reusing && len(probed.LocalServers) > 0 {
+		localCfg.LocalURL = strings.Join(probed.LocalServers, ",")
+	}
+	locals, discovered := discoverLocalServers(ctx, &localCfg, autodetect.DefaultProbeTimeout, true, deps)
+	if reusing && !probed.Local && len(probed.LocalServers) == 0 && len(locals) > 0 {
+		reusing = false
+	}
+	if !reusing {
+		cfg.LocalURL = localCfg.LocalURL
+		cfg.LocalURLAutodetected = localCfg.LocalURLAutodetected
 	}
 	hasCloud := cfg.HasTrustedRouter() && cfg.Cloud != config.CloudOff
 	if reusing {
@@ -188,13 +196,18 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 		proxyToken = brand.Active().Slug + "-local"
 	}
 
-	if choice.ToolModel != "" {
-		_ = saveLastModel(cfg.StateFile, tool.name, choice.ToolModel)
+	if last := stripLocalPrefix(choice.ToolModel); last != "" {
+		_ = saveLastModel(cfg.StateFile, tool.name, last)
 	}
 	printLaunchSummary(deps.stderr, tool, cfg, reusing, proxyRootURL, locals, choice, hasCloud)
 
-	inv := buildToolInvocation(tool, toolPath, toolArgs, proxyRootURL, proxyToken, choice, deps)
+	inv, cleanupTool, err := buildToolInvocation(tool, toolPath, toolArgs, proxyRootURL, proxyToken, choice, deps)
+	if err != nil {
+		return err
+	}
+	defer cleanupTool()
 	exitCode, runErr := deps.runTool(inv)
+	cleanupTool()
 
 	afterSavings := beforeSavings
 	if reusing {
@@ -244,10 +257,13 @@ func partitionChatModels(discovered []discoveredModel) (usable, noTools []discov
 
 func selectModel(tool toolSpec, flagModel string, cfg config.Config, hasLocal, hasCloud bool, discovered []discoveredModel, deps runtimeDeps) (modelChoice, error) {
 	if !hasLocal {
+		if hasLocalPrefix(flagModel) {
+			return modelChoice{}, fmt.Errorf("model %q requires a local server, but none was found", strings.TrimSpace(flagModel))
+		}
 		if !hasCloud {
 			return modelChoice{}, errors.New("no local server found and cloud is disabled (-cloud=off)")
 		}
-		name := stripLocalPrefix(flagModel)
+		name := strings.TrimSpace(flagModel)
 		if name == "" && tool.name == "codex" {
 			name = "trustedrouter/auto"
 		}
@@ -255,7 +271,17 @@ func selectModel(tool toolSpec, flagModel string, cfg config.Config, hasLocal, h
 	}
 
 	if trimmed := strings.TrimSpace(flagModel); trimmed != "" {
+		pinnedLocal := hasLocalPrefix(trimmed)
 		name := stripLocalPrefix(trimmed)
+		if pinnedLocal {
+			if name == "" {
+				return modelChoice{}, errors.New(`model "local/" requires a model name after the prefix`)
+			}
+			if idx := findModelIndex(name, discovered); idx >= 0 {
+				return modelChoice{ToolModel: "local/" + name, discoveredModel: discovered[idx]}, nil
+			}
+			return modelChoice{}, missingModelError(name, discovered)
+		}
 		choice := choiceForExplicitName(name, cfg.Aliases, discovered)
 		if choice.Model.Name != "" {
 			return choice, nil
@@ -376,6 +402,10 @@ func claudeAliasTarget(aliases map[string]string) (string, bool) {
 	return fallback, fallback != ""
 }
 
+func hasLocalPrefix(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "local/")
+}
+
 func stripLocalPrefix(model string) string {
 	s := strings.TrimSpace(model)
 	if strings.HasPrefix(strings.ToLower(s), "local/") {
@@ -443,28 +473,77 @@ func promptModelChoice(tool toolSpec, models []discoveredModel, usableCount int,
 	return discoveredModel{}, errors.New("invalid model selection (pass -model NAME)")
 }
 
-func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, proxyRootURL, proxyToken string, choice modelChoice, deps runtimeDeps) toolInvocation {
+var claudeClearedEnv = []string{
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_CUSTOM_HEADERS",
+	"ANTHROPIC_SMALL_FAST_MODEL",
+	"CLAUDE_CODE_SUBAGENT_MODEL",
+	"CLAUDE_CODE_USE_BEDROCK",
+	"CLAUDE_CODE_USE_VERTEX",
+	"CLAUDE_CODE_USE_FOUNDRY",
+	"CLAUDE_CODE_USE_ANTHROPIC_AWS",
+	"CLAUDE_CODE_USE_MANTLE",
+}
+
+func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, proxyRootURL, proxyToken string, choice modelChoice, deps runtimeDeps) (toolInvocation, func(), error) {
 	product := brand.Active()
 	inv := toolInvocation{Path: toolPath, Stdin: deps.stdin, Stdout: deps.stdout, Stderr: deps.stderr}
 	base := strings.TrimRight(proxyRootURL, "/")
+	baseEnv := deps.environ()
+	noProxy := mergeNoProxy(baseEnv, base)
 
 	if tool.name == "claude" {
 		set := map[string]string{
 			"ANTHROPIC_BASE_URL":                       base,
 			"ANTHROPIC_AUTH_TOKEN":                     proxyToken,
 			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+			"NO_PROXY": noProxy,
+			"no_proxy": noProxy,
 		}
 		if choice.ToolModel != "" {
-			for _, k := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"} {
+			for _, k := range []string{
+				"ANTHROPIC_MODEL",
+				"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+				"ANTHROPIC_DEFAULT_SONNET_MODEL",
+				"ANTHROPIC_DEFAULT_OPUS_MODEL",
+				"ANTHROPIC_DEFAULT_FABLE_MODEL",
+			} {
 				set[k] = choice.ToolModel
 			}
 		}
 		if choice.Model.ContextWindow > 0 {
 			set["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = strconv.Itoa(choice.Model.ContextWindow)
 		}
-		inv.Args = slices.Clone(toolArgs)
-		inv.Env = buildChildEnv(deps.environ(), set, "ANTHROPIC_API_KEY", "TRUSTEDROUTER_API_KEY")
-		return inv
+
+		remove := append(slices.Clone(claudeClearedEnv), "TRUSTEDROUTER_API_KEY")
+		var extraUse []string
+		for _, entry := range baseEnv {
+			if k, _, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(strings.ToUpper(k), "CLAUDE_CODE_USE_") {
+				remove = append(remove, k)
+				extraUse = append(extraUse, k)
+			}
+		}
+		inv.Env = buildChildEnv(baseEnv, set, remove...)
+
+		if hasClaudeSettingsArg(toolArgs) {
+			fmt.Fprintf(deps.stderr, "%s: using your --settings\n", product.Slug)
+			inv.Args = slices.Clone(toolArgs)
+			return inv, func() {}, nil
+		}
+
+		settingsEnv := maps.Clone(set)
+		for _, k := range claudeClearedEnv {
+			settingsEnv[k] = ""
+		}
+		for _, k := range extraUse {
+			settingsEnv[k] = ""
+		}
+		settingsPath, cleanup, err := writeClaudeSettingsFile(product.Slug, settingsEnv)
+		if err != nil {
+			return toolInvocation{}, func() {}, err
+		}
+		inv.Args = append([]string{"--settings", settingsPath}, toolArgs...)
+		return inv, cleanup, nil
 	}
 
 	envKey := brand.Env("ALLROUTER_TOKEN")
@@ -475,11 +554,113 @@ func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, prox
 		inv.Args = append(inv.Args, "-c", fmt.Sprintf("model_context_window=%d", choice.Model.ContextWindow))
 	}
 	if choice.ToolModel != "" {
-		inv.Args = append(inv.Args, "-m", choice.ToolModel)
+		inv.Args = append(inv.Args, "-c", "model="+tomlString(choice.ToolModel))
 	}
 	inv.Args = append(inv.Args, toolArgs...)
-	inv.Env = buildChildEnv(deps.environ(), map[string]string{envKey: proxyToken}, "TRUSTEDROUTER_API_KEY")
-	return inv
+	inv.Env = buildChildEnv(baseEnv, map[string]string{
+		envKey:     proxyToken,
+		"NO_PROXY": noProxy,
+		"no_proxy": noProxy,
+	}, "TRUSTEDROUTER_API_KEY")
+	return inv, func() {}, nil
+}
+
+func hasClaudeSettingsArg(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--settings" || strings.HasPrefix(a, "--settings=") {
+			return true
+		}
+	}
+	return false
+}
+
+// writeClaudeSettingsFile writes an overrides file in a private temp folder
+// (0700 dir, 0600 file) so the run token never appears on the command line and
+// our values outrank ~/.claude/settings.json without modifying it.
+func writeClaudeSettingsFile(slug string, env map[string]string) (string, func(), error) {
+	dir, err := os.MkdirTemp("", slug+"-claude-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("create Claude settings directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	if err := os.Chmod(dir, 0o700); err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("protect Claude settings directory: %w", err)
+	}
+	path := filepath.Join(dir, "settings.json")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("create Claude settings file: %w", err)
+	}
+	data, err := json.Marshal(struct {
+		Env map[string]string `json:"env"`
+	}{Env: env})
+	if err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", func() {}, fmt.Errorf("encode Claude settings: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", func() {}, fmt.Errorf("write Claude settings: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("close Claude settings: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("protect Claude settings file: %w", err)
+	}
+	return path, cleanup, nil
+}
+
+// mergeNoProxy preserves existing NO_PROXY / no_proxy entries and adds
+// loopback addresses plus the proxy's own host so tools behind a corporate
+// proxy reach the local proxy directly.
+func mergeNoProxy(base []string, proxyRootURL string) string {
+	var items []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			entry := strings.TrimSpace(part)
+			if entry == "" {
+				continue
+			}
+			key := strings.ToLower(entry)
+			if !seen[key] {
+				seen[key] = true
+				items = append(items, entry)
+			}
+		}
+	}
+	var lowerValues []string
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if k == "NO_PROXY" {
+			add(v)
+		} else if strings.EqualFold(k, "no_proxy") {
+			lowerValues = append(lowerValues, v)
+		}
+	}
+	for _, v := range lowerValues {
+		add(v)
+	}
+	add("127.0.0.1")
+	add("localhost")
+	add("::1")
+	if parsed, err := url.Parse(proxyRootURL); err == nil {
+		add(parsed.Hostname())
+	}
+	return strings.Join(items, ",")
 }
 
 func buildChildEnv(base []string, set map[string]string, remove ...string) []string {
@@ -525,7 +706,7 @@ func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing b
 			choice.Model.ContextWindow, tool.name, contextRaiseHint(choice.ServerKind, choice.Model.Name, choice.Model.MaxContextWindow))
 	}
 	opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
-	if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !canCloud {
+	if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud {
 		noteLine = fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel)
 	}
 

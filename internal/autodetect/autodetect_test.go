@@ -125,6 +125,106 @@ func TestProbeServerDetectsFlavorOnCustomPort(t *testing.T) {
 	}
 }
 
+func TestDefaultProbesOllamaHostDefaultPort(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]string{
+		"192.168.1.5":        "http://192.168.1.5:11434/v1",
+		"mac-studio":         "http://mac-studio:11434/v1",
+		"mac-studio:11500":   "http://mac-studio:11500/v1",
+		"http://mac-studio":  "http://mac-studio/v1",
+		"https://mac-studio": "https://mac-studio/v1",
+		"::1":                "http://[::1]:11434/v1",
+		"[::1]":              "http://[::1]:11434/v1",
+		":11500":             "http://127.0.0.1:11500/v1",
+	} {
+		probe := DefaultProbes(func(k string) (string, bool) { return in, k == "OLLAMA_HOST" })[0]
+		if got, err := NormalizeBase(probe.URL); err != nil || got != want {
+			t.Errorf("OLLAMA_HOST=%s normalized to %s, want %s (%v)", in, got, want, err)
+		}
+	}
+}
+
+func TestProbeServerResponseWinsOverPort(t *testing.T) {
+	t.Parallel()
+
+	type serverDef struct {
+		probe  Probe
+		models string
+		server string
+		ver    string
+		want   string
+	}
+	cases := []serverDef{
+		{
+			probe:  Probe{Name: "OpenAI-compatible", URL: "http://127.0.0.1:11500"},
+			models: `{"data":[{"id":"qwen3:8b","owned_by":"library"}]}`,
+			want:   "Ollama",
+		},
+		{
+			probe:  Probe{Name: "llama.cpp", URL: "http://127.0.0.1:8080"},
+			models: `{"data":[{"id":"myorg/custom","owned_by":"myorg"}]}`,
+			ver:    `{"version":"0.40.21"}`,
+			want:   "Ollama",
+		},
+		{
+			probe:  Probe{Name: "vLLM", URL: "http://127.0.0.1:8000"},
+			models: `{"data":[{"id":"q.gguf","owned_by":"llamacpp"}]}`,
+			want:   "llama.cpp",
+		},
+		{
+			probe:  Probe{Name: "vLLM", URL: "http://127.0.0.1:8000"},
+			models: `{"data":[{"id":"q.gguf"}]}`,
+			server: "llama.cpp",
+			want:   "llama.cpp",
+		},
+		{
+			probe:  Probe{Name: "llama.cpp", URL: "http://127.0.0.1:8080"},
+			models: `{"data":[{"id":"Qwen/Qwen3","owned_by":"vllm"}]}`,
+			want:   "vLLM",
+		},
+	}
+
+	for _, tc := range cases {
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if tc.server != "" {
+				rec.Header().Set("Server", tc.server)
+			}
+			switch req.URL.Path {
+			case "/v1/models":
+				rec.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(rec, tc.models)
+			case "/api/version":
+				if tc.ver != "" {
+					rec.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(rec, tc.ver)
+				} else {
+					rec.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(rec, `{}`)
+				}
+			default:
+				rec.WriteHeader(http.StatusNotFound)
+			}
+			resp := rec.Result()
+			resp.Request = req
+			return resp, nil
+		})}
+		res, err := ProbeServer(context.Background(), tc.probe, 50*time.Millisecond, client)
+		if err != nil {
+			t.Fatalf("ProbeServer(%s) error = %v", tc.probe.URL, err)
+		}
+		if res.Name != tc.want {
+			t.Errorf("ProbeServer(%s) flavor = %q, want %q", tc.probe.URL, res.Name, tc.want)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 type probeResponse struct {
 	delay  time.Duration
 	status int

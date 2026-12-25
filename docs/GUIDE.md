@@ -95,7 +95,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 
 The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. If you use another cloud service, cost is estimated from TrustedRouter's price list, and models it doesn't list count as free, so set a limit there as well.
 
-`kill -HUP` on the process turns the cloud off, and once more turns it on again.
+On macOS and Linux, `kill -USR1` on the process turns the cloud off, and once more turns it on again. `SIGHUP` stops the server cleanly when you close the terminal, unless it was already ignored at start (`nohup`).
 
 To use another OpenAI-compatible service: `-tr-base-url https://example.com/v1 -tr-api-key …`. Your key is only ever sent to that address.
 
@@ -110,7 +110,7 @@ allrouter claude                          # asks which local model if there are 
 allrouter claude -model qwen3-coder -- --continue
 ```
 
-Everything after `--` goes to Claude Code. It starts AllRouter for the session if it isn't running, and sets the model and its real context window. Your normal Claude Code settings and sign-in are not changed.
+Everything after `--` goes to Claude Code. It reuses a running AllRouter when its routing and cloud settings match, or starts a separate one for the session when none is running, your command changes those settings, or a local server appeared after the running copy started. It sets the model (keeping `local/` when you type `-model local/NAME`), its real context window, and `NO_PROXY` for the local proxy address. For the session it clears conflicting provider and gateway environment variables and passes a temporary `--settings` file so `~/.claude/settings.json` cannot win over it without editing your file; if you pass your own `--settings` after `--`, yours is used instead. Your normal Claude Code settings and sign-in are not changed.
 
 To set it up yourself against a running AllRouter:
 
@@ -118,6 +118,8 @@ To set it up yourself against a running AllRouter:
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8383
 export ANTHROPIC_AUTH_TOKEN="${ALLROUTER_TOKEN:-local}"
 export ANTHROPIC_MODEL=qwen3-coder ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen3-coder
+export ANTHROPIC_DEFAULT_SONNET_MODEL=qwen3-coder ANTHROPIC_DEFAULT_OPUS_MODEL=qwen3-coder
+export ANTHROPIC_DEFAULT_FABLE_MODEL=qwen3-coder
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536
 claude
 ```
@@ -130,6 +132,8 @@ claude
 allrouter codex
 allrouter codex -model gpt-oss:120b -- exec "explain this repo"
 ```
+
+Like `allrouter claude`, it reuses a matching running AllRouter or starts a separate one for the session, keeps `local/` in `-model local/NAME`, sets `NO_PROXY` for the local proxy address, and passes the model with `-c model=…` so passing `-- -m NAME` overrides it.
 
 Or in `~/.codex/config.toml`, which the Codex app uses as well:
 
