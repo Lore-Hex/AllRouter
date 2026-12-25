@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func fetchPipeStatsMode(t *testing.T, client *http.Client, baseURL string) string {
@@ -167,7 +168,16 @@ func TestSIGUSR1TogglesCloudEgress(t *testing.T) {
 	defer signal.Stop(termGuard)
 
 	pl := newPipeListener(45703)
-	ready := &readyNoticeWriter{ready: make(chan struct{}), trigger: "Point your tools at"}
+	toggle := func() {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+			t.Error(err)
+			return
+		}
+		<-usr1Guard
+	}
+	// The first signal comes as soon as the start message can be read. One signal
+	// for each change: one too many would undo it.
+	ready := &readyNoticeWriter{ready: make(chan struct{}), trigger: "Point your tools at", hold: toggle}
 
 	h := newTestHarness(t, nil, http.DefaultTransport)
 	h.deps.stderr = ready
@@ -186,20 +196,21 @@ func TestSIGUSR1TogglesCloudEgress(t *testing.T) {
 	<-ready.ready
 	client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
 
-	// One signal for each change: one too many would undo it.
-	for _, mode := range []string{"off", "auto"} {
-		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
-			t.Fatal(err)
-		}
-		<-usr1Guard
+	hung := time.After(time.Minute) // only a guard against a signal that got lost
+	waitFor := func(mode string) {
 		for fetchPipeStatsMode(t, client, "http://127.0.0.1:45703") != mode {
 			select {
 			case err := <-done:
 				t.Fatalf("server exited on SIGUSR1: %v", err)
+			case <-hung:
+				t.Fatalf("cloud_mode never became %q", mode)
 			default:
 			}
 		}
 	}
+	waitFor("off")
+	toggle()
+	waitFor("auto")
 
 	for {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {

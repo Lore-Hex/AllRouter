@@ -64,7 +64,7 @@ Local comes first whenever there is a local server. These change that for one re
 
 A request can only move to the cloud if the cloud knows its model. A plain local name such as `llama3.2` has no cloud counterpart, so give it one of these:
 
-- `-alias "anthropic/claude-*=qwen3-coder"`: your tool asks for the cloud model, the local server gets `qwen3-coder`, and the cloud gets what the tool asked for. A `*` at the end matches any ending, and the longest match wins.
+- `-alias "anthropic/claude-*=qwen3-coder"`: your tool asks for the cloud model, the local server gets `qwen3-coder`, and the cloud gets what the tool asked for. A `*` at the end matches any ending. An alias for the exact name wins; otherwise the longest match does.
 - `-burst-fallback-model z-ai/glm-5.4`: any local-only name uses this model in the cloud.
 
 The answer's headers say what happened:

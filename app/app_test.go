@@ -175,6 +175,7 @@ type readyNoticeWriter struct {
 	ready   chan struct{}
 	marked  bool
 	trigger string
+	hold    func() // called before the write with the trigger returns
 }
 
 func (w *readyNoticeWriter) Write(p []byte) (int, error) {
@@ -184,6 +185,9 @@ func (w *readyNoticeWriter) Write(p []byte) (int, error) {
 	if !w.marked && strings.Contains(w.buf.String(), w.trigger) {
 		w.marked = true
 		close(w.ready)
+		if w.hold != nil {
+			w.hold()
+		}
 	}
 	return len(p), nil
 }
