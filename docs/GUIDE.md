@@ -34,7 +34,7 @@ AllRouter looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports a
 allrouter -local-url http://127.0.0.1:11434 -local-url http://mac-studio.local:1234
 ```
 
-A request goes to a server that has the model; if several do, to the one with the most room. A model you add while AllRouter runs is found without a restart. If a server refuses a connection it is left alone for two seconds, then longer each time up to thirty, and used again as soon as it answers. A request that fails on one server is tried on the next one before the cloud.
+A request goes to a server that has the model; if several do, to the one with the most room. A model you add while AllRouter runs is found without a restart. If another server has that model already, the first request after the model lists are 30 seconds old starts reading them again in the background. Until that is done, requests can go to the cloud when the other server is full. If a server refuses a connection it is left alone for two seconds, then longer each time up to thirty, and used again as soon as it answers. A request that fails on one server is tried on the next one before the cloud.
 
 `-local-max-concurrency` is how many requests each server gets at once (default 4). Match it to your server's own setting, for example `OLLAMA_NUM_PARALLEL`. When all are busy a request moves to the cloud, or waits first if you set `-local-queue-wait 10s`.
 
