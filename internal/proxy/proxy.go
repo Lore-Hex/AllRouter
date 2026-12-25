@@ -287,6 +287,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	statsCfg := s.cfg
 	statsCfg.BackupModels = s.currentBackupModels()
 	payload["settings_hash"] = statsCfg.SettingsHash()
+	payload["cloud_key"] = statsCfg.CloudKeyFingerprint()
 	if s.savings != nil {
 		payload["savings"] = s.savings.Snapshot(s.stats.localShare())
 	}

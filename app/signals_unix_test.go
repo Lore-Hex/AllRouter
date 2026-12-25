@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,31 +12,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 )
-
-type readyNoticeWriter struct {
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	ready   chan struct{}
-	marked  bool
-	trigger string
-}
-
-func (w *readyNoticeWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.buf.Write(p)
-	if !w.marked && strings.Contains(w.buf.String(), w.trigger) {
-		w.marked = true
-		close(w.ready)
-	}
-	return len(p), nil
-}
 
 func fetchPipeStatsMode(t *testing.T, client *http.Client, baseURL string) string {
 	t.Helper()
@@ -238,4 +221,109 @@ func TestSIGUSR1TogglesCloudEgress(t *testing.T) {
 		default:
 		}
 	}
+}
+
+func TestLauncherHangupCleansUpSettingsAndRespectsNohup(t *testing.T) {
+	if mode := os.Getenv("ALLROUTER_HUP_HELPER"); mode != "" {
+		if mode == "ignored" {
+			signal.Ignore(syscall.SIGHUP)
+		}
+		script := filepath.Join(t.TempDir(), "fake-claude.sh")
+		body := "#!/bin/sh\necho \"READY:$2\"\nexec cat\n"
+		if mode == "ignored" {
+			body = "#!/bin/sh\necho \"READY:$2\"\nread line\necho \"GOT:$line\"\n"
+		}
+		if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		h := newTestHarness(t, nil, ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"}))
+		h.deps.stdin = os.Stdin
+		h.deps.stdout = os.Stdout
+		h.deps.stderr = io.Discard
+		h.deps.runTool = defaultRunTool
+		h.deps.lookPath = func(string) (string, error) { return script, nil }
+		_ = runWithDeps([]string{"claude"}, "v1", h.deps)
+		return
+	}
+
+	startHelper := func(t *testing.T, mode string) (*exec.Cmd, io.WriteCloser, *bufio.Scanner, string) {
+		t.Helper()
+		if mode == "default" {
+			// If the test runner started with SIGHUP ignored, Notify installs a Go
+			// handler so exec resets SIGHUP to SIG_DFL in the child helper.
+			hup := make(chan os.Signal, 1)
+			signal.Notify(hup, syscall.SIGHUP)
+			defer signal.Stop(hup)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLauncherHangupCleansUpSettingsAndRespectsNohup$")
+		cmd.Env = append(os.Environ(), "ALLROUTER_HUP_HELPER="+mode)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if path, ok := strings.CutPrefix(scanner.Text(), "READY:"); ok {
+				return cmd, stdin, scanner, path
+			}
+		}
+		t.Fatalf("helper(%s) exited before READY (scan err=%v, wait=%v)", mode, scanner.Err(), cmd.Wait())
+		return nil, nil, nil, ""
+	}
+
+	t.Run("SIGHUP waits for tool and deletes temporary settings file", func(t *testing.T) {
+		cmd, stdin, _, settingsPath := startHelper(t, "default")
+		defer stdin.Close()
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(settingsPath)) })
+
+		if _, err := os.Stat(settingsPath); err != nil {
+			t.Fatalf("settings file %s missing before SIGHUP: %v", settingsPath, err)
+		}
+		if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("helper wait err = %v, want clean exit after handling SIGHUP", err)
+		}
+		if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
+			t.Fatalf("settings file %s still exists after SIGHUP: stat err=%v", settingsPath, err)
+		}
+	})
+
+	t.Run("ignored SIGHUP under nohup stays ignored", func(t *testing.T) {
+		cmd, stdin, scanner, settingsPath := startHelper(t, "ignored")
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(settingsPath)) })
+
+		if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(stdin, "still-alive\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = stdin.Close()
+
+		var gotLine bool
+		for scanner.Scan() {
+			if scanner.Text() == "GOT:still-alive" {
+				gotLine = true
+				break
+			}
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("helper wait err = %v", err)
+		}
+		if !gotLine {
+			t.Fatal("tool did not survive ignored SIGHUP under nohup")
+		}
+		if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
+			t.Fatalf("settings file %s still exists after exit: stat err=%v", settingsPath, err)
+		}
+	})
 }

@@ -3,11 +3,17 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Lore-Hex/AllRouter/internal/autodetect"
@@ -160,5 +166,90 @@ func TestBackupRouterPresetSkipsAutodetectWithoutLocalURL(t *testing.T) {
 	}
 	if locals, _ := discoverLocalServers(context.Background(), &cfg, 0, false, defaultDeps()); len(locals) != 0 || cfg.HasLocal() {
 		t.Fatalf("discoverLocalServers() found %v / LocalURL=%q, want none", locals, cfg.LocalURL)
+	}
+}
+
+type readyNoticeWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	ready   chan struct{}
+	marked  bool
+	trigger string
+}
+
+func (w *readyNoticeWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	if !w.marked && strings.Contains(w.buf.String(), w.trigger) {
+		w.marked = true
+		close(w.ready)
+	}
+	return len(p), nil
+}
+
+type failAcceptListener struct {
+	addr   *net.TCPAddr
+	failCh chan error
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newFailAcceptListener(port int) *failAcceptListener {
+	return &failAcceptListener{
+		addr:   &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
+		failCh: make(chan error, 1),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *failAcceptListener) Accept() (net.Conn, error) {
+	select {
+	case err := <-l.failCh:
+		return nil, err
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *failAcceptListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *failAcceptListener) Addr() net.Addr { return l.addr }
+
+func TestFailingListenerExitsAndClosesProxy(t *testing.T) {
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
+
+	ln := newFailAcceptListener(45750)
+	ready := &readyNoticeWriter{ready: make(chan struct{}), trigger: "Point your tools at"}
+
+	h := newTestHarness(t, nil, http.DefaultTransport)
+	h.deps.stderr = ready
+	h.deps.stdout = io.Discard
+	h.deps.listen = func(string, string) (net.Listener, error) { return ln, nil }
+
+	boom := errors.New("listener failed permanently")
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithDeps([]string{
+			"-listen", "127.0.0.1:0", "-no-autodetect",
+			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+			"-state-file", stateFile, "-config-file", "",
+		}, "v1", h.deps)
+	}()
+
+	<-ready.ready
+	ln.failCh <- boom
+
+	if err := <-done; !errors.Is(err, boom) {
+		t.Fatalf("runWithDeps() error = %v, want %v", err, boom)
+	}
+	if !strings.Contains(logBuf.String(), "savings: served") {
+		t.Fatalf("proxy Close() did not run on listener failure:\n%s", logBuf.String())
 	}
 }

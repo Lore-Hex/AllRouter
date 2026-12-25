@@ -70,7 +70,7 @@ type runtimeDeps struct {
 	environ       func() []string
 	lookPath      func(string) (string, error)
 	runTool       func(toolInvocation) (int, error)
-	commandOutput func(ctx context.Context, path string, args ...string) ([]byte, error)
+	commandOutput func(ctx context.Context, path string, env []string, args ...string) ([]byte, error)
 	httpClient    *http.Client
 	listen        func(network, address string) (net.Listener, error)
 	randReader    io.Reader
@@ -211,8 +211,8 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 	}
 	for {
 		select {
-		case err := <-srv.errCh:
-			return err
+		case <-srv.done:
+			return srv.stop()
 		case <-toggleCh:
 			srv.handler.ToggleCloud()
 		case <-stopCh:
@@ -225,7 +225,7 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 type startedProxy struct {
 	handler *proxy.Server
 	addr    string
-	errCh   <-chan error
+	done    <-chan struct{}
 	stop    func() error
 }
 
@@ -249,11 +249,15 @@ func startProxyServer(cfg config.Config, deps runtimeDeps, failed *atomic.Int64)
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(listener) }()
+	done := make(chan struct{})
+	var serveErr error
+	go func() {
+		serveErr = server.Serve(listener)
+		close(done)
+	}()
 
 	var once sync.Once
-	var serveErr error
+	var stopErr error
 	stop := func() error {
 		once.Do(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -262,14 +266,15 @@ func startProxyServer(cfg config.Config, deps runtimeDeps, failed *atomic.Int64)
 				log.Printf("%s: closing connections that did not finish: %v", brand.Active().Slug, err)
 				_ = server.Close()
 			}
-			if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
-				serveErr = err
+			<-done
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				stopErr = serveErr
 			}
 			handler.Close()
 		})
-		return serveErr
+		return stopErr
 	}
-	return &startedProxy{handler: handler, addr: listener.Addr().String(), errCh: done, stop: stop}, nil
+	return &startedProxy{handler: handler, addr: listener.Addr().String(), done: done, stop: stop}, nil
 }
 
 // proxyHandler tags every response with the active product slug so another copy
@@ -326,6 +331,7 @@ type runningProxyInfo struct {
 	TrustedRouter bool
 	CloudMode     string
 	SettingsHash  string
+	CloudKey      string
 	LocalServers  []string
 	Savings       proxy.SavingsTotals
 }
@@ -366,6 +372,7 @@ func probeProxyStats(ctx context.Context, rootURL, token string, client *http.Cl
 	var payload struct {
 		CloudMode    string                 `json:"cloud_mode"`
 		SettingsHash string                 `json:"settings_hash"`
+		CloudKey     string                 `json:"cloud_key"`
 		LocalServers []struct{ URL string } `json:"local_servers"`
 		Savings      *struct {
 			SavedUSD      float64          `json:"saved_usd"`
@@ -378,6 +385,7 @@ func probeProxyStats(ctx context.Context, rootURL, token string, client *http.Cl
 	}
 	dst.CloudMode = payload.CloudMode
 	dst.SettingsHash = strings.TrimSpace(payload.SettingsHash)
+	dst.CloudKey = strings.TrimSpace(payload.CloudKey)
 	for _, srv := range payload.LocalServers {
 		if u := strings.TrimSpace(srv.URL); u != "" {
 			dst.LocalServers = append(dst.LocalServers, u)
@@ -409,7 +417,15 @@ func httpGET(ctx context.Context, client *http.Client, targetURL, bearer string,
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := client.Do(req)
+	// Never follow redirects so keys and tokens cannot be forwarded to another port or host.
+	var noRedirect http.Client
+	if client != nil {
+		noRedirect = *client
+	}
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return 0, nil, nil, err
 	}

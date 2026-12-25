@@ -55,6 +55,19 @@ const DefaultListen = "127.0.0.1:8383"
 // DefaultTRCatalogURL is the public TrustedRouter control-plane catalog base URL.
 const DefaultTRCatalogURL = "https://trustedrouter.com/v1"
 
+// Launcher file names stored in the same folder as the state file.
+const (
+	ClaudeLogFileName  = "claude.log"
+	CodexLogFileName   = "codex.log"
+	LastModelsFileName = "last-models.json"
+)
+
+var reservedStateFileNames = []string{
+	ClaudeLogFileName,
+	CodexLogFileName,
+	LastModelsFileName,
+}
+
 // Preset enables a coherent routing policy without hiding its controls.
 type Preset string
 
@@ -133,8 +146,9 @@ func (c Config) HasRoutingSettings() bool {
 }
 
 // SettingsHash returns a short hash of the settings that decide where requests
-// go and what they cost, so that two copies can tell whether they would treat a
-// request the same way. Keys, tokens and passwords in addresses are left out.
+// go, what they cost, and where counts are kept, so that two copies can tell
+// whether they would treat a request the same way. Keys, tokens and passwords
+// in addresses are left out.
 func (c Config) SettingsHash() string {
 	var localURLs []string
 	if !c.LocalURLAutodetected {
@@ -142,14 +156,35 @@ func (c Config) SettingsHash() string {
 			localURLs = append(localURLs, DisplayURL(address))
 		}
 	}
+	stateFile := strings.TrimSpace(c.StateFile)
+	if stateFile != "" {
+		if abs, err := filepath.Abs(stateFile); err == nil {
+			stateFile = abs
+		} else {
+			stateFile = filepath.Clean(stateFile)
+		}
+	}
 	images := slices.Sorted(slices.Values(c.CloudImages))
 	raw, _ := json.Marshal([]any{
 		c.Cloud, c.MaxCloudSpendMicro, c.VerifyCloud, images, DisplayURL(c.TRBaseURL),
 		c.Preset, c.Aliases, c.BurstOnError, c.BurstFallbackModel, append([]string{}, c.BackupModels...),
 		localURLs, c.NoAutodetect, c.LocalSlowAfter, c.LocalQueueWait, c.LocalMaxConcurrency,
+		stateFile,
 	})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8])
+}
+
+// CloudKeyFingerprint returns the first 8 hex characters of SHA-256 of
+// "allrouter:" + key so two copies can tell whether they pay with the same key
+// without exposing it. It is empty when no key is set.
+func (c Config) CloudKeyFingerprint() string {
+	key := strings.TrimSpace(c.TRAPIKey)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("allrouter:" + key))
+	return hex.EncodeToString(sum[:4])
 }
 
 func isRoutingFlag(name string) bool {
@@ -157,7 +192,7 @@ func isRoutingFlag(name string) bool {
 	case "local-url", "tr-base-url", "local-max-concurrency", "local-queue-wait",
 		"local-slow-after", "burst-on-error", "burst-fallback-model", "preset",
 		"backup-model", "alias", "cloud", "verify-cloud", "cloud-image",
-		"max-cloud-spend", "no-autodetect":
+		"max-cloud-spend", "no-autodetect", "state-file":
 		return true
 	}
 	return false
@@ -402,6 +437,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	}
 	if value, ok := lookupEnv(envStateFile); ok {
 		cfg.StateFile = value
+		cfg.hasRoutingSettings = true
 	}
 	if value, ok := lookupEnv(envConfigFile); ok {
 		cfg.ConfigFile = value
@@ -470,6 +506,14 @@ func validate(cfg Config, allowInsecureListen bool) error {
 	}
 	if cfg.Preset == PresetBackupRouter && cfg.Cloud != CloudAuto {
 		return errors.New("-preset=backuprouter requires -cloud=auto")
+	}
+	if s := strings.TrimSpace(cfg.StateFile); s != "" {
+		base := filepath.Base(filepath.Clean(s))
+		for _, reserved := range reservedStateFileNames {
+			if strings.EqualFold(base, reserved) {
+				return fmt.Errorf("-state-file cannot be named %s because the launcher uses that file in the same folder", reserved)
+			}
+		}
 	}
 	return nil
 }

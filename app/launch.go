@@ -31,11 +31,11 @@ import (
 
 const minRecommendedContext = 32768
 
-type toolSpec struct{ name, installPage string }
+type toolSpec struct{ name, installPage, logFile string }
 
 var (
-	toolClaude = toolSpec{"claude", "https://code.claude.com/docs/en/setup"}
-	toolCodex  = toolSpec{"codex", "https://developers.openai.com/codex/cli"}
+	toolClaude = toolSpec{"claude", "https://code.claude.com/docs/en/setup", config.ClaudeLogFileName}
+	toolCodex  = toolSpec{"codex", "https://developers.openai.com/codex/cli", config.CodexLogFileName}
 )
 
 // toolInvocation describes one child tool process to execute.
@@ -68,9 +68,10 @@ func defaultRunTool(inv toolInvocation) (int, error) {
 	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = inv.Env, inv.Stdin, inv.Stdout, inv.Stderr
 
 	// Use signal.Notify rather than signal.Ignore so the child inherits default
-	// SIGINT handling while this parent ignores Ctrl-C until the tool exits.
+	// signal handling while this parent waits for the tool to exit and cleans up.
+	// stopSignals leaves SIGHUP alone when already ignored (for example under nohup).
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, stopSignals()...)
 	defer signal.Stop(sigCh)
 
 	if err := cmd.Start(); err != nil {
@@ -81,7 +82,7 @@ func defaultRunTool(inv toolInvocation) (int, error) {
 		for {
 			select {
 			case sig := <-sigCh:
-				if sig == syscall.SIGTERM {
+				if sig != os.Interrupt {
 					_ = cmd.Process.Signal(sig)
 				}
 			case <-done:
@@ -130,7 +131,10 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 			brand.Active().Name, probed.RootURL, brand.Env("ALLROUTER_TOKEN"))
 	}
 	reusing := probed.Status == proxyRunning
-	if reusing && cfg.HasRoutingSettings() && (probed.SettingsHash == "" || probed.SettingsHash != cfg.SettingsHash()) {
+	settingsDiffer := cfg.HasRoutingSettings() && (probed.SettingsHash == "" || probed.SettingsHash != cfg.SettingsHash())
+	key := cfg.CloudKeyFingerprint()
+	keysDiffer := key != "" && probed.CloudKey != "" && probed.CloudKey != key
+	if reusing && (settingsDiffer || keysDiffer) {
 		reusing = false
 		fmt.Fprintf(deps.stderr, "%s: starting a separate %s for this session: its settings differ from the one at %s\n",
 			brand.Active().Slug, brand.Active().Name, probed.RootURL)
@@ -183,13 +187,14 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 		proxyToken = hex.EncodeToString(raw[:])
 		cfg.Listen, cfg.Token = "127.0.0.1:0", proxyToken
 
-		logPath, restoreLogs = openProxyLog(cfg.StateFile, tool.name)
+		logPath, restoreLogs = openProxyLog(cfg.StateFile, tool.logFile)
 		defer restoreLogs()
 		embedded, err = startProxyServer(cfg, deps, &failedRequests)
 		if err != nil {
 			return err
 		}
 		defer embedded.stop()
+		embedded.handler.SeedLocalModels(startupModels(locals))
 		proxyRootURL = "http://" + embedded.addr
 		beforeSavings = embedded.handler.SavingsTotals()
 	} else if proxyToken == "" {
@@ -199,7 +204,7 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 	if last := stripLocalPrefix(choice.ToolModel); last != "" {
 		_ = saveLastModel(cfg.StateFile, tool.name, last)
 	}
-	printLaunchSummary(deps.stderr, tool, cfg, reusing, proxyRootURL, locals, choice, hasCloud)
+	printLaunchSummary(deps.stderr, tool, cfg, reusing, proxyRootURL, locals, choice, hasCloud, userSetContextWindow(tool, toolArgs, deps.lookupEnv))
 
 	inv, cleanupTool, err := buildToolInvocation(tool, toolPath, toolArgs, proxyRootURL, proxyToken, choice, deps)
 	if err != nil {
@@ -511,11 +516,13 @@ func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, prox
 				set[k] = choice.ToolModel
 			}
 		}
-		if choice.Model.ContextWindow > 0 {
+		if v, ok := deps.lookupEnv("CLAUDE_CODE_MAX_CONTEXT_TOKENS"); ok && strings.TrimSpace(v) != "" {
+			set["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = strings.TrimSpace(v)
+		} else if choice.Model.ContextWindow > 0 {
 			set["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = strconv.Itoa(choice.Model.ContextWindow)
 		}
 
-		remove := append(slices.Clone(claudeClearedEnv), "TRUSTEDROUTER_API_KEY")
+		remove := slices.Clone(claudeClearedEnv)
 		var extraUse []string
 		for _, entry := range baseEnv {
 			if k, _, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(strings.ToUpper(k), "CLAUDE_CODE_USE_") {
@@ -561,7 +568,7 @@ func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, prox
 		envKey:     proxyToken,
 		"NO_PROXY": noProxy,
 		"no_proxy": noProxy,
-	}, "TRUSTEDROUTER_API_KEY")
+	})
 	return inv, func() {}, nil
 }
 
@@ -663,11 +670,20 @@ func mergeNoProxy(base []string, proxyRootURL string) string {
 	return strings.Join(items, ",")
 }
 
+// ownSecretEnv lists keys and tokens for both products that child programs
+// must not inherit unless explicitly placed in set.
+var ownSecretEnv = []string{
+	"TRUSTEDROUTER_API_KEY",
+	"ALLROUTER_TOKEN",
+	"BURSTY_TOKEN",
+}
+
 func buildChildEnv(base []string, set map[string]string, remove ...string) []string {
 	out := make([]string, 0, len(base)+len(set))
 	for _, entry := range base {
 		if key, _, ok := strings.Cut(entry, "="); ok {
-			if _, replaced := set[key]; replaced || slices.Contains(remove, key) {
+			if _, replaced := set[key]; replaced || slices.Contains(remove, key) ||
+				slices.ContainsFunc(ownSecretEnv, func(s string) bool { return strings.EqualFold(s, key) }) {
 				continue
 			}
 		}
@@ -679,7 +695,38 @@ func buildChildEnv(base []string, set map[string]string, remove ...string) []str
 	return out
 }
 
-func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing bool, proxyRootURL string, locals []localBannerInfo, choice modelChoice, hasCloud bool) {
+func userSetContextWindow(tool toolSpec, toolArgs []string, lookupEnv func(string) (string, bool)) bool {
+	if tool.name == "claude" {
+		v, ok := lookupEnv("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+		return ok && strings.TrimSpace(v) != ""
+	}
+	isCtx := func(val string) bool {
+		k, v, ok := strings.Cut(val, "=")
+		return ok && strings.TrimSpace(k) == "model_context_window" && strings.TrimSpace(v) != ""
+	}
+	for i := 0; i < len(toolArgs); i++ {
+		switch a := toolArgs[i]; {
+		case a == "--":
+			return false
+		case a == "-c" || a == "--config":
+			if i+1 < len(toolArgs) && isCtx(toolArgs[i+1]) {
+				return true
+			}
+			i++
+		case strings.HasPrefix(a, "-c") && len(a) > 2:
+			if isCtx(strings.TrimPrefix(a[2:], "=")) {
+				return true
+			}
+		case strings.HasPrefix(a, "--config="):
+			if isCtx(a[len("--config="):]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing bool, proxyRootURL string, locals []localBannerInfo, choice modelChoice, hasCloud, userSetContext bool) {
 	slug := brand.Active().Slug
 	if choice.CloudOnly {
 		modelPart := ""
@@ -700,25 +747,31 @@ func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing b
 		where += fmt.Sprintf(" -> %s (%s)", locals[0].Flavor, locals[0].URL)
 	}
 
-	var warnLine, noteLine string
-	if choice.Model.ContextWindow > 0 && choice.Model.ContextWindow < minRecommendedContext {
-		warnLine = fmt.Sprintf("warning: context window is %d tokens (< 32k; %s needs more) — %s",
-			choice.Model.ContextWindow, tool.name, contextRaiseHint(choice.ServerKind, choice.Model.Name, choice.Model.MaxContextWindow))
-	}
+	var notes []string
 	opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
 	if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud {
-		noteLine = fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel)
+		notes = append(notes, fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel))
+	}
+	if choice.Model.ContextWindow > 0 && choice.Model.ContextWindow < minRecommendedContext {
+		notes = append(notes, fmt.Sprintf("warning: context window is %d tokens (< 32k; %s needs more) — %s",
+			choice.Model.ContextWindow, tool.name, contextRaiseHint(choice.ServerKind, choice.Model.Name, choice.Model.MaxContextWindow)))
+	} else if choice.Model.Name != "" && choice.Model.ContextWindow == 0 && !userSetContext {
+		hint := fmt.Sprintf("CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 %s claude", slug)
+		if tool.name == "codex" {
+			hint = fmt.Sprintf("%s codex -- -c model_context_window=32768", slug)
+		}
+		notes = append(notes, "note: this server doesn't say how much context the model has. Set it: "+hint)
 	}
 
 	ctxDesc := formatContextSummary(choice.Model)
-	// Keep pre-launch stderr output to at most three lines even when both notes fire.
-	if warnLine != "" && noteLine != "" {
-		fmt.Fprintf(w, "%s: %s | model %s (%s)\n%s\n%s\n", slug, where, choice.ToolModel, ctxDesc, noteLine, warnLine)
-		return
+	// Keep start text to at most three lines when several notes apply.
+	if len(notes) > 1 {
+		fmt.Fprintf(w, "%s: %s | model %s (%s)\n", slug, where, choice.ToolModel, ctxDesc)
+	} else {
+		fmt.Fprintf(w, "%s: %s\nmodel: %s (%s)\n", slug, where, choice.ToolModel, ctxDesc)
 	}
-	fmt.Fprintf(w, "%s: %s\nmodel: %s (%s)\n", slug, where, choice.ToolModel, ctxDesc)
-	if extra := warnLine + noteLine; extra != "" {
-		fmt.Fprintln(w, extra)
+	for _, line := range notes[:min(len(notes), 2)] {
+		fmt.Fprintln(w, line)
 	}
 }
 

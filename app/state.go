@@ -25,11 +25,11 @@ func stateSibling(stateFile, name string) string {
 }
 
 func loadLastModel(stateFile, tool string) string {
-	return strings.TrimSpace(loadLastModels(stateSibling(stateFile, "last-models.json"))[tool])
+	return strings.TrimSpace(loadLastModels(stateSibling(stateFile, config.LastModelsFileName))[tool])
 }
 
 func saveLastModel(stateFile, tool, model string) error {
-	file := stateSibling(stateFile, "last-models.json")
+	file := stateSibling(stateFile, config.LastModelsFileName)
 	if file == "" || strings.TrimSpace(model) == "" {
 		return nil
 	}
@@ -51,13 +51,13 @@ func loadLastModels(file string) map[string]string {
 	return choices
 }
 
-// openProxyLog redirects the standard logger to <tool>.log next to stateFile
+// openProxyLog redirects the standard logger to logFile next to stateFile
 // (mode 0600, truncated at each start, capped at 10 MB). Without a state folder
 // it discards logs. The returned restore function is safe to call more than once.
-func openProxyLog(stateFile, tool string) (path string, restore func()) {
+func openProxyLog(stateFile, logFile string) (path string, restore func()) {
 	prev, w := log.Writer(), io.Discard
 	var f *os.File
-	if p := stateSibling(stateFile, tool+".log"); p != "" && os.MkdirAll(filepath.Dir(p), 0o700) == nil {
+	if p := stateSibling(stateFile, logFile); p != "" && os.MkdirAll(filepath.Dir(p), 0o700) == nil {
 		if opened, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
 			_ = opened.Chmod(0o600)
 			path, f, w = p, opened, &cappedWriter{w: opened, limit: maxProxyLogBytes}

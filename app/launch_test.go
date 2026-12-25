@@ -91,10 +91,8 @@ func newTestHarness(t *testing.T, env map[string]string, rt http.RoundTripper) *
 	for k, v := range env {
 		envCopy[k] = v
 	}
-	if _, hasState := envCopy["ALLROUTER_STATE_FILE"]; !hasState && envCopy["BURSTY_STATE_FILE"] == "" {
-		stateFile := filepath.Join(t.TempDir(), "state.json")
-		envCopy["ALLROUTER_STATE_FILE"] = stateFile
-		envCopy["BURSTY_STATE_FILE"] = stateFile
+	if _, hasXDG := envCopy["XDG_STATE_HOME"]; !hasXDG && envCopy["HOME"] == "" && envCopy["ALLROUTER_STATE_FILE"] == "" && envCopy["BURSTY_STATE_FILE"] == "" {
+		envCopy["XDG_STATE_HOME"] = t.TempDir()
 	}
 	h.deps = runtimeDeps{
 		stdin:      h.stdin,
@@ -123,7 +121,7 @@ func newTestHarness(t *testing.T, env map[string]string, rt http.RoundTripper) *
 			}
 			return h.exitCode, h.runErr
 		},
-		commandOutput: func(_ context.Context, path string, _ ...string) ([]byte, error) {
+		commandOutput: func(_ context.Context, path string, _ []string, _ ...string) ([]byte, error) {
 			return []byte(filepath.Base(path) + " 1.0.0\n"), nil
 		},
 		httpClient: &http.Client{Transport: rt},
@@ -1661,7 +1659,7 @@ func TestRunningProxySettingsMismatchStartsSeparateProxy(t *testing.T) {
 		running, runningPL := startRunning(t, []string{"-cloud=off"})
 		h := newTestHarness(t, nil, makeTransport(running.addr, runningPL))
 		args := []string{
-			"claude", "-listen", running.addr,
+			"claude", "-listen", running.addr, "-state-file", "",
 			"-local-url", "http://127.0.0.1:11434",
 			"-tr-api-key", "k", "-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
 			"-cloud=off",
@@ -2078,4 +2076,402 @@ func TestCodexUsesConfigModelSoUserModelFlagWins(t *testing.T) {
 	if !containsPair(h.invoked.Args, "-c", `model="odd\"name\\1"`) {
 		t.Fatalf("codex TOML model quoting failed: %q", h.invoked.Args)
 	}
+}
+
+func TestLaunchSeedsLocalModelsBeforeFirstRequest(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "127.0.0.1:1":
+			if r.URL.Path == "/v1/models" {
+				return fakeJSONResp(r, 200, `{"data":[{"id":"alpha-only","owned_by":"vllm","max_model_len":65536}]}`, nil), nil
+			}
+		case "127.0.0.1:2":
+			if r.URL.Path == "/v1/models" {
+				return fakeJSONResp(r, 200, `{"data":[{"id":"beta-only","owned_by":"vllm","max_model_len":65536}]}`, nil), nil
+			}
+		}
+		return nil, errors.New("connection refused")
+	})
+
+	pl := newPipeListener(45830)
+	h := newTestHarness(t, nil, rt)
+	h.deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+
+	var servers []struct {
+		URL       string `json:"url"`
+		Reachable bool   `json:"reachable"`
+	}
+	h.onRun = func(inv toolInvocation) {
+		e := envToMap(inv.Env)
+		client := &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}}
+		// First request asks for beta-only, which lives only on the second server.
+		req, _ := http.NewRequest("POST", e["ANTHROPIC_BASE_URL"]+"/v1/messages",
+			strings.NewReader(`{"model":"local/beta-only","max_tokens":9,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Errorf("POST /v1/messages err = %v", err)
+			return
+		}
+		resp.Body.Close()
+
+		sreq, _ := http.NewRequest("GET", e["ANTHROPIC_BASE_URL"]+"/stats", nil)
+		sreq.Header.Set("Authorization", "Bearer "+e["ANTHROPIC_AUTH_TOKEN"])
+		sresp, err := client.Do(sreq)
+		if err != nil {
+			t.Errorf("GET /stats err = %v", err)
+			return
+		}
+		defer sresp.Body.Close()
+		var payload struct {
+			LocalServers []struct {
+				URL       string `json:"url"`
+				Reachable bool   `json:"reachable"`
+			} `json:"local_servers"`
+		}
+		if err := json.NewDecoder(sresp.Body).Decode(&payload); err != nil {
+			t.Errorf("decode /stats: %v", err)
+		}
+		servers = payload.LocalServers
+	}
+
+	err := runWithDeps([]string{
+		"claude", "-model", "local/beta-only",
+		"-local-url", "http://127.0.0.1:1,http://127.0.0.1:2",
+	}, "v1", h.deps)
+	if err != nil {
+		t.Fatalf("runWithDeps() err = %v", err)
+	}
+	if len(servers) != 2 {
+		t.Fatalf("local_servers = %#v, want 2 entries", servers)
+	}
+	// Startup seeding must skip server 1 (alpha-only) and go straight to server 2 (beta-only).
+	if !servers[0].Reachable || servers[1].Reachable {
+		t.Fatalf("local_servers = %#v, want server 1 untouched (reachable=true) and server 2 tried (reachable=false)", servers)
+	}
+}
+
+func TestLaunchStripsOwnSecretsForBothProducts(t *testing.T) {
+	ollama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+	secretEnv := map[string]string{
+		"TRUSTEDROUTER_API_KEY": "tr_perm_secret",
+		"ALLROUTER_TOKEN":       "all_perm_secret",
+		"BURSTY_TOKEN":          "bursty_perm_secret",
+	}
+
+	for _, prod := range []Brand{AllRouter, BurstyRouter} {
+		t.Run(prod.Slug+"/claude", func(t *testing.T) {
+			brand.Use(prod)
+			t.Cleanup(func() { brand.Use(AllRouter) })
+
+			h := newTestHarness(t, secretEnv, ollama)
+			if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			env := envToMap(h.invoked.Env)
+			for _, k := range []string{"TRUSTEDROUTER_API_KEY", "ALLROUTER_TOKEN", "BURSTY_TOKEN"} {
+				if _, present := env[k]; present {
+					t.Errorf("%s claude inherited %s=%q", prod.Slug, k, env[k])
+				}
+			}
+			if tok := env["ANTHROPIC_AUTH_TOKEN"]; len(tok) != 48 || tok == "all_perm_secret" || tok == "bursty_perm_secret" {
+				t.Errorf("ANTHROPIC_AUTH_TOKEN = %q, want fresh run token", tok)
+			}
+		})
+
+		t.Run(prod.Slug+"/codex", func(t *testing.T) {
+			brand.Use(prod)
+			t.Cleanup(func() { brand.Use(AllRouter) })
+
+			h := newTestHarness(t, secretEnv, ollama)
+			if err := runWithDeps([]string{"codex"}, "v1", h.deps); err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			env := envToMap(h.invoked.Env)
+			if _, present := env["TRUSTEDROUTER_API_KEY"]; present {
+				t.Errorf("%s codex inherited TRUSTEDROUTER_API_KEY", prod.Slug)
+			}
+			keepKey, dropKey := "ALLROUTER_TOKEN", "BURSTY_TOKEN"
+			if prod.Slug == BurstyRouter.Slug {
+				keepKey, dropKey = "BURSTY_TOKEN", "ALLROUTER_TOKEN"
+			}
+			if _, present := env[dropKey]; present {
+				t.Errorf("%s codex inherited %s", prod.Slug, dropKey)
+			}
+			if tok := env[keepKey]; len(tok) != 48 || tok == "all_perm_secret" || tok == "bursty_perm_secret" {
+				t.Errorf("%s = %q, want fresh run token", keepKey, tok)
+			}
+		})
+	}
+}
+
+func TestRunningProxyStateFileAndCloudKeyReuse(t *testing.T) {
+	ollama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+
+	startRunning := func(t *testing.T, port int, stateFile, apiKey string) (*startedProxy, *pipeListener) {
+		t.Helper()
+		pl := newPipeListener(port)
+		args := []string{
+			"-listen", pl.Addr().String(),
+			"-state-file", stateFile, "-config-file", "",
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+		}
+		if apiKey != "" {
+			args = append(args, "-tr-api-key", apiKey)
+		}
+		cfg, err := config.Parse(args, func(string) (string, bool) { return "", false }, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deps := defaultDeps()
+		deps.warmPricing = false
+		deps.listen = func(string, string) (net.Listener, error) { return pl, nil }
+		srv, err := startProxyServer(cfg, deps, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = srv.stop() })
+		return srv, pl
+	}
+
+	makeRT := func(addr string, pl *pipeListener) http.RoundTripper {
+		pipeRT := &http.Transport{DialContext: pl.DialContext}
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == addr {
+				return pipeRT.RoundTrip(r)
+			}
+			return ollama.RoundTrip(r)
+		})
+	}
+
+	t.Run("/stats exposes cloud_key fingerprint and empty without key", func(t *testing.T) {
+		withKey, plWith := startRunning(t, 45840, "", "tr_key_alpha")
+		withoutKey, plWithout := startRunning(t, 45841, "", "")
+
+		for _, tc := range []struct {
+			name string
+			srv  *startedProxy
+			pl   *pipeListener
+			want string
+		}{
+			{"with key", withKey, plWith, (config.Config{TRAPIKey: "tr_key_alpha"}).CloudKeyFingerprint()},
+			{"without key", withoutKey, plWithout, ""},
+		} {
+			client := &http.Client{Transport: &http.Transport{DialContext: tc.pl.DialContext}}
+			resp, err := client.Get("http://" + tc.srv.addr + "/stats")
+			if err != nil {
+				t.Fatalf("%s GET /stats err = %v", tc.name, err)
+			}
+			var payload struct {
+				CloudKey string `json:"cloud_key"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&payload)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("%s decode: %v", tc.name, err)
+			}
+			if payload.CloudKey != tc.want {
+				t.Fatalf("%s cloud_key = %q, want %q", tc.name, payload.CloudKey, tc.want)
+			}
+		}
+	})
+
+	t.Run("different state file starts separate proxy; equivalent relative path reuses", func(t *testing.T) {
+		dir := t.TempDir()
+		stateA := filepath.Join(dir, "a.json")
+		stateB := filepath.Join(dir, "b.json")
+		running, pl := startRunning(t, 45842, stateA, "tr_key_same")
+
+		// Different state file via flag starts separate proxy.
+		hDiffFlag := newTestHarness(t, nil, makeRT(running.addr, pl))
+		if err := runWithDeps([]string{"claude", "-listen", running.addr, "-state-file", stateB}, "v1", hDiffFlag.deps); err != nil {
+			t.Fatal(err)
+		}
+		if len(hDiffFlag.listenLog) != 1 {
+			t.Fatalf("different -state-file should start separate proxy, listenLog=%v", hDiffFlag.listenLog)
+		}
+
+		// Different state file via env starts separate proxy.
+		hDiffEnv := newTestHarness(t, map[string]string{"ALLROUTER_STATE_FILE": stateB}, makeRT(running.addr, pl))
+		if err := runWithDeps([]string{"claude", "-listen", running.addr}, "v1", hDiffEnv.deps); err != nil {
+			t.Fatal(err)
+		}
+		if len(hDiffEnv.listenLog) != 1 {
+			t.Fatalf("different ALLROUTER_STATE_FILE should start separate proxy, listenLog=%v", hDiffEnv.listenLog)
+		}
+
+		// Same state file via non-clean path with matching settings reuses running proxy.
+		sameUnclean := filepath.Join(dir, ".", "a.json")
+		hSame := newTestHarness(t, nil, makeRT(running.addr, pl))
+		args := []string{
+			"claude", "-listen", running.addr, "-state-file", sameUnclean,
+			"-local-url", "http://127.0.0.1:11434",
+			"-tr-base-url", "http://127.0.0.1:1/v1", "-tr-catalog-url", "http://127.0.0.1:1/v1",
+		}
+		if err := runWithDeps(args, "v1", hSame.deps); err != nil {
+			t.Fatal(err)
+		}
+		if len(hSame.listenLog) != 0 {
+			t.Fatalf("same state file should reuse running proxy, listenLog=%v", hSame.listenLog)
+		}
+	})
+
+	t.Run("cloud key mismatch starts separate proxy; matching or one-sided key reuses", func(t *testing.T) {
+		runningWithKey, plWithKey := startRunning(t, 45843, "", "tr_key_one")
+		runningNoKey, plNoKey := startRunning(t, 45844, "", "")
+
+		cases := []struct {
+			name        string
+			srv         *startedProxy
+			pl          *pipeListener
+			envKey      string
+			wantPrivate bool
+		}{
+			{"different keys start separate proxy", runningWithKey, plWithKey, "tr_key_two", true},
+			{"same key reuses running proxy", runningWithKey, plWithKey, "tr_key_one", false},
+			{"only running copy has key reuses", runningWithKey, plWithKey, "", false},
+			{"only launcher has key reuses", runningNoKey, plNoKey, "tr_key_two", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := map[string]string{}
+				if tc.envKey != "" {
+					env["TRUSTEDROUTER_API_KEY"] = tc.envKey
+				}
+				h := newTestHarness(t, env, makeRT(tc.srv.addr, tc.pl))
+				if err := runWithDeps([]string{"claude", "-listen", tc.srv.addr}, "v1", h.deps); err != nil {
+					t.Fatalf("err = %v", err)
+				}
+				gotPrivate := len(h.listenLog) == 1
+				if gotPrivate != tc.wantPrivate {
+					t.Fatalf("started separate proxy = %v, want %v (listenLog=%v)", gotPrivate, tc.wantPrivate, h.listenLog)
+				}
+			})
+		}
+	})
+}
+
+func TestUnknownContextWindowNoteAndUserOverride(t *testing.T) {
+	unknownCtxRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "127.0.0.1:8080" {
+			return nil, errors.New("connection refused")
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			return fakeJSONResp(r, 200, `{"data":[{"id":"qwen.gguf","owned_by":"llamacpp","meta":{"n_ctx_train":131072}}]}`, nil), nil
+		case "/props":
+			return fakeJSONResp(r, 404, `{}`, nil), nil
+		}
+		return fakeJSONResp(r, 404, `{}`, nil), nil
+	})
+
+	for _, prod := range []Brand{AllRouter, BurstyRouter} {
+		t.Run(prod.Slug+"/claude prints note", func(t *testing.T) {
+			brand.Use(prod)
+			t.Cleanup(func() { brand.Use(AllRouter) })
+
+			h := newTestHarness(t, nil, unknownCtxRT)
+			if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
+				t.Fatal(err)
+			}
+			want := "note: this server doesn't say how much context the model has. Set it: CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 " + prod.Slug + " claude"
+			if !strings.Contains(h.stderr.String(), want) {
+				t.Fatalf("stderr missing %q:\n%s", want, h.stderr.String())
+			}
+			if lines := nonEmptyLines(h.stderr.String()); len(lines) > 3 {
+				t.Fatalf("stderr has %d lines, want <= 3:\n%s", len(lines), h.stderr.String())
+			}
+		})
+
+		t.Run(prod.Slug+"/codex prints note", func(t *testing.T) {
+			brand.Use(prod)
+			t.Cleanup(func() { brand.Use(AllRouter) })
+
+			h := newTestHarness(t, nil, unknownCtxRT)
+			if err := runWithDeps([]string{"codex"}, "v1", h.deps); err != nil {
+				t.Fatal(err)
+			}
+			want := "note: this server doesn't say how much context the model has. Set it: " + prod.Slug + " codex -- -c model_context_window=32768"
+			if !strings.Contains(h.stderr.String(), want) {
+				t.Fatalf("stderr missing %q:\n%s", want, h.stderr.String())
+			}
+			if lines := nonEmptyLines(h.stderr.String()); len(lines) > 3 {
+				t.Fatalf("stderr has %d lines, want <= 3:\n%s", len(lines), h.stderr.String())
+			}
+		})
+	}
+
+	t.Run("claude user-set CLAUDE_CODE_MAX_CONTEXT_TOKENS suppresses note and reaches settings file", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "32768"}, unknownCtxRT)
+		var settingsEnv map[string]string
+		h.onRun = func(inv toolInvocation) {
+			raw, err := os.ReadFile(inv.Args[1])
+			if err != nil {
+				t.Errorf("read settings file: %v", err)
+				return
+			}
+			var parsed struct {
+				Env map[string]string `json:"env"`
+			}
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Errorf("unmarshal settings file: %v", err)
+				return
+			}
+			settingsEnv = parsed.Env
+		}
+		if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(h.stderr.String(), "this server doesn't say") {
+			t.Fatalf("stderr printed unknown-context note despite user env:\n%s", h.stderr.String())
+		}
+		if got := envToMap(h.invoked.Env)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]; got != "32768" {
+			t.Fatalf("env CLAUDE_CODE_MAX_CONTEXT_TOKENS = %q, want 32768", got)
+		}
+		if got := settingsEnv["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]; got != "32768" {
+			t.Fatalf("settings.env CLAUDE_CODE_MAX_CONTEXT_TOKENS = %q, want 32768", got)
+		}
+	})
+
+	t.Run("codex user-set model_context_window suppresses note", func(t *testing.T) {
+		for _, extra := range [][]string{
+			{"--", "-c", "model_context_window=32768"},
+			{"--", "-c=model_context_window=32768"},
+			{"--", "--config", "model_context_window=32768"},
+			{"--", "--config=model_context_window=32768"},
+		} {
+			h := newTestHarness(t, nil, unknownCtxRT)
+			if err := runWithDeps(append([]string{"codex"}, extra...), "v1", h.deps); err != nil {
+				t.Fatalf("args %v err = %v", extra, err)
+			}
+			if strings.Contains(h.stderr.String(), "this server doesn't say") {
+				t.Fatalf("args %v printed unknown-context note:\n%s", extra, h.stderr.String())
+			}
+		}
+	})
+
+	t.Run("unknown context plus unmapped cloud note stays within three lines", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"}, unknownCtxRT)
+		if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
+			t.Fatal(err)
+		}
+		out := h.stderr.String()
+		if lines := nonEmptyLines(out); len(lines) > 3 {
+			t.Fatalf("stderr has %d lines, want <= 3:\n%s", len(lines), out)
+		}
+		if !strings.Contains(out, "-burst-fallback-model") || !strings.Contains(out, "CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768") {
+			t.Fatalf("stderr missing one of the two notes:\n%s", out)
+		}
+	})
+
+	t.Run("explicit cloud model does not print local unknown-context note", func(t *testing.T) {
+		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"}, unknownCtxRT)
+		if err := runWithDeps([]string{"claude", "-model", "openai/gpt-4o"}, "v1", h.deps); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(h.stderr.String(), "this server doesn't say") {
+			t.Fatalf("cloud model printed local unknown-context note:\n%s", h.stderr.String())
+		}
+	})
 }

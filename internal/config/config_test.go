@@ -2,11 +2,16 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
 
 func TestParseFlagEnvPrecedence(t *testing.T) {
@@ -542,10 +547,10 @@ func TestSettingsHashAndHasRoutingSettings(t *testing.T) {
 		t.Fatal("HasRoutingSettings() = true with no flags or env")
 	}
 
-	// Keys, tokens, listen, state, and non-routing settings must not change the hash
+	// Keys, tokens, listen, and non-routing settings must not change the hash
 	// or count as routing settings.
 	same, err := Parse(
-		[]string{"-listen", "127.0.0.1:9999", "-token", "secret-token", "-tr-api-key", "tr-secret", "-state-file", "/tmp/s.json", "-savings-reference", "openai/gpt-4o"},
+		[]string{"-listen", "127.0.0.1:9999", "-token", "secret-token", "-tr-api-key", "tr-secret", "-savings-reference", "openai/gpt-4o"},
 		envLookup(nil),
 		&bytes.Buffer{},
 	)
@@ -557,6 +562,23 @@ func TestSettingsHashAndHasRoutingSettings(t *testing.T) {
 	}
 	if got := same.SettingsHash(); got != baseHash {
 		t.Fatalf("non-routing/secret settings changed hash: %q != %q", got, baseHash)
+	}
+
+	// Relative and absolute paths to the same state file must hash identically.
+	relState, err := Parse([]string{"-state-file", "state.json"}, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	absPath, err := filepath.Abs("state.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	absState, err := Parse([]string{"-state-file", absPath}, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relState.SettingsHash() != absState.SettingsHash() {
+		t.Fatalf("relative vs absolute state file hashes differ: %q != %q", relState.SettingsHash(), absState.SettingsHash())
 	}
 
 	// Autodetected local URLs must hash like empty user local URLs.
@@ -618,6 +640,9 @@ func TestSettingsHashAndHasRoutingSettings(t *testing.T) {
 		{"local queue wait", []string{"-local-queue-wait", "2s"}, nil},
 		{"local max concurrency", []string{"-local-max-concurrency", "2"}, nil},
 		{"no autodetect", []string{"-no-autodetect"}, nil},
+		{"state file flag", []string{"-state-file", "/tmp/other-state.json"}, nil},
+		{"state file empty flag", []string{"-state-file", ""}, nil},
+		{"state file env", nil, map[string]string{envStateFile: "/tmp/env-other-state.json"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -632,5 +657,66 @@ func TestSettingsHashAndHasRoutingSettings(t *testing.T) {
 				t.Fatalf("SettingsHash() = %q, unchanged from base", got)
 			}
 		})
+	}
+}
+
+func TestCloudKeyFingerprint(t *testing.T) {
+	t.Parallel()
+
+	if got := (Config{}).CloudKeyFingerprint(); got != "" {
+		t.Fatalf("empty key fingerprint = %q, want empty", got)
+	}
+	if got := (Config{TRAPIKey: "   "}).CloudKeyFingerprint(); got != "" {
+		t.Fatalf("whitespace key fingerprint = %q, want empty", got)
+	}
+	const key = "tr_secret_test_key"
+	sum := sha256.Sum256([]byte("allrouter:" + key))
+	want := hex.EncodeToString(sum[:4])
+	if got := (Config{TRAPIKey: key}).CloudKeyFingerprint(); got != want || len(got) != 8 {
+		t.Fatalf("CloudKeyFingerprint() = %q, want %q", got, want)
+	}
+	if got := (Config{TRAPIKey: "  " + key + "\n"}).CloudKeyFingerprint(); got != want {
+		t.Fatalf("trimmed CloudKeyFingerprint() = %q, want %q", got, want)
+	}
+	if other := (Config{TRAPIKey: "tr_other_key"}).CloudKeyFingerprint(); other == want {
+		t.Fatalf("different keys produced identical fingerprint %q", other)
+	}
+}
+
+func TestStateFileRefusesReservedLauncherNames(t *testing.T) {
+	for _, bad := range []struct {
+		name, path, want string
+	}{
+		{"claude.log bare", "claude.log", "claude.log"},
+		{"claude.log nested", "/tmp/allrouter/claude.log", "claude.log"},
+		{"codex.log relative", "./codex.log", "codex.log"},
+		{"last-models.json", "/var/lib/allrouter/last-models.json", "last-models.json"},
+		{"uppercase case-insensitive", "/tmp/CLAUDE.LOG", "claude.log"},
+		{"mixed case last-models", "/tmp/Last-Models.JSON", "last-models.json"},
+	} {
+		t.Run("flag/"+bad.name, func(t *testing.T) {
+			_, err := Parse([]string{"-state-file", bad.path}, envLookup(nil), &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), bad.want) {
+				t.Fatalf("Parse(-state-file %q) err = %v, want error naming %q", bad.path, err, bad.want)
+			}
+		})
+		t.Run("env/"+bad.name, func(t *testing.T) {
+			_, err := Parse(nil, envLookup(map[string]string{envStateFile: bad.path}), &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), bad.want) {
+				t.Fatalf("Parse(env %q) err = %v, want error naming %q", bad.path, err, bad.want)
+			}
+		})
+	}
+
+	brand.Use(brand.BurstyRouter)
+	t.Cleanup(func() { brand.Use(brand.AllRouter) })
+	if _, err := Parse(nil, envLookup(map[string]string{"BURSTY_STATE_FILE": "/tmp/codex.log"}), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "codex.log") {
+		t.Fatalf("BURSTY_STATE_FILE=/tmp/codex.log err = %v, want refusal", err)
+	}
+
+	for _, allowed := range []string{"", "/tmp/state.json", "/tmp/claude.log/state.json", "/tmp/my-claude.log"} {
+		if _, err := Parse([]string{"-state-file", allowed}, envLookup(nil), &bytes.Buffer{}); err != nil {
+			t.Errorf("Parse(-state-file %q) unexpected error = %v", allowed, err)
+		}
 	}
 }

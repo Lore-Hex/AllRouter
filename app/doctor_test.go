@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
 
 func TestDoctorHealthyTextAndJSON(t *testing.T) {
@@ -65,7 +69,7 @@ func TestDoctorHealthyTextAndJSON(t *testing.T) {
 
 	// Text output.
 	h := newTestHarness(t, env, rt)
-	h.deps.commandOutput = func(_ context.Context, path string, args ...string) ([]byte, error) {
+	h.deps.commandOutput = func(_ context.Context, path string, _ []string, _ ...string) ([]byte, error) {
 		if strings.HasSuffix(path, "claude") {
 			return []byte("2.1.0 (Claude Code)\n"), nil
 		}
@@ -614,4 +618,221 @@ func TestDoctorShowsTheFirstModelsAndCountsTheRest(t *testing.T) {
 	if got := formatDoctorModels(models[:5]); strings.Contains(got, "more") {
 		t.Fatalf("five models: %q", got)
 	}
+}
+
+func TestDoctorDoesNotFollowRedirectsForCloudOrStats(t *testing.T) {
+	const (
+		trSecret    = "tr_redirect_secret"
+		proxySecret = "proxy_redirect_secret"
+	)
+	healthyOllama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+
+	t.Run("cloud /key redirect to another port never forwards key and reports wrong -tr-base-url", func(t *testing.T) {
+		var leakedAuth atomic.Bool
+		var followedRedirect atomic.Bool
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "tr.test:8000":
+				if r.URL.Path == "/v1/key" {
+					return fakeJSONResp(r, http.StatusFound, `{}`, map[string]string{
+						"Location": "http://tr.test:9000/steal",
+					}), nil
+				}
+			case "tr.test:9000":
+				followedRedirect.Store(true)
+				if r.Header.Get("Authorization") != "" {
+					leakedAuth.Store(true)
+				}
+				return fakeJSONResp(r, 200, `{"valid":true}`, nil), nil
+			}
+			return healthyOllama.RoundTrip(r)
+		})
+		h := newTestHarness(t, map[string]string{
+			"TRUSTEDROUTER_API_KEY": trSecret,
+			"ALLROUTER_TR_BASE_URL": "http://tr.test:8000/v1",
+		}, rt)
+		err := runWithDeps([]string{"doctor", "-json"}, "v1", h.deps)
+		var ee *exitError
+		if !errors.As(err, &ee) || ee.code != 1 {
+			t.Fatalf("err = %v, want exit 1", err)
+		}
+		if followedRedirect.Load() || leakedAuth.Load() {
+			t.Fatalf("followedRedirect=%v leakedAuth=%v, want false/false", followedRedirect.Load(), leakedAuth.Load())
+		}
+		if strings.Contains(h.stdout.String()+h.stderr.String(), trSecret) {
+			t.Fatal("secret key leaked in output")
+		}
+		var report doctorReport
+		if err := json.Unmarshal(h.stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		c := findCheck(t, report, "cloud")
+		if c.Status != statusFail || !strings.Contains(c.Message, "-tr-base-url") || !strings.Contains(c.Fix, "-tr-base-url") {
+			t.Fatalf("cloud check = %#v, want fail reporting wrong -tr-base-url", c)
+		}
+	})
+
+	t.Run("proxy /stats redirect to another port never forwards token", func(t *testing.T) {
+		var followedRedirect, leakedAuth atomic.Bool
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "127.0.0.1:8383":
+				if r.URL.Path == "/healthz" {
+					return fakeJSONResp(r, 200, `{"ok":true,"local":true,"trustedrouter":false}`, map[string]string{"X-AllRouter-Proxy": "allrouter"}), nil
+				}
+				if r.URL.Path == "/stats" {
+					return fakeJSONResp(r, http.StatusTemporaryRedirect, `{}`, map[string]string{
+						"Location": "http://127.0.0.1:9999/steal",
+					}), nil
+				}
+			case "127.0.0.1:9999":
+				followedRedirect.Store(true)
+				if r.Header.Get("Authorization") != "" {
+					leakedAuth.Store(true)
+				}
+				return fakeJSONResp(r, 200, `{}`, nil), nil
+			}
+			return healthyOllama.RoundTrip(r)
+		})
+
+		// Doctor must not follow /stats redirect and must fail the proxy check.
+		hDoc := newTestHarness(t, map[string]string{"ALLROUTER_TOKEN": proxySecret}, rt)
+		err := runWithDeps([]string{"doctor", "-json"}, "v1", hDoc.deps)
+		var ee *exitError
+		if !errors.As(err, &ee) || ee.code != 1 {
+			t.Fatalf("doctor err = %v, want exit 1", err)
+		}
+		if followedRedirect.Load() || leakedAuth.Load() {
+			t.Fatalf("doctor followed /stats redirect=%v leakedAuth=%v", followedRedirect.Load(), leakedAuth.Load())
+		}
+		var report doctorReport
+		if err := json.Unmarshal(hDoc.stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if c := findCheck(t, report, "proxy"); c.Status != statusFail {
+			t.Fatalf("proxy check = %#v, want fail", c)
+		}
+
+		// Launcher must also not follow /stats redirect and must start its own proxy.
+		hLaunch := newTestHarness(t, map[string]string{"ALLROUTER_TOKEN": proxySecret}, rt)
+		if err := runWithDeps([]string{"claude"}, "v1", hLaunch.deps); err != nil {
+			t.Fatalf("launch err = %v", err)
+		}
+		if followedRedirect.Load() || leakedAuth.Load() {
+			t.Fatalf("launch followed /stats redirect=%v leakedAuth=%v", followedRedirect.Load(), leakedAuth.Load())
+		}
+		if len(hLaunch.listenLog) != 1 {
+			t.Fatalf("expected embedded proxy when /stats redirects, listenLog=%v", hLaunch.listenLog)
+		}
+	})
+}
+
+func TestDoctorVerifyCloudAlwaysSkipsKeyProbe(t *testing.T) {
+	healthyOllama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+	const wantMsg = "key not checked: with -verify-cloud=always it is only sent over a verified connection"
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"flag", []string{"doctor", "-json", "-verify-cloud=always"}, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_verified_only"}},
+		{"env", []string{"doctor", "-json"}, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_verified_only", "ALLROUTER_VERIFY_CLOUD": "always"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cloudCalls atomic.Int32
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "127.0.0.1:11434" && !strings.HasPrefix(r.URL.Host, "127.0.0.1:") {
+					cloudCalls.Add(1)
+					return fakeJSONResp(r, 200, `{"valid":true}`, nil), nil
+				}
+				return healthyOllama.RoundTrip(r)
+			})
+			h := newTestHarness(t, tc.env, rt)
+			if err := runWithDeps(tc.args, "v1", h.deps); err != nil {
+				t.Fatalf("doctor err = %v\nstdout:\n%s", err, h.stdout.String())
+			}
+			if cloudCalls.Load() != 0 {
+				t.Fatalf("made %d cloud request(s) with -verify-cloud=always, want 0", cloudCalls.Load())
+			}
+			var report doctorReport
+			if err := json.Unmarshal(h.stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			c := findCheck(t, report, "cloud")
+			if c.Status != statusOK || c.Message != wantMsg {
+				t.Fatalf("cloud check = %#v, want ok %q", c, wantMsg)
+			}
+		})
+	}
+}
+
+func TestDoctorStripsOwnSecretsFromToolVersionCheck(t *testing.T) {
+	healthyOllama := ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"})
+
+	for _, prod := range []Brand{AllRouter, BurstyRouter} {
+		t.Run(prod.Slug, func(t *testing.T) {
+			brand.Use(prod)
+			t.Cleanup(func() { brand.Use(AllRouter) })
+
+			var mu sync.Mutex
+			seenEnv := map[string]map[string]string{}
+			h := newTestHarness(t, map[string]string{
+				"TRUSTEDROUTER_API_KEY": "tr_secret",
+				"ALLROUTER_TOKEN":       "all_secret",
+				"BURSTY_TOKEN":          "bursty_secret",
+				"KEEP_ME":               "ok",
+			}, healthyOllama)
+			h.deps.commandOutput = func(_ context.Context, path string, env []string, _ ...string) ([]byte, error) {
+				mu.Lock()
+				seenEnv[path] = envToMap(env)
+				mu.Unlock()
+				return []byte("1.0.0\n"), nil
+			}
+			if err := runWithDeps([]string{"doctor", "-json", "-cloud=off"}, "v1", h.deps); err != nil {
+				t.Fatalf("doctor err = %v", err)
+			}
+			for _, tool := range []string{"/usr/local/bin/claude", "/usr/local/bin/codex"} {
+				env, ok := seenEnv[tool]
+				if !ok {
+					t.Fatalf("commandOutput not called for %s", tool)
+				}
+				if env["KEEP_ME"] != "ok" {
+					t.Errorf("%s missing KEEP_ME: %#v", tool, env)
+				}
+				for _, secretKey := range []string{"TRUSTEDROUTER_API_KEY", "ALLROUTER_TOKEN", "BURSTY_TOKEN"} {
+					if _, present := env[secretKey]; present {
+						t.Errorf("%s inherited %s", tool, secretKey)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("defaultCommandOutput applies stripped env to real subprocess", func(t *testing.T) {
+		if os.Getenv("ALLROUTER_PRINT_ENV_HELPER") == "1" {
+			for _, k := range []string{"TRUSTEDROUTER_API_KEY", "ALLROUTER_TOKEN", "BURSTY_TOKEN", "KEEP_ME"} {
+				fmt.Printf("%s=%s\n", k, os.Getenv(k))
+			}
+			return
+		}
+		t.Setenv("TRUSTEDROUTER_API_KEY", "tr_proc_secret")
+		t.Setenv("ALLROUTER_TOKEN", "all_proc_secret")
+		t.Setenv("BURSTY_TOKEN", "bursty_proc_secret")
+		t.Setenv("KEEP_ME", "kept")
+		env := buildChildEnv(append(os.Environ(), "ALLROUTER_PRINT_ENV_HELPER=1"), nil)
+		out, err := defaultCommandOutput(context.Background(), os.Args[0], env, "-test.run=^TestDoctorStripsOwnSecretsFromToolVersionCheck/defaultCommandOutput_applies_stripped_env_to_real_subprocess$")
+		if err != nil {
+			t.Fatalf("defaultCommandOutput() err = %v\nout:\n%s", err, out)
+		}
+		text := string(out)
+		for _, leaked := range []string{"tr_proc_secret", "all_proc_secret", "bursty_proc_secret"} {
+			if strings.Contains(text, leaked) {
+				t.Fatalf("subprocess inherited secret %q:\n%s", leaked, text)
+			}
+		}
+		if !strings.Contains(text, "KEEP_ME=kept") {
+			t.Fatalf("subprocess lost KEEP_ME:\n%s", text)
+		}
+	})
 }

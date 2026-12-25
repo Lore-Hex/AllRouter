@@ -236,6 +236,9 @@ func doctorCheckCloud(ctx context.Context, cfg config.Config, deps runtimeDeps, 
 	if !cfg.HasTrustedRouter() {
 		return warn("cloud", "TRUSTEDROUTER_API_KEY not set (local-only mode)", "export TRUSTEDROUTER_API_KEY=<key> to enable cloud burst")
 	}
+	if cfg.VerifyCloud == config.VerifyCloudAlways {
+		return ok("cloud", "key not checked: with -verify-cloud=always it is only sent over a verified connection")
+	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.TRBaseURL), "/")
 	parsed, err := url.Parse(baseURL)
@@ -251,12 +254,14 @@ func doctorCheckCloud(ctx context.Context, cfg config.Config, deps runtimeDeps, 
 	serverMsg := cleanErrorText(extractCloudErrorMessage(body), secrets...)
 	statusText := strings.TrimSpace(fmt.Sprintf("%d %s", status, http.StatusText(status)))
 
-	switch status {
-	case http.StatusOK:
+	switch {
+	case status == http.StatusOK:
 		return ok("cloud", fmt.Sprintf("TrustedRouter key accepted by %s", host))
-	case http.StatusNotFound:
+	case status >= 300 && status < 400:
+		return fail("cloud", fmt.Sprintf("%s redirected (%s); wrong -tr-base-url", host, statusText), "set -tr-base-url to the final https://.../v1 URL")
+	case status == http.StatusNotFound:
 		return warn("cloud", fmt.Sprintf("TrustedRouter key cannot be checked here (%s returned 404 for /key)", host), "verify TRUSTEDROUTER_API_KEY with your provider or use the default -tr-base-url")
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		if serverMsg == "" {
 			serverMsg = "(" + statusText + ")"
 		}
@@ -302,7 +307,7 @@ func doctorCheckTool(ctx context.Context, tool toolSpec, deps runtimeDeps, secre
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, doctorToolTimeout)
 	defer cancel()
-	out, err := deps.commandOutput(cmdCtx, path, "--version")
+	out, err := deps.commandOutput(cmdCtx, path, buildChildEnv(deps.environ(), nil), "--version")
 	if err != nil {
 		return warn(tool.name, fmt.Sprintf("found at %s, but --version failed (%s)", path, cleanErrorText(err.Error(), secrets...)), "reinstall from "+tool.installPage)
 	}
@@ -314,8 +319,9 @@ func doctorCheckTool(ctx context.Context, tool toolSpec, deps runtimeDeps, secre
 	return ok(tool.name, fmt.Sprintf("%s (%s)", ver, path))
 }
 
-func defaultCommandOutput(ctx context.Context, path string, args ...string) ([]byte, error) {
+func defaultCommandOutput(ctx context.Context, path string, env []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = env
 	var buf bytes.Buffer
 	w := &cappedWriter{w: &buf, limit: 16 << 10}
 	cmd.Stdout, cmd.Stderr = w, w
