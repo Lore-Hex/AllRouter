@@ -46,9 +46,9 @@ Choose where one request goes with the model name:
 
 | Model in the request | Where it runs |
 | --- | --- |
-| `qwen3-coder` | Your machine. It stays there, because there is no cloud model of that name. |
+| `qwen3-coder` | Your machine, when it has a local server. The cloud has no model of that name to overflow to. |
 | `anthropic/claude-sonnet-5.6` with `-alias "anthropic/claude-*=qwen3-coder"` | Your machine as `qwen3-coder`; the real model if yours can't take it. |
-| `local/qwen3-coder` | Your machine, never the cloud. |
+| `local/qwen3-coder` | Your machine, never the cloud, whatever else is set. |
 | any model with `"provider": {"only": ["trustedrouter"]}` | The cloud. |
 
 Every answer says where it ran, in the `X-AllRouter-Route` and `X-AllRouter-Reason` headers.

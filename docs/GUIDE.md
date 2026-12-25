@@ -34,7 +34,7 @@ AllRouter looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports a
 allrouter -local-url http://127.0.0.1:11434 -local-url http://mac-studio.local:1234
 ```
 
-A request goes to a server that has the model; if several do, to the one with the most room. If a server refuses a connection it is left alone for two seconds, then longer each time up to thirty, and used again as soon as it answers. A request that fails on one server is tried on the next one before the cloud.
+A request goes to a server that has the model; if several do, to the one with the most room. A model you add while AllRouter runs is found without a restart. If a server refuses a connection it is left alone for two seconds, then longer each time up to thirty, and used again as soon as it answers. A request that fails on one server is tried on the next one before the cloud.
 
 `-local-max-concurrency` is how many requests each server gets at once (default 4). Match it to your server's own setting, for example `OLLAMA_NUM_PARALLEL`. When all are busy a request moves to the cloud, or waits first if you set `-local-queue-wait 10s`.
 
@@ -206,7 +206,7 @@ A container needs the token because its port is reached from outside it. On Linu
 
 Totals are kept in `~/.allrouter/state.json`. `GET /stats` returns everything as JSON and `GET /metrics` in Prometheus format; [grafana-dashboard.json](grafana-dashboard.json) is a dashboard to start from.
 
-AllRouter has no analytics. With a TrustedRouter key you can choose to send anonymous reliability data (timings and error types, never content) by setting `TRUSTEDROUTER_TELEMETRY=1`; it is off otherwise.
+AllRouter has no analytics. You can choose to send TrustedRouter reliability data about your cloud requests (timings and error types, never content) by setting `TRUSTEDROUTER_TELEMETRY=1`. It is sent with your key, so it is not anonymous, and it is off otherwise.
 
 ## Endpoints
 
@@ -263,5 +263,5 @@ Run `allrouter doctor` first.
 | `401 unauthorized` | The tool's key must equal `ALLROUTER_TOKEN` |
 | `429 local_overloaded` | Local servers are busy and the cloud isn't allowed. Raise `-local-max-concurrency`, set `-local-queue-wait`, or add a key |
 | `429 cloud_budget_exhausted` | The daily limit is reached |
-| `403` in a browser app | Set a token and send it; without one, other websites are refused |
+| `403` in a browser app | Set a token and give it to the app as its API key; without one, other websites are refused |
 | `address already in use` | AllRouter is already running, or choose another port with `-listen 127.0.0.1:8484` |
