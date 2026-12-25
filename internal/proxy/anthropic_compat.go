@@ -17,6 +17,7 @@ import (
 const (
 	maxLocalErrorBodyBytes = 1 << 20
 	maxPlainErrorTextBytes = 4096
+	minMaxTokensHeadroom   = 4000
 )
 
 // respondLocalMessages writes a local /v1/messages response while guaranteeing
@@ -34,6 +35,12 @@ func normalizeLocalAnthropicErrorResponse(resp *http.Response) {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxLocalErrorBodyBytes))
 	_ = resp.Body.Close()
 
+	if input, maxTokens, limit, ok := parseTooLargeMaxTokens(raw); ok && limit-input >= minMaxTokensHeadroom {
+		msg := fmt.Sprintf("input length and `max_tokens` exceed context limit: %d + %d > %d", input, maxTokens, limit)
+		resp.StatusCode = http.StatusBadRequest
+		setBody(resp, marshalAnthropicError("invalid_request_error", msg))
+		return
+	}
 	if mentionsContextOverflow(raw) {
 		msg := ensurePromptTooLongPrefix(extractUpstreamErrorMessage(raw, resp.StatusCode))
 		resp.StatusCode = http.StatusBadRequest
@@ -96,7 +103,27 @@ var (
 	reOverflowMaxThenPrompt = regexp.MustCompile(`(?i)(?:max(?:imum)?\s+context\s+(?:length|size|window)|context\s+(?:length|size|window))[^0-9\n]{0,30}(\d[\d,]*)\s*tokens?.*?(?:requested|resulted\s+in|passed|sent|has|received)\D{0,20}(\d[\d,]*)\s*tokens?`)
 	reOverflowMaxThenParen  = regexp.MustCompile(`(?i)(?:max(?:imum)?\s+context\s+(?:length|size|window)|context\s+(?:length|size|window))[^0-9\n]{0,30}(\d[\d,]*)\s*tokens?.*?\(\s*(\d[\d,]*)\s*tokens?\s*(?:requested|sent|in\s+(?:prompt|input))`)
 	reOverflowPromptThenMax = regexp.MustCompile(`(?i)(?:keep(?:ing)?\s+(?:the\s+first\s+)?|requested\s+|input\s+(?:of\s+|has\s+|is\s+)?|prompt\s+(?:of\s+|has\s+|is\s+)?|sent\s+|\(\s*)(\d[\d,]*)\s*tokens?\)?.*?(?:max(?:imum)?\s+context\s+(?:length|size|window)|context\s+(?:length|size|window)|maximum)[^0-9\n]{0,30}(\d[\d,]*)`)
+	// vLLM reports an oversized max_tokens alongside the model window and input
+	// count, e.g. "'max_tokens' or 'max_completion_tokens' is too large: 32000.
+	// This model's maximum context length is 40960 tokens and your request has
+	// 12000 input tokens (32000 > 40960 - 12000)."
+	reVLLMMaxTokensTooLarge = regexp.MustCompile(`(?i)['"` + "`" + `]?max_(?:completion_)?tokens['"` + "`" + `]?(?:\s+or\s+['"` + "`" + `]?max_(?:completion_)?tokens['"` + "`" + `]?)?\s+is\s+too\s+large:\s*(\d[\d,]*)\b.*?maximum\s+context\s+length\s+is\s+(\d[\d,]*)\s*tokens?.*?(?:request\s+has|has)\s+(\d[\d,]*)\s+input\s+tokens?`)
 )
+
+func parseTooLargeMaxTokens(body []byte) (input, maxTokens, limit int64, ok bool) {
+	msg := extractUpstreamErrorMessage(body, http.StatusBadRequest)
+	m := reVLLMMaxTokensTooLarge.FindStringSubmatch(msg)
+	if len(m) != 4 {
+		return 0, 0, 0, false
+	}
+	maxTokens, okMax := parseOverflowTokenCount(m[1])
+	limit, okLim := parseOverflowTokenCount(m[2])
+	input, errIn := strconv.ParseInt(strings.ReplaceAll(m[3], ",", ""), 10, 64)
+	if !okMax || !okLim || errIn != nil || input < 0 || maxTokens <= limit-input {
+		return 0, 0, 0, false
+	}
+	return input, maxTokens, limit, true
+}
 
 func ensurePromptTooLongPrefix(msg string) string {
 	const prefix = "prompt is too long"

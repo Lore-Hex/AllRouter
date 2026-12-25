@@ -3,7 +3,6 @@ package anthropic
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,10 +16,7 @@ import (
 	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
 
-const (
-	pdfUnsupportedMessage = "PDF documents are not supported on the local chat-completions path; extract the text first or route to cloud"
-	missingToolResultText = "No tool result provided."
-)
+const missingToolResultText = "No tool result provided."
 
 // Error is an Anthropic-shaped translation error suitable for the /v1/messages
 // endpoint.
@@ -53,17 +49,26 @@ type anthropicRequest struct {
 		Description string          `json:"description,omitempty"`
 		InputSchema json.RawMessage `json:"input_schema"`
 	} `json:"tools"`
-	ToolChoice    *anthropicToolChoice `json:"tool_choice"`
-	MaxTokens     *int                 `json:"max_tokens"`
-	Temperature   *float64             `json:"temperature"`
-	TopP          *float64             `json:"top_p"`
-	TopK          *int                 `json:"top_k"`
-	StopSequences []string             `json:"stop_sequences"`
-	Thinking      json.RawMessage      `json:"thinking"`
-	OutputConfig  *struct {
-		Effort string `json:"effort"`
-	} `json:"output_config"`
-	Stream bool `json:"stream"`
+	ToolChoice    *anthropicToolChoice   `json:"tool_choice"`
+	MaxTokens     *int                   `json:"max_tokens"`
+	Temperature   *float64               `json:"temperature"`
+	TopP          *float64               `json:"top_p"`
+	TopK          *int                   `json:"top_k"`
+	StopSequences []string               `json:"stop_sequences"`
+	Thinking      json.RawMessage        `json:"thinking"`
+	OutputConfig  *anthropicOutputConfig `json:"output_config"`
+	Stream        bool                   `json:"stream"`
+}
+
+type anthropicOutputConfig struct {
+	Effort string                 `json:"effort"`
+	Format *anthropicOutputFormat `json:"format"`
+}
+
+type anthropicOutputFormat struct {
+	Type   string          `json:"type"`
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema"`
 }
 
 type anthropicToolChoice struct {
@@ -83,6 +88,8 @@ type contentBlock struct {
 	Thinking   string          `json:"thinking"`
 	ID         string          `json:"id"`
 	Name       string          `json:"name"`
+	ToolName   string          `json:"tool_name"`
+	Title      string          `json:"title"`
 	RawInput   json.RawMessage `json:"input"`
 	ToolUseID  string          `json:"tool_use_id"`
 	RawContent json.RawMessage `json:"content"`
@@ -99,19 +106,31 @@ type blockSource struct {
 }
 
 type openAIChatRequest struct {
-	Model             string          `json:"model"`
-	Messages          []openAIMessage `json:"messages"`
-	Tools             []openAITool    `json:"tools,omitempty"`
-	ToolChoice        any             `json:"tool_choice,omitempty"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	MaxTokens         int             `json:"max_tokens"`
-	Temperature       *float64        `json:"temperature,omitempty"`
-	TopP              *float64        `json:"top_p,omitempty"`
-	TopK              *int            `json:"top_k,omitempty"`
-	Stop              []string        `json:"stop,omitempty"`
-	ReasoningEffort   string          `json:"reasoning_effort,omitempty"`
-	Stream            bool            `json:"stream"`
-	StreamOptions     *streamOptions  `json:"stream_options,omitempty"`
+	Model             string                `json:"model"`
+	Messages          []openAIMessage       `json:"messages"`
+	Tools             []openAITool          `json:"tools,omitempty"`
+	ToolChoice        any                   `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool                 `json:"parallel_tool_calls,omitempty"`
+	MaxTokens         int                   `json:"max_tokens"`
+	Temperature       *float64              `json:"temperature,omitempty"`
+	TopP              *float64              `json:"top_p,omitempty"`
+	TopK              *int                  `json:"top_k,omitempty"`
+	Stop              []string              `json:"stop,omitempty"`
+	ReasoningEffort   string                `json:"reasoning_effort,omitempty"`
+	ResponseFormat    *openAIResponseFormat `json:"response_format,omitempty"`
+	Stream            bool                  `json:"stream"`
+	StreamOptions     *streamOptions        `json:"stream_options,omitempty"`
+}
+
+type openAIResponseFormat struct {
+	Type       string            `json:"type"`
+	JSONSchema *openAIJSONSchema `json:"json_schema,omitempty"`
+}
+
+type openAIJSONSchema struct {
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema"`
+	Strict bool            `json:"strict"`
 }
 
 type streamOptions struct {
@@ -122,6 +141,7 @@ type openAIMessage struct {
 	Role             string           `json:"role"`
 	Content          any              `json:"content"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Reasoning        string           `json:"reasoning,omitempty"`
 	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
 }
@@ -207,6 +227,7 @@ func TranslateRequest(raw []byte) ([]byte, error) {
 		TopK:            req.TopK,
 		Stop:            req.StopSequences,
 		ReasoningEffort: reasoningEffort(outputEffort, req.Thinking),
+		ResponseFormat:  translateResponseFormat(req.OutputConfig),
 		Stream:          req.Stream,
 	}
 	if req.Stream {
@@ -332,10 +353,12 @@ func translateAssistantMessage(rawContent json.RawMessage, toolCallSeq *int) (op
 			toolCalls = append(toolCalls, tc)
 		}
 	}
+	thinking := strings.Join(thinkingParts, "\n")
 	return openAIMessage{
 		Role:             "assistant",
 		Content:          strings.Join(textParts, "\n"),
-		ReasoningContent: strings.Join(thinkingParts, "\n"),
+		ReasoningContent: thinking,
+		Reasoning:        thinking,
 		ToolCalls:        toolCalls,
 	}, nil
 }
@@ -434,7 +457,16 @@ func translateRichBlock(block contentBlock) (string, []openAIContentPart, error)
 		}
 		return "", []openAIContentPart{part}, nil
 	case "document":
-		return translateDocumentBlock(block.Source)
+		return translateDocumentBlock(block.Title, block.Source)
+	case "tool_reference":
+		name := strings.TrimSpace(block.ToolName)
+		if name == "" {
+			name = strings.TrimSpace(block.Name)
+		}
+		if name == "" {
+			return "", nil, nil
+		}
+		return fmt.Sprintf("Tool %s is now loaded and can be called.", name), nil, nil
 	default:
 		return "", nil, nil
 	}
@@ -472,7 +504,7 @@ func decodeContent(raw json.RawMessage) (string, []contentBlock, error) {
 	}
 	for _, block := range blocks {
 		switch block.Type {
-		case "text", "thinking", "redacted_thinking", "image", "document", "tool_use", "tool_result":
+		case "text", "thinking", "redacted_thinking", "image", "document", "tool_use", "tool_result", "tool_reference":
 		default:
 			logOnce("content_block:"+block.Type, fmt.Sprintf("anthropic: dropping unsupported content block type %q on local /v1/messages path", block.Type))
 		}
@@ -506,32 +538,52 @@ func translateImageBlock(src *blockSource) (openAIContentPart, error) {
 	return openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: url}}, nil
 }
 
-func translateDocumentBlock(src *blockSource) (string, []openAIContentPart, error) {
+func translateDocumentBlock(title string, src *blockSource) (string, []openAIContentPart, error) {
 	if src == nil {
-		return "", nil, invalidRequest("document block requires source")
+		return documentNotice("", ""), nil, nil
 	}
-	switch src.Type {
+	srcType := strings.ToLower(strings.TrimSpace(src.Type))
+	mediaType := documentMediaType(src.MediaType)
+	switch srcType {
 	case "text":
-		return src.Data, nil, nil
+		return joinTitleText(title, src.Data), nil, nil
 	case "content":
-		return translateToolResultContent(src.Content)
+		text, images, err := translateToolResultContent(src.Content)
+		if err != nil {
+			return "", nil, err
+		}
+		return joinTitleText(title, text), images, nil
 	case "base64":
-		mediaType := strings.ToLower(strings.TrimSpace(src.MediaType))
-		if mediaType == "application/pdf" {
-			return "", nil, invalidRequest(pdfUnsupportedMessage)
-		}
 		if strings.HasPrefix(mediaType, "text/") {
-			decoded, err := base64.StdEncoding.DecodeString(src.Data)
-			if err != nil {
-				return "", nil, invalidRequest(fmt.Sprintf("invalid base64 document data: %v", err))
+			if decoded, ok := decodeBase64Text(src.Data); ok {
+				return joinTitleText(title, decoded), nil, nil
 			}
-			return string(decoded), nil, nil
 		}
-		return "", nil, invalidRequest(fmt.Sprintf("document media_type %q is not supported on the local chat-completions path; send text or route to cloud", src.MediaType))
-	case "url":
-		return "", nil, invalidRequest(pdfUnsupportedMessage)
+		return documentNotice(srcType, mediaType), nil, nil
 	default:
-		return "", nil, invalidRequest(fmt.Sprintf("unsupported document source type %q on the local chat-completions path; send text or route to cloud", src.Type))
+		return documentNotice(srcType, mediaType), nil, nil
+	}
+}
+
+func translateResponseFormat(oc *anthropicOutputConfig) *openAIResponseFormat {
+	if oc == nil || oc.Format == nil || oc.Format.Type != "json_schema" {
+		return nil
+	}
+	schema := trimJSON(oc.Format.Schema)
+	if len(schema) == 0 {
+		return nil
+	}
+	name := strings.TrimSpace(oc.Format.Name)
+	if name == "" {
+		name = "response"
+	}
+	return &openAIResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &openAIJSONSchema{
+			Name:   name,
+			Schema: schema,
+			Strict: true,
+		},
 	}
 }
 

@@ -344,25 +344,39 @@ func TestTranslateRequestImagesAndDocuments(t *testing.T) {
 		assertJSONEqual(t, got, want)
 	})
 
-	t.Run("PDF documents fail with clear 400", func(t *testing.T) {
+	t.Run("PDF and binary documents become notice text instead of failing", func(t *testing.T) {
 		for _, source := range []string{
 			`{"type":"base64","media_type":"application/pdf","data":"JVBERi0x"}`,
 			`{"type":"url","url":"https://example.com/file.pdf"}`,
 		} {
-			_, err := TranslateRequest([]byte(`{
+			got, err := TranslateRequest([]byte(`{
 				"model":"llama3","max_tokens":64,
 				"messages":[{"role":"user","content":[{"type":"document","source":` + source + `}]}]
 			}`))
-			var anthropicErr *Error
-			if !errors.As(err, &anthropicErr) {
-				t.Fatalf("error = %v, want *Error", err)
+			if err != nil {
+				t.Fatalf("TranslateRequest() error = %v", err)
 			}
-			if anthropicErr.Status != 400 || anthropicErr.Type != "invalid_request_error" || !strings.Contains(anthropicErr.Message, "PDF") {
-				t.Fatalf("anthropic error = %#v", anthropicErr)
+			var payload openAIChatRequest
+			if err := json.Unmarshal(got, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Messages[0].Content != pdfDocumentNotice {
+				t.Fatalf("content = %q, want %q", payload.Messages[0].Content, pdfDocumentNotice)
 			}
 		}
-		// PDF inside tool_result also fails with clear 400.
-		_, err := TranslateRequest([]byte(`{
+		// Non-PDF binary document names its media type.
+		got, err := TranslateRequest([]byte(`{
+			"model":"llama3","max_tokens":64,
+			"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/msword","data":"AA=="}}]}]
+		}`))
+		if err != nil {
+			t.Fatalf("TranslateRequest() error = %v", err)
+		}
+		if !strings.Contains(string(got), "application/msword") {
+			t.Fatalf("missing media type in %s", got)
+		}
+		// PDF inside tool_result becomes notice text too.
+		got, err = TranslateRequest([]byte(`{
 			"model":"llama3","max_tokens":64,
 			"messages":[
 				{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read","input":{}}]},
@@ -371,9 +385,11 @@ func TestTranslateRequestImagesAndDocuments(t *testing.T) {
 				]}]}
 			]
 		}`))
-		var anthropicErr *Error
-		if !errors.As(err, &anthropicErr) || anthropicErr.Status != 400 || !strings.Contains(anthropicErr.Message, "PDF") {
-			t.Fatalf("tool_result PDF error = %#v, want 400 PDF error", err)
+		if err != nil {
+			t.Fatalf("tool_result PDF error = %v", err)
+		}
+		if !strings.Contains(string(got), pdfDocumentNotice) {
+			t.Fatalf("tool_result missing PDF notice: %s", got)
 		}
 	})
 
@@ -489,10 +505,78 @@ func TestTranslateRequestThinkingHistoryAndRedactedThinking(t *testing.T) {
 		"model":"qwen3","max_tokens":64,"stream":false,
 		"messages":[
 			{"role":"user","content":"solve"},
-			{"role":"assistant","content":"answer","reasoning_content":"step 1\nstep 2"}
+			{"role":"assistant","content":"answer","reasoning_content":"step 1\nstep 2","reasoning":"step 1\nstep 2"}
 		]
 	}`)
 	assertJSONEqual(t, got, want)
+}
+
+func TestNeedsChatAndResponseFormat(t *testing.T) {
+	withSchema := []byte(`{
+		"model":"qwen3","max_tokens":64,
+		"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"},"n":{"maximum":9007199254740991}},"required":["ok"],"additionalProperties":false}}},
+		"messages":[{"role":"user","content":"Is the sky blue?"}]
+	}`)
+	if !NeedsChat(withSchema) {
+		t.Fatal("NeedsChat() = false, want true for output_config.format json_schema")
+	}
+	effortOnly := []byte(`{"model":"qwen3","max_tokens":64,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`)
+	if NeedsChat(effortOnly) {
+		t.Fatal("NeedsChat() = true, want false when output_config has no json_schema format")
+	}
+	if NeedsChat([]byte(`{"model":"qwen3","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)) {
+		t.Fatal("NeedsChat() = true, want false for plain request")
+	}
+
+	got, err := TranslateRequest(withSchema)
+	if err != nil {
+		t.Fatalf("TranslateRequest() error = %v", err)
+	}
+	want := []byte(`{
+		"model":"qwen3","max_tokens":64,"stream":false,
+		"reasoning_effort":"high",
+		"response_format":{"type":"json_schema","json_schema":{"name":"response","schema":{"type":"object","properties":{"ok":{"type":"boolean"},"n":{"maximum":9007199254740991}},"required":["ok"],"additionalProperties":false},"strict":true}},
+		"messages":[{"role":"user","content":"Is the sky blue?"}]
+	}`)
+	assertJSONEqual(t, got, want)
+	if !bytes.Contains(got, []byte("9007199254740991")) {
+		t.Fatalf("large integer lost precision in schema: %s", got)
+	}
+
+	named := []byte(`{"model":"qwen3","max_tokens":64,"output_config":{"format":{"type":"json_schema","name":"verdict","schema":{"type":"object"}}},"messages":[{"role":"user","content":"hi"}]}`)
+	got, err = TranslateRequest(named)
+	if err != nil {
+		t.Fatalf("TranslateRequest() error = %v", err)
+	}
+	if !strings.Contains(string(got), `"name":"verdict"`) {
+		t.Fatalf("expected custom schema name in %s", got)
+	}
+}
+
+func TestTranslateRequestToolReferenceBlocks(t *testing.T) {
+	raw := []byte(`{
+		"model":"qwen3","max_tokens":64,
+		"messages":[
+			{"role":"user","content":"x"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ToolSearch","input":{"query":"jira"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[
+				{"type":"tool_reference","tool_name":"mcp__jira__get_issue"},
+				{"type":"tool_reference","tool_name":"mcp__jira__create_issue"}
+			]}]}
+		]
+	}`)
+	got, err := TranslateRequest(raw)
+	if err != nil {
+		t.Fatalf("TranslateRequest() error = %v", err)
+	}
+	var payload openAIChatRequest
+	if err := json.Unmarshal(got, &payload); err != nil {
+		t.Fatal(err)
+	}
+	want := "Tool mcp__jira__get_issue is now loaded and can be called.\nTool mcp__jira__create_issue is now loaded and can be called."
+	if payload.Messages[2].Role != "tool" || payload.Messages[2].Content != want {
+		t.Fatalf("tool message = %+v, want %q", payload.Messages[2], want)
+	}
 }
 
 func TestTranslateResponseStopReasonsAndUsage(t *testing.T) {
@@ -528,6 +612,11 @@ func TestTranslateResponseStopReasonsAndUsage(t *testing.T) {
 		{
 			name:     "length maps to max_tokens",
 			raw:      `{"model":"m","choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}`,
+			wantStop: "max_tokens",
+		},
+		{
+			name:     "length with truncated tool call stays max_tokens",
+			raw:      `{"model":"m","choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"a.go\",\"content\":\"package a"}}]},"finish_reason":"length"}]}`,
 			wantStop: "max_tokens",
 		},
 		{
@@ -979,6 +1068,8 @@ func TestTranslateStreamStopReasonsMissingIDsAndObjectArgs(t *testing.T) {
 		}{
 			{"stop sequence", `data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop","stop_reason":"STOP"}]}`, "stop_sequence", "STOP"},
 			{"length", `data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}`, "max_tokens", nil},
+			{"length with cut-off tool call", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"a.go"}}]}}]}
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}`, "max_tokens", nil},
 			{"content_filter", `data: {"choices":[{"delta":{"content":"x"},"finish_reason":"content_filter"}]}`, "refusal", nil},
 		}
 		for _, tt := range tests {

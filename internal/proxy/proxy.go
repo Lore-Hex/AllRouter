@@ -361,6 +361,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicRoutedError(w, policy.RouteTrustedRouter, decision.Reason, http.StatusNotImplemented, "/v1/messages requires TrustedRouter for unmapped Claude model ids; use -alias or local/<model> for the local path", "invalid_request_error")
 		return
 	}
+	if len(decision.TRBody) > 0 {
+		decision.TRBody = anthropic.StripUnsignedThinking(decision.TRBody)
+	}
 
 	if decision.Reason == policy.ReasonForced {
 		if decision.Route == policy.RouteLocal {
@@ -381,6 +384,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			logf("anthropic: unsupported message roles=%q", roles)
 		}
 		t := messagesTranslation
+		needChat := messagesTranslation.needed(translateBody)
+		t.needed = func([]byte) bool { return needChat }
 		t.request = func([]byte) ([]byte, reply, error) {
 			return messagesTranslation.request(translateBody)
 		}

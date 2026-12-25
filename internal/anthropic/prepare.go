@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -8,7 +9,11 @@ import (
 	"strings"
 )
 
-const deferredToolPlaceholder = "DeferredToolPlaceholder"
+const (
+	deferredToolPlaceholder = "DeferredToolPlaceholder"
+	maxBlockDepth           = 16
+	pdfDocumentNotice       = "[A PDF was attached here, but this local model cannot read PDFs. Extract its text with a tool.]"
+)
 
 // effortTiers maps Anthropic output_config.effort values to both the OpenAI
 // reasoning_effort level and the thinking token budget for older local servers.
@@ -49,7 +54,9 @@ func Prepare(raw []byte) (native, translate []byte, err error) {
 	} else if didChange {
 		changed = true
 	}
-	if sanitizeTools(payload) {
+	if didChange, err := sanitizeTools(payload); err != nil {
+		return nil, nil, err
+	} else if didChange {
 		changed = true
 	}
 
@@ -255,11 +262,16 @@ func appendBlocks(existing any, extra []any) ([]any, bool) {
 	return slices.Concat(blocks, extra), true
 }
 
-// sanitizeBlocks strips cache_control (including inside tool_result content)
-// and drops empty/whitespace-only text blocks. When keepNonEmpty is set, a
-// message whose blocks were all empty keeps a single space text block rather
-// than ending up with "content": [].
+// sanitizeBlocks strips cache_control (including inside tool_result content),
+// turns document blocks into plain text blocks so local servers do not drop
+// them or fail on PDFs, and drops empty/whitespace-only text blocks. When
+// keepNonEmpty is set, a message whose blocks were all empty keeps a single
+// space text block rather than ending up with "content": [].
 func sanitizeBlocks(blocks []any, keepNonEmpty bool) ([]any, bool) {
+	return sanitizeBlocksDepth(blocks, keepNonEmpty, 0)
+}
+
+func sanitizeBlocksDepth(blocks []any, keepNonEmpty bool, depth int) ([]any, bool) {
 	if keepNonEmpty && len(blocks) == 1 && isSingleSpaceTextBlock(blocks[0]) {
 		return blocks, false
 	}
@@ -280,9 +292,13 @@ func sanitizeBlocks(blocks []any, keepNonEmpty bool) ([]any, bool) {
 				changed = true
 				continue
 			}
+		case "document":
+			kept = append(kept, prepareDocumentBlocks(m, depth)...)
+			changed = true
+			continue
 		case "tool_result":
-			if nested, ok := m["content"].([]any); ok {
-				if cleaned, didChange := sanitizeBlocks(nested, false); didChange {
+			if nested, ok := m["content"].([]any); ok && depth < maxBlockDepth {
+				if cleaned, didChange := sanitizeBlocksDepth(nested, false, depth+1); didChange {
 					m["content"] = cleaned
 					changed = true
 				}
@@ -291,12 +307,102 @@ func sanitizeBlocks(blocks []any, keepNonEmpty bool) ([]any, bool) {
 		kept = append(kept, m)
 	}
 	if keepNonEmpty && len(kept) == 0 && len(blocks) > 0 {
-		return []any{map[string]any{"type": "text", "text": " "}}, true
+		return []any{textBlock(" ")}, true
 	}
 	if !changed {
 		return blocks, false
 	}
 	return kept, true
+}
+
+func textBlock(text string) map[string]any {
+	return map[string]any{"type": "text", "text": text}
+}
+
+func prepareDocumentBlocks(block map[string]any, depth int) []any {
+	title := strings.TrimSpace(strVal(block["title"]))
+	src, _ := block["source"].(map[string]any)
+	if src == nil {
+		return []any{textBlock(documentNotice("", ""))}
+	}
+	srcType := strings.ToLower(strings.TrimSpace(strVal(src["type"])))
+	mediaType := documentMediaType(strVal(src["media_type"]))
+	switch srcType {
+	case "text":
+		return titledTextBlocks(title, strVal(src["data"]))
+	case "base64":
+		if strings.HasPrefix(mediaType, "text/") {
+			if decoded, ok := decodeBase64Text(strVal(src["data"])); ok {
+				return titledTextBlocks(title, decoded)
+			}
+		}
+		return []any{textBlock(documentNotice(srcType, mediaType))}
+	case "content":
+		switch content := src["content"].(type) {
+		case string:
+			return titledTextBlocks(title, content)
+		case []any:
+			var cleaned []any
+			if depth < maxBlockDepth {
+				cleaned, _ = sanitizeBlocksDepth(content, false, depth+1)
+			}
+			if title != "" {
+				out := make([]any, 0, 1+len(cleaned))
+				out = append(out, textBlock(title))
+				return append(out, cleaned...)
+			}
+			return cleaned
+		default:
+			return []any{textBlock(documentNotice(srcType, mediaType))}
+		}
+	default:
+		return []any{textBlock(documentNotice(srcType, mediaType))}
+	}
+}
+
+func titledTextBlocks(title, text string) []any {
+	combined := joinTitleText(title, text)
+	if strings.TrimSpace(combined) == "" {
+		return nil
+	}
+	return []any{textBlock(combined)}
+}
+
+func joinTitleText(title, text string) string {
+	title = strings.TrimSpace(title)
+	switch {
+	case title == "":
+		return text
+	case strings.TrimSpace(text) == "":
+		return title
+	default:
+		return title + "\n" + text
+	}
+}
+
+func documentMediaType(raw string) string {
+	mt, _, _ := strings.Cut(raw, ";")
+	return strings.ToLower(strings.TrimSpace(mt))
+}
+
+func decodeBase64Text(data string) (string, bool) {
+	if b, err := base64.StdEncoding.DecodeString(data); err == nil {
+		return string(b), true
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(data); err == nil {
+		return string(b), true
+	}
+	return "", false
+}
+
+func documentNotice(srcType, mediaType string) string {
+	if mediaType == "application/pdf" || (mediaType == "" && srcType == "url") {
+		return pdfDocumentNotice
+	}
+	if mediaType != "" {
+		return fmt.Sprintf("[A document (%s) was attached here, but this local model cannot read it. Extract its text with a tool.]", mediaType)
+	}
+	return "[A document was attached here, but this local model cannot read it. Extract its text with a tool.]"
 }
 
 func isSingleSpaceTextBlock(v any) bool {
@@ -306,15 +412,19 @@ func isSingleSpaceTextBlock(v any) bool {
 
 // sanitizeTools drops hosted server tools and DeferredToolPlaceholder, strips
 // defer_loading and cache_control, and keeps real tools marked defer_loading so
-// local servers without tool search can still invoke them.
-func sanitizeTools(payload map[string]any) bool {
+// local servers without tool search can still invoke them. Requests that offer
+// only hosted tools or force a hosted tool via tool_choice are rejected rather
+// than letting a local model invent results.
+func sanitizeTools(payload map[string]any) (bool, error) {
 	rawTools, ok := payload["tools"].([]any)
 	if !ok {
-		return false
+		return false, nil
 	}
 	changed := false
 	kept := make([]any, 0, len(rawTools))
 	keptNames := make(map[string]struct{}, len(rawTools))
+	hostedNames := make(map[string]struct{})
+	var firstHosted string
 	for _, item := range rawTools {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -322,7 +432,19 @@ func sanitizeTools(payload map[string]any) bool {
 			continue
 		}
 		typ, name := strVal(m["type"]), strVal(m["name"])
-		if (typ != "" && typ != "custom") || name == "" || name == deferredToolPlaceholder {
+		if typ != "" && typ != "custom" {
+			label := name
+			if label == "" {
+				label = typ
+			}
+			hostedNames[label] = struct{}{}
+			if firstHosted == "" {
+				firstHosted = label
+			}
+			changed = true
+			continue
+		}
+		if name == "" || name == deferredToolPlaceholder {
 			changed = true
 			continue
 		}
@@ -336,12 +458,22 @@ func sanitizeTools(payload map[string]any) bool {
 		keptNames[name] = struct{}{}
 		kept = append(kept, m)
 	}
+	if choice, ok := payload["tool_choice"].(map[string]any); ok && choice["type"] == "tool" {
+		if name := strVal(choice["name"]); name != "" {
+			if _, isHosted := hostedNames[name]; isHosted {
+				return false, hostedToolUnavailable(name)
+			}
+		}
+	}
+	if len(kept) == 0 && firstHosted != "" {
+		return false, hostedToolUnavailable(firstHosted)
+	}
 	if !changed {
-		return false
+		return false, nil
 	}
 	if len(kept) == 0 {
 		deleteKeys(payload, "tools", "tool_choice")
-		return true
+		return true, nil
 	}
 	payload["tools"] = kept
 	if choice, ok := payload["tool_choice"].(map[string]any); ok && choice["type"] == "tool" {
@@ -351,7 +483,110 @@ func sanitizeTools(payload map[string]any) bool {
 			}
 		}
 	}
-	return true
+	return true, nil
+}
+
+func hostedToolUnavailable(name string) *Error {
+	return invalidRequest(fmt.Sprintf("%s runs on Anthropic's servers and is not available with a local model", name))
+}
+
+// StripUnsignedThinking removes thinking blocks whose signature is missing or
+// empty from a cloud-bound /v1/messages request body, dropping any message left
+// with no content blocks. Untouched blocks, untouched messages, and bodies
+// without unsigned thinking keep their exact bytes.
+func StripUnsignedThinking(raw []byte) []byte {
+	var top struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(raw, &top) != nil || len(top.Messages) == 0 {
+		return raw
+	}
+
+	changed := false
+	keptMsgs := make([]json.RawMessage, 0, len(top.Messages))
+	for _, msgRaw := range top.Messages {
+		var msg struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(msgRaw, &msg) != nil {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+		trimmed := trimJSON(msg.Content)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+		var blocks []json.RawMessage
+		if json.Unmarshal(trimmed, &blocks) != nil {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+
+		msgChanged := false
+		keptBlocks := make([]json.RawMessage, 0, len(blocks))
+		for _, blockRaw := range blocks {
+			if isUnsignedThinkingBlock(blockRaw) {
+				msgChanged = true
+				continue
+			}
+			keptBlocks = append(keptBlocks, blockRaw)
+		}
+		if !msgChanged {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+		changed = true
+		if len(keptBlocks) == 0 {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(msgRaw, &fields) != nil {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+		encodedContent, err := marshalJSON(keptBlocks)
+		if err != nil {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+		fields["content"] = encodedContent
+		encodedMsg, err := marshalJSON(fields)
+		if err != nil {
+			keptMsgs = append(keptMsgs, msgRaw)
+			continue
+		}
+		keptMsgs = append(keptMsgs, encodedMsg)
+	}
+	if !changed {
+		return raw
+	}
+
+	var topFields map[string]json.RawMessage
+	if json.Unmarshal(raw, &topFields) != nil {
+		return raw
+	}
+	encodedMsgs, err := marshalJSON(keptMsgs)
+	if err != nil {
+		return raw
+	}
+	topFields["messages"] = encodedMsgs
+	out, err := marshalJSON(topFields)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func isUnsignedThinkingBlock(raw json.RawMessage) bool {
+	var blk struct {
+		Type      string          `json:"type"`
+		Signature json.RawMessage `json:"signature"`
+	}
+	if json.Unmarshal(raw, &blk) != nil || blk.Type != "thinking" {
+		return false
+	}
+	return strings.TrimSpace(rawString(blk.Signature)) == ""
 }
 
 // normalizeNativeThinking converts newer thinking shapes (such as adaptive)

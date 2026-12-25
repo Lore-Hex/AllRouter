@@ -2,7 +2,10 @@ package anthropic
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -140,7 +143,7 @@ func TestPrepareSanitizationEmptyTextAndThinking(t *testing.T) {
 				{"name":"Grep","description":"search","input_schema":{"type":"object","properties":{"n":{"maximum":9007199254740991}}},"defer_loading":true,"cache_control":{"type":"ephemeral"}},
 				{"type":"custom","name":"Read","description":"read","input_schema":{"type":"object","properties":{}}}
 			],
-			"tool_choice":{"type":"tool","name":"web_search"},
+			"tool_choice":{"type":"tool","name":"DeferredToolPlaceholder"},
 			"messages":[
 				{"role":"assistant","content":[{"type":"text","text":"  "},{"type":"tool_use","id":"c1","name":"Read","input":{},"cache_control":{"type":"ephemeral"}}]},
 				{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}],"cache_control":{"type":"ephemeral"}}]}
@@ -177,14 +180,14 @@ func TestPrepareSanitizationEmptyTextAndThinking(t *testing.T) {
 			t.Fatalf("translate lost output_config: %s", translate)
 		}
 
-		// Dropping all tools because they are server-only also drops tool_choice.
-		serverOnly := []byte(`{"model":"qwen3","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`)
-		native, _, err = Prepare(serverOnly)
+		// Dropping all tools because only the placeholder was sent drops tool_choice.
+		placeholderOnly := []byte(`{"model":"qwen3","max_tokens":64,"tools":[{"name":"DeferredToolPlaceholder","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`)
+		native, _, err = Prepare(placeholderOnly)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if bytes.Contains(native, []byte(`"tools"`)) || bytes.Contains(native, []byte(`"tool_choice"`)) {
-			t.Fatalf("server-only tools or tool_choice remained: %s", native)
+			t.Fatalf("placeholder-only tools or tool_choice remained: %s", native)
 		}
 	})
 
@@ -253,6 +256,140 @@ func TestPrepareSanitizationEmptyTextAndThinking(t *testing.T) {
 		}
 		if !bytes.Contains(native, []byte(`"budget_tokens":1999`)) {
 			t.Fatalf("expected budget clamped to 1999: %s", native)
+		}
+	})
+}
+
+func TestPrepareHostedToolRejection(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "hosted tool only with forced tool_choice",
+			body:    `{"model":"qwen3","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantMsg: "web_search runs on Anthropic's servers and is not available with a local model",
+		},
+		{
+			name:    "hosted tool only without tool_choice",
+			body:    `{"model":"qwen3","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"hi"}]}`,
+			wantMsg: "web_search runs on Anthropic's servers and is not available with a local model",
+		},
+		{
+			name:    "hosted tool forced while ordinary tools are offered",
+			body:    `{"model":"qwen3","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"Read","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantMsg: "web_search runs on Anthropic's servers and is not available with a local model",
+		},
+		{
+			name:    "hosted tool without name falls back to type",
+			body:    `{"model":"qwen3","max_tokens":64,"tools":[{"type":"web_fetch_20250910"}],"messages":[{"role":"user","content":"hi"}]}`,
+			wantMsg: "web_fetch_20250910 runs on Anthropic's servers and is not available with a local model",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, err := Prepare([]byte(tc.body))
+			var apiErr *Error
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %v, want *Error", err)
+			}
+			if apiErr.Status != 400 || apiErr.Type != "invalid_request_error" || apiErr.Message != tc.wantMsg {
+				t.Fatalf("got %+v, want 400 invalid_request_error %q", apiErr, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestPrepareDocumentsConvertToTextBlocks(t *testing.T) {
+	t.Parallel()
+
+	b64MD := base64.StdEncoding.EncodeToString([]byte("# Notes\nhello"))
+	raw := []byte(`{"model":"qwen3","max_tokens":64,"messages":[
+		{"role":"user","content":[
+			{"type":"document","title":"Report","source":{"type":"text","media_type":"text/plain","data":"body text"}},
+			{"type":"document","title":"Spec","source":{"type":"content","content":[{"type":"text","text":"part 1","cache_control":{"type":"ephemeral"}},{"type":"text","text":"part 2"}]}},
+			{"type":"document","title":"Readme","source":{"type":"base64","media_type":"text/markdown; charset=utf-8","data":"` + b64MD + `"}},
+			{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}},
+			{"type":"document","source":{"type":"base64","media_type":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","data":"UEs="}}
+		]},
+		{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[
+			{"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"}}
+		]}]}
+	]}`)
+
+	native, translate, err := Prepare(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{"native": native, "translate": translate} {
+		s := string(body)
+		if strings.Contains(s, `"type":"document"`) {
+			t.Fatalf("%s still contains document block: %s", name, s)
+		}
+		for _, want := range []string{
+			`Report\nbody text`,
+			`"text":"Spec"`,
+			`"text":"part 1"`,
+			`"text":"part 2"`,
+			`Readme\n# Notes\nhello`,
+			pdfDocumentNotice,
+			"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		} {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s missing %q: %s", name, want, s)
+			}
+		}
+	}
+}
+
+func TestStripUnsignedThinking(t *testing.T) {
+	t.Parallel()
+
+	t.Run("body without unsigned thinking stays byte for byte unchanged", func(t *testing.T) {
+		raw := []byte("{\n  \"model\": \"claude-sonnet-5-6\",\n  \"messages\": [\n    {\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"ok\",\"signature\":\"sig\"},{\"type\":\"redacted_thinking\",\"data\":\"x\"}]}\n  ]\n}")
+		got := StripUnsignedThinking(raw)
+		if !bytes.Equal(got, raw) {
+			t.Fatalf("modified body without unsigned thinking:\ngot:  %s\nwant: %s", got, raw)
+		}
+	})
+
+	t.Run("removes unsigned thinking blocks and drops messages left empty", func(t *testing.T) {
+		const signed = `{"type":"thinking","thinking":"cloud thought","signature":"c2ln"}`
+		const keptText = `{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}`
+		raw := []byte(`{"model":"claude-sonnet-5-6","messages":[` +
+			`{"role":"user","content":"a"},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"missing sig"}]},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"empty sig","signature":""},` + keptText + `]},` +
+			`{"role":"assistant","content":[{"type":"thinking","thinking":"null sig","signature":null},{"type":"thinking","thinking":"blank sig","signature":"  "}]},` +
+			`{"role":"assistant","content":[` + signed + `,{"type":"text","text":"done"}]}` +
+			`]}`)
+		got := StripUnsignedThinking(raw)
+		s := string(got)
+		for _, unwanted := range []string{"missing sig", "empty sig", "null sig", "blank sig"} {
+			if strings.Contains(s, unwanted) {
+				t.Errorf("still contains %q: %s", unwanted, s)
+			}
+		}
+		if !strings.Contains(s, signed) || !strings.Contains(s, keptText) {
+			t.Errorf("signed thinking or kept text changed: %s", s)
+		}
+		var doc struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(got, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Messages) != 3 {
+			t.Fatalf("len(messages) = %d, want 3 (two thinking-only messages dropped): %s", len(doc.Messages), s)
 		}
 	})
 }

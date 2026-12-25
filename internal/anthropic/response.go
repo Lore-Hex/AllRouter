@@ -166,13 +166,16 @@ func TranslateResponse(raw []byte, visibleModel string) ([]byte, Usage, error) {
 		}
 	}
 	stopReason := mapOpenAIFinishReason(choice.FinishReason)
-	stopSeq := matchedStopSequence(choice.FinishReason, choice.openAIStopFields, in.StoppingWord)
-	if stopSeq != nil {
-		stopReason = "stop_sequence"
-	}
-	if len(choice.Message.ToolCalls) > 0 {
-		stopReason = "tool_use"
-		stopSeq = nil
+	var stopSeq *string
+	if stopReason != "max_tokens" {
+		stopSeq = matchedStopSequence(choice.FinishReason, choice.openAIStopFields, in.StoppingWord)
+		if stopSeq != nil {
+			stopReason = "stop_sequence"
+		}
+		if len(choice.Message.ToolCalls) > 0 {
+			stopReason = "tool_use"
+			stopSeq = nil
+		}
 	}
 	out := messageResponse{
 		ID:           makeMessageID(),

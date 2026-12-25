@@ -109,7 +109,7 @@ func (s *Server) tryLocalCountTokens(ctx context.Context, header http.Header, de
 				return *result.InputTokens, true
 			}
 		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-			if !bodyMentionsModelNotFound(body, decision.View.Model) {
+			if !bodyMentionsModelNotFound(body, localModelName(decision)) {
 				backend.markMissing(endpointCountTokens)
 			}
 		}

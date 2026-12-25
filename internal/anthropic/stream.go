@@ -190,9 +190,12 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		if choice.FinishReason != "" {
 			sawFinish = true
 			stopReason = mapOpenAIFinishReason(choice.FinishReason)
-			if seq := matchedStopSequence(choice.FinishReason, choice.openAIStopFields, chunk.StoppingWord); seq != nil {
-				stopSequence = seq
-				stopReason = "stop_sequence"
+			stopSequence = nil
+			if stopReason != "max_tokens" {
+				if seq := matchedStopSequence(choice.FinishReason, choice.openAIStopFields, chunk.StoppingWord); seq != nil {
+					stopSequence = seq
+					stopReason = "stop_sequence"
+				}
 			}
 		}
 	}
@@ -212,7 +215,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 	if err := state.flushHeldTools(); err != nil {
 		return state.usage, err
 	}
-	if state.sawAnyTool {
+	if state.sawAnyTool && stopReason != "max_tokens" {
 		stopReason = "tool_use"
 		stopSequence = nil
 	}

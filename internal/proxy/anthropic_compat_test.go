@@ -419,3 +419,398 @@ func TestUnsupportedAnthropicMessageRoles(t *testing.T) {
 		})
 	}
 }
+
+func TestHostedToolsRejectedLocallyButPassedToCloud(t *testing.T) {
+	const webSearchReq = `{"model":"qwen3","max_tokens":32000,
+		"system":[{"type":"text","text":"You run a web search for another Claude model, which is waiting on the result and can search again. Search once, then reply with a brief summary of the results."}],
+		"messages":[{"role":"user","content":"Perform a web search for the query: latest Go release"}],
+		"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+		"tool_choice":{"type":"tool","name":"web_search"}}`
+
+	t.Run("hosted-only or forced hosted tool returns 400 without calling local or cloud", func(t *testing.T) {
+		cases := map[string]string{
+			"web_search forced": webSearchReq,
+			"web_search only": `{"model":"anthropic/claude-sonnet-5.6","max_tokens":100,"messages":[{"role":"user","content":"hi"}],
+				"tools":[{"type":"web_search_20250305","name":"web_search"}]}`,
+			"forced alongside ordinary tool": `{"model":"anthropic/claude-sonnet-5.6","max_tokens":100,"messages":[{"role":"user","content":"hi"}],
+				"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"Read","input_schema":{"type":"object"}}],
+				"tool_choice":{"type":"tool","name":"web_search"}}`,
+		}
+		for name, ask := range cases {
+			t.Run(name, func(t *testing.T) {
+				local := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+				cloud := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+				p := newProxyWithHandlers(t, config.Config{
+					TRAPIKey:     "tr-key",
+					BurstOnError: true,
+					Aliases:      map[string]string{"anthropic/claude-*": "qwen3"},
+				}, allEndpoints{local}, cloud)
+
+				resp, body := postJSON(t, p, messagesPath, ask, "")
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400: %s", resp.StatusCode, body)
+				}
+				if len(local.bodies) != 0 || len(cloud.bodies) != 0 {
+					t.Fatalf("asked local=%d cloud=%d, want 0/0", len(local.bodies), len(cloud.bodies))
+				}
+				errType, errMsg := decodeAnthropicError(t, body)
+				wantMsg := "web_search runs on Anthropic's servers and is not available with a local model"
+				if errType != "invalid_request_error" || errMsg != wantMsg {
+					t.Fatalf("error = (%q, %q), want (invalid_request_error, %q)", errType, errMsg, wantMsg)
+				}
+			})
+		}
+	})
+
+	t.Run("ordinary tools alongside unforced hosted tool silently drop hosted tool", func(t *testing.T) {
+		ask := `{"model":"qwen3","max_tokens":100,"messages":[{"role":"user","content":"hi"}],
+			"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"Read","input_schema":{"type":"object"}}]}`
+		local := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+		p := newProxyWithHandlers(t, config.Config{}, allEndpoints{local}, nil)
+
+		resp, body := postJSON(t, p, messagesPath, ask, "")
+		if resp.StatusCode != http.StatusOK || len(local.bodies) != 1 {
+			t.Fatalf("status=%d local=%d body=%s", resp.StatusCode, len(local.bodies), body)
+		}
+		if strings.Contains(local.bodies[0], "web_search") || !strings.Contains(local.bodies[0], `"Read"`) {
+			t.Fatalf("unexpected local body: %s", local.bodies[0])
+		}
+	})
+
+	t.Run("cloud-chosen model keeps hosted tool untouched", func(t *testing.T) {
+		ask := strings.Replace(webSearchReq, `"qwen3"`, `"anthropic/claude-sonnet-5.6"`, 1)
+		cloud := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+		local := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, allEndpoints{local}, cloud)
+
+		resp, body := postJSON(t, p, messagesPath, ask, "")
+		if resp.StatusCode != http.StatusOK || len(cloud.bodies) != 1 || len(local.bodies) != 0 {
+			t.Fatalf("status=%d cloud=%d local=%d body=%s", resp.StatusCode, len(cloud.bodies), len(local.bodies), body)
+		}
+		if cloud.bodies[0] != ask {
+			t.Fatalf("cloud body changed:\ngot:  %s\nwant: %s", cloud.bodies[0], ask)
+		}
+	})
+}
+
+func TestDocumentsConvertLocallyAndStayIntactForCloud(t *testing.T) {
+	cases := map[string]struct {
+		block string
+		wants []string
+	}{
+		"pdf": {
+			block: `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}`,
+			wants: []string{"[A PDF was attached here, but this local model cannot read PDFs. Extract its text with a tool.]"},
+		},
+		"plain text with title": {
+			block: `{"type":"document","title":"Secret","source":{"type":"text","media_type":"text/plain","data":"the secret word is plum"}}`,
+			wants: []string{"Secret", "the secret word is plum"},
+		},
+		"content blocks": {
+			block: `{"type":"document","title":"Memo","source":{"type":"content","content":[{"type":"text","text":"agenda item"}]}}`,
+			wants: []string{"Memo", "agenda item"},
+		},
+		"base64 text": {
+			block: `{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"ZGVjb2RlZCB0ZXh0"}}`,
+			wants: []string{"decoded text"},
+		},
+		"non-pdf binary": {
+			block: `{"type":"document","source":{"type":"base64","media_type":"application/msword","data":"AA=="}}`,
+			wants: []string{"application/msword"},
+		},
+	}
+
+	for name, tc := range cases {
+		ask := `{"model":"qwen3","max_tokens":100,"messages":[{"role":"user","content":"read it"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"File read"},` + tc.block + `]}]}]}`
+
+		t.Run(name+" native", func(t *testing.T) {
+			server := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+			p := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+			resp, body := postJSON(t, p, messagesPath, ask, "")
+			if resp.StatusCode != http.StatusOK || len(server.bodies) != 1 {
+				t.Fatalf("status=%d bodies=%d body=%s", resp.StatusCode, len(server.bodies), body)
+			}
+			if strings.Contains(server.bodies[0], `"type":"document"`) {
+				t.Fatalf("native body still contained document block: %s", server.bodies[0])
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(server.bodies[0], want) {
+					t.Fatalf("native body missing %q: %s", want, server.bodies[0])
+				}
+			}
+		})
+
+		t.Run(name+" chat only", func(t *testing.T) {
+			server := &apiServer{answers: map[string]func(http.ResponseWriter){chatCompletionsPath: answer(200, jsonType, okChat)}}
+			p := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+			resp, body := postJSON(t, p, messagesPath, ask, "")
+			if resp.StatusCode != http.StatusOK || len(server.bodies) == 0 {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+			}
+			chat := server.bodies[len(server.bodies)-1]
+			for _, want := range tc.wants {
+				if !strings.Contains(chat, want) {
+					t.Fatalf("chat body missing %q: %s", want, chat)
+				}
+			}
+		})
+	}
+
+	t.Run("cloud burst keeps document block as sent", func(t *testing.T) {
+		const ask = `{"model":"anthropic/claude-sonnet-5.6","max_tokens":100,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`
+		cloud := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+		p := newProxyWithHandlers(t, config.Config{
+			TRAPIKey:     "tr-key",
+			BurstOnError: true,
+			Aliases:      map[string]string{"anthropic/claude-*": "qwen3"},
+		}, allEndpoints{jsonHandler(503, `{}`, nil)}, cloud)
+		resp, body := postJSON(t, p, messagesPath, ask, "")
+		if resp.StatusCode != http.StatusOK || len(cloud.bodies) != 1 {
+			t.Fatalf("status=%d cloud=%d body=%s", resp.StatusCode, len(cloud.bodies), body)
+		}
+		if cloud.bodies[0] != ask {
+			t.Fatalf("cloud body modified:\ngot:  %s\nwant: %s", cloud.bodies[0], ask)
+		}
+	})
+}
+
+func TestVLLMMaxTokensTooLargeHandling(t *testing.T) {
+	cfg := config.Config{
+		TRAPIKey:     "tr-key",
+		BurstOnError: true,
+		Aliases:      map[string]string{"anthropic/claude-*": "qwen3"},
+	}
+
+	t.Run("with at least 4000 tokens remaining does not burst and rewrites for Messages", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			refusal string
+			wantMsg string
+		}{
+			"plenty of room": {
+				refusal: `{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 40960 tokens and your request has 12000 input tokens (32000 > 40960 - 12000).","type":"BadRequestError","param":"max_tokens","code":400}}`,
+				wantMsg: "input length and `max_tokens` exceed context limit: 12000 + 32000 > 40960",
+			},
+			"exact 4000 boundary": {
+				refusal: `{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 5000. This model's maximum context length is 40960 tokens and your request has 36960 input tokens (5000 > 40960 - 36960).","type":"BadRequestError","param":"max_tokens","code":400}}`,
+				wantMsg: "input length and `max_tokens` exceed context limit: 36960 + 5000 > 40960",
+			},
+			"top-level message envelope": {
+				refusal: `{"object":"error","message":"'max_tokens' is too large: 32000. This model's maximum context length is 40960 tokens and your request has 12000 input tokens (32000 > 40960 - 12000).","type":"BadRequestError","code":400}`,
+				wantMsg: "input length and `max_tokens` exceed context limit: 12000 + 32000 > 40960",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var paid atomic.Int64
+				cloud := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost {
+						paid.Add(1)
+					}
+					answer(200, jsonType, okMessage)(w)
+				})
+				p := newProxyWithHandlers(t, cfg, allEndpoints{jsonHandler(400, tc.refusal, nil)}, cloud)
+				resp, body := postJSON(t, p, messagesPath, `{"model":"anthropic/claude-sonnet-5.6","max_tokens":32000,"messages":[{"role":"user","content":"hi"}]}`, "")
+				if paid.Load() != 0 {
+					t.Fatalf("request bursted to cloud despite room remaining: %s", route(resp))
+				}
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400: %s", resp.StatusCode, body)
+				}
+				errType, errMsg := decodeAnthropicError(t, body)
+				if errType != "invalid_request_error" || errMsg != tc.wantMsg {
+					t.Fatalf("error = (%q, %q), want (invalid_request_error, %q)", errType, errMsg, tc.wantMsg)
+				}
+			})
+		}
+	})
+
+	t.Run("non-Messages clients get server 400 without bursting", func(t *testing.T) {
+		const refusal = `{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 40960 tokens and your request has 12000 input tokens (32000 > 40960 - 12000).","type":"BadRequestError","param":"max_tokens","code":400}}`
+		for name, tc := range map[string]struct {
+			path string
+			ask  string
+		}{
+			"chat":      {chatCompletionsPath, `{"model":"openai/gpt-4o","max_tokens":32000,"messages":[{"role":"user","content":"hi"}]}`},
+			"responses": {responsesPath, `{"model":"openai/gpt-4o","max_output_tokens":32000,"input":"hi"}`},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var paid atomic.Int64
+				p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true}, allEndpoints{jsonHandler(400, refusal, nil)}, jsonHandler(200, okChat, &paid))
+				resp, body := postJSON(t, p, tc.path, tc.ask, "")
+				if resp.StatusCode != http.StatusBadRequest || paid.Load() != 0 {
+					t.Fatalf("status=%d paid=%d body=%s", resp.StatusCode, paid.Load(), body)
+				}
+				if !strings.Contains(string(body), "'max_tokens' or 'max_completion_tokens' is too large: 32000") {
+					t.Fatalf("expected server's own 400 body, got: %s", body)
+				}
+			})
+		}
+	})
+
+	t.Run("with less than 4000 tokens remaining stays context overflow", func(t *testing.T) {
+		const tight = `{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 5000. This model's maximum context length is 40960 tokens and your request has 36961 input tokens (5000 > 40960 - 36961).","type":"BadRequestError","param":"max_tokens","code":400}}`
+		var paid atomic.Int64
+		cloud := jsonHandler(200, okMessage, &paid)
+		p := newProxyWithHandlers(t, cfg, allEndpoints{jsonHandler(400, tight, nil)}, cloud)
+		resp, body := postJSON(t, p, messagesPath, `{"model":"anthropic/claude-sonnet-5.6","max_tokens":5000,"messages":[{"role":"user","content":"hi"}]}`, "")
+		if resp.StatusCode != http.StatusOK || route(resp) != "trustedrouter/burst-context" || paid.Load() != 1 {
+			t.Fatalf("status=%d route=%s paid=%d body=%s", resp.StatusCode, route(resp), paid.Load(), body)
+		}
+
+		// Without cloud, Messages client gets "prompt is too long" so it compacts.
+		p = newProxyWithHandlers(t, config.Config{Aliases: cfg.Aliases}, allEndpoints{jsonHandler(400, tight, nil)}, nil)
+		resp, body = postJSON(t, p, messagesPath, `{"model":"anthropic/claude-sonnet-5.6","max_tokens":5000,"messages":[{"role":"user","content":"hi"}]}`, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		_, errMsg := decodeAnthropicError(t, body)
+		if !strings.HasPrefix(errMsg, "prompt is too long") {
+			t.Fatalf("message = %q, want 'prompt is too long' prefix", errMsg)
+		}
+	})
+}
+
+func TestJSONSchemaFormatRoutesToChatWithResponseFormat(t *testing.T) {
+	const ask = `{"model":"qwen3","max_tokens":100,"messages":[{"role":"user","content":"Is the sky blue?"}],
+		"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}`
+
+	for name, answers := range map[string]map[string]func(http.ResponseWriter){
+		"has the Messages API": {messagesPath: answer(200, jsonType, okMessage), chatCompletionsPath: answer(200, jsonType, okChat)},
+		"chat only":            {chatCompletionsPath: answer(200, jsonType, okChat)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &apiServer{answers: answers}
+			p := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+			resp, body := postJSON(t, p, messagesPath, ask, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+			}
+			if server.paths() != "/chat/completions" {
+				t.Fatalf("asked %q, want direct /chat/completions", server.paths())
+			}
+			var sent map[string]any
+			if err := json.Unmarshal([]byte(server.bodies[0]), &sent); err != nil {
+				t.Fatal(err)
+			}
+			rf, _ := sent["response_format"].(map[string]any)
+			js, _ := rf["json_schema"].(map[string]any)
+			if rf["type"] != "json_schema" || js["strict"] != true || js["name"] == "" || js["schema"] == nil {
+				t.Fatalf("response_format = %#v in %s", rf, server.bodies[0])
+			}
+		})
+	}
+}
+
+func TestCutOffToolCallReportsMaxTokens(t *testing.T) {
+	const call = `[{"index":0,"id":"c1","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"a.go\",\"content\":\"package a"}}]`
+	for name, tc := range map[string]struct {
+		ask   string
+		reply func(http.ResponseWriter)
+	}{
+		"stream": {
+			ask: `{"model":"qwen3","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			reply: answer(200, "text/event-stream",
+				`data: {"choices":[{"delta":{"tool_calls":`+call+`}}]}`+"\n\n"+
+					`data: {"choices":[{"delta":{},"finish_reason":"length"}]}`+"\n\ndata: [DONE]\n\n"),
+		},
+		"whole": {
+			ask:   `{"model":"qwen3","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`,
+			reply: answer(200, jsonType, `{"choices":[{"message":{"content":"","tool_calls":`+call+`},"finish_reason":"length"}]}`),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &apiServer{answers: map[string]func(http.ResponseWriter){chatCompletionsPath: tc.reply}}
+			p := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+			resp, body := postJSON(t, p, messagesPath, tc.ask, "")
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"stop_reason":"max_tokens"`) {
+				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+func TestUnsignedThinkingStrippedFromCloudMessages(t *testing.T) {
+	const signed = `{"type":"thinking","thinking":"cloud thought","signature":"c2ln"}`
+	const ask = `{"model":"anthropic/claude-sonnet-5.6","max_tokens":100,"messages":[{"role":"user","content":"a"},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"only local"}]},{"role":"user","content":"a2"},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"local thought","signature":""},{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]},{"role":"user","content":"b"},
+		{"role":"assistant","content":[` + signed + `,{"type":"text","text":"x"}]},{"role":"user","content":"c"}]}`
+
+	t.Run("burst from local strips unsigned thinking and thinking-only messages", func(t *testing.T) {
+		cloud := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+		p := newProxyWithHandlers(t, config.Config{
+			TRAPIKey:     "tr-key",
+			BurstOnError: true,
+			Aliases:      map[string]string{"anthropic/claude-*": "qwen3"},
+		}, allEndpoints{jsonHandler(503, `{}`, nil)}, cloud)
+		resp, _ := postJSON(t, p, messagesPath, ask, "")
+		if len(cloud.bodies) != 1 {
+			t.Fatalf("route=%s, cloud asked %d times", route(resp), len(cloud.bodies))
+		}
+		got := cloud.bodies[0]
+		if strings.Contains(got, "local thought") || strings.Contains(got, "only local") {
+			t.Errorf("unsigned thinking reached cloud: %s", got)
+		}
+		if !strings.Contains(got, signed) || !strings.Contains(got, `"cache_control":{"type":"ephemeral"}`) {
+			t.Errorf("signed thinking or cache_control was lost: %s", got)
+		}
+		var doc struct {
+			Messages []json.RawMessage `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(got), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Messages) != 6 {
+			t.Errorf("len(messages) = %d, want 6 (thinking-only message removed): %s", len(doc.Messages), got)
+		}
+	})
+
+	t.Run("direct cloud route strips unsigned thinking too", func(t *testing.T) {
+		cloud := &apiServer{answers: map[string]func(http.ResponseWriter){messagesPath: answer(200, jsonType, okMessage)}}
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, cloud)
+		resp, _ := postJSON(t, p, messagesPath, ask, "")
+		if resp.StatusCode != http.StatusOK || len(cloud.bodies) != 1 {
+			t.Fatalf("status=%d cloud=%d", resp.StatusCode, len(cloud.bodies))
+		}
+		if strings.Contains(cloud.bodies[0], "local thought") || !strings.Contains(cloud.bodies[0], signed) {
+			t.Fatalf("unexpected cloud body: %s", cloud.bodies[0])
+		}
+	})
+}
+
+func TestToolReferenceAndReplayedThinkingReachChatOnlyServer(t *testing.T) {
+	t.Run("tool_reference becomes loaded-tool text", func(t *testing.T) {
+		const ask = `{"model":"qwen3","max_tokens":100,"messages":[{"role":"user","content":"x"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ToolSearch","input":{"query":"jira"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_reference","tool_name":"mcp__jira__get_issue"}]}]}]}`
+		server := &apiServer{answers: map[string]func(http.ResponseWriter){chatCompletionsPath: answer(200, jsonType, okChat)}}
+		p := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+		resp, body := postJSON(t, p, messagesPath, ask, "")
+		if resp.StatusCode != http.StatusOK || len(server.bodies) == 0 {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		chat := server.bodies[len(server.bodies)-1]
+		if want := "Tool mcp__jira__get_issue is now loaded and can be called."; !strings.Contains(chat, want) {
+			t.Errorf("chat body missing %q: %s", want, chat)
+		}
+	})
+
+	t.Run("replayed thinking is sent in both reasoning and reasoning_content", func(t *testing.T) {
+		const ask = `{"model":"qwen3","max_tokens":100,"messages":[{"role":"user","content":"x"},
+			{"role":"assistant","content":[{"type":"thinking","thinking":"check jira tools"},{"type":"text","text":"done"}]},
+			{"role":"user","content":"next"}]}`
+		server := &apiServer{answers: map[string]func(http.ResponseWriter){chatCompletionsPath: answer(200, jsonType, okChat)}}
+		p := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+		resp, body := postJSON(t, p, messagesPath, ask, "")
+		if resp.StatusCode != http.StatusOK || len(server.bodies) == 0 {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		chat := server.bodies[len(server.bodies)-1]
+		for _, want := range []string{`"reasoning":"check jira tools"`, `"reasoning_content":"check jira tools"`} {
+			if !strings.Contains(chat, want) {
+				t.Errorf("chat body missing %q: %s", want, chat)
+			}
+		}
+	})
+}

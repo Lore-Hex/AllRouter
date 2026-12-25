@@ -467,6 +467,9 @@ var contextOverflowMarks = []string{
 }
 
 func mentionsContextOverflow(body []byte) bool {
+	if input, _, limit, ok := parseTooLargeMaxTokens(body); ok {
+		return limit-input < minMaxTokensHeadroom
+	}
 	lower := strings.ToLower(string(body))
 	for _, mark := range contextOverflowMarks {
 		if strings.Contains(lower, mark) {

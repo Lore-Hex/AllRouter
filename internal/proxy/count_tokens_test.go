@@ -117,6 +117,34 @@ func TestCountTokensLocalMissingIsRememberedAndFallsBackToEstimate(t *testing.T)
 	}
 }
 
+func TestCountTokensAliasedModelNotFoundDoesNotMarkEndpointMissing(t *testing.T) {
+	server := &apiServer{answers: map[string]func(http.ResponseWriter){
+		countTokensPath: answer(404, jsonType, `{"error":{"message":"model 'qwen3-coder' not found"}}`),
+	}}
+	proxy := newProxyWithHandlers(t, config.Config{
+		Aliases: map[string]string{"claude-*": "qwen3-coder"},
+	}, allEndpoints{server}, nil)
+
+	reqBody := `{"model":"claude-sonnet-5-6","messages":[{"role":"user","content":"1234567"}]}`
+	resp, body := postJSON(t, proxy, countTokensPath, reqBody, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"input_tokens":6`) {
+		t.Fatalf("first call status=%d body=%s", resp.StatusCode, body)
+	}
+	if !proxy.pool.backends[0].speaks(endpointCountTokens) {
+		t.Fatal("aliased model-not-found 404 mistakenly marked count_tokens endpoint missing")
+	}
+
+	// Once the local model is available, count_tokens asks the server again.
+	server.answers[countTokensPath] = answer(200, jsonType, `{"input_tokens":456}`)
+	resp, body = postJSON(t, proxy, countTokensPath, reqBody, "")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"input_tokens":456`) {
+		t.Fatalf("second call status=%d body=%s", resp.StatusCode, body)
+	}
+	if server.paths() != "/messages/count_tokens /messages/count_tokens" {
+		t.Fatalf("asked %q, want both requests to reach count_tokens", server.paths())
+	}
+}
+
 func TestCountTokensCloudRouteEstimatesWithoutCallingCloud(t *testing.T) {
 	var trHits atomic.Int64
 	tr := jsonHandler(200, `{"input_tokens":999}`, &trHits)
