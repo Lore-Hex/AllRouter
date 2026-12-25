@@ -68,7 +68,7 @@ func TranslateRequest(raw []byte) ([]byte, *State, error) {
 	if bg, _ := body["background"].(bool); bg {
 		return nil, nil, badRequest("background mode is not supported on the local chat path; set background to false or route this request to the cloud")
 	}
-	for _, field := range []string{"previous_response_id", "conversation"} {
+	for _, field := range []string{"previous_response_id", "conversation", "prompt"} {
 		if nonEmptyRef(body[field]) {
 			return nil, nil, unsupportedStateRefError(field)
 		}

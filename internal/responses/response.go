@@ -143,15 +143,17 @@ func TranslateResponse(chat []byte, visibleModel string, state *State) ([]byte, 
 	if err := decodeUseNumber(chat, &in); err != nil {
 		return nil, badGateway(fmt.Sprintf("decode local chat response: %v", err))
 	}
+	if _, msg, hasErr := upstreamErrorMessage(in.Error, "local chat response contained an error"); hasErr {
+		return nil, badGateway(msg)
+	}
+	if len(in.Choices) == 0 {
+		return nil, badGateway("local chat response contained no choices")
+	}
 
 	responseID := newID("resp_")
 	suffix := strings.TrimPrefix(responseID, "resp_")
 	createdAt := firstPositive(in.Created, time.Now().Unix())
-
-	var choice chatChoiceRaw
-	if len(in.Choices) > 0 {
-		choice = in.Choices[0]
-	}
+	choice := in.Choices[0]
 	var output []any
 	reasoning := choice.Message.reasoningText()
 	if reasoning != "" {

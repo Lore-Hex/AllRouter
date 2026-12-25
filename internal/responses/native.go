@@ -26,43 +26,45 @@ func NeedsChat(body []byte) bool {
 	return false
 }
 
-// NativeStateCheck reports whether a request names previous_response_id or
-// conversation and, if so, returns a check that a native answer (either a JSON
-// response body or a response.created event payload) echoes it back. Servers
-// like Ollama accept these fields with 200 and silently ignore the history.
+// NativeStateCheck reports whether a request names previous_response_id,
+// conversation, or prompt and, if so, returns a check that a native answer
+// (either a JSON response body or a response.created event payload) echoes it
+// back. Servers like Ollama accept these fields with 200 and silently ignore
+// the server-side state.
 func NativeStateCheck(reqBody []byte) func([]byte) error {
 	var req struct {
 		PreviousResponseID any `json:"previous_response_id"`
 		Conversation       any `json:"conversation"`
+		Prompt             any `json:"prompt"`
 	}
 	if decodeUseNumber(reqBody, &req) != nil {
 		return nil
 	}
-	hasPrev := nonEmptyRef(req.PreviousResponseID)
-	hasConv := nonEmptyRef(req.Conversation)
-	if !hasPrev && !hasConv {
+	type stateRef struct {
+		field string
+		val   any
+	}
+	var want []stateRef
+	for _, r := range [3]stateRef{{"previous_response_id", req.PreviousResponseID}, {"conversation", req.Conversation}, {"prompt", req.Prompt}} {
+		if nonEmptyRef(r.val) {
+			want = append(want, r)
+		}
+	}
+	if len(want) == 0 {
 		return nil
 	}
-	firstField := "previous_response_id"
-	if !hasPrev {
-		firstField = "conversation"
-	}
 	return func(respJSON []byte) error {
-		if len(respJSON) == 0 {
-			return unsupportedStateRefError(firstField)
-		}
 		var obj map[string]any
-		if decodeUseNumber(respJSON, &obj) != nil || obj == nil {
-			return unsupportedStateRefError(firstField)
+		if len(respJSON) == 0 || decodeUseNumber(respJSON, &obj) != nil || obj == nil {
+			return unsupportedStateRefError(want[0].field)
 		}
 		if inner, ok := obj["response"].(map[string]any); ok {
 			obj = inner
 		}
-		if hasPrev && !stateRefMatches(req.PreviousResponseID, obj["previous_response_id"]) {
-			return unsupportedStateRefError("previous_response_id")
-		}
-		if hasConv && !stateRefMatches(req.Conversation, obj["conversation"]) {
-			return unsupportedStateRefError("conversation")
+		for _, r := range want {
+			if !stateRefMatches(r.val, obj[r.field]) {
+				return unsupportedStateRefError(r.field)
+			}
 		}
 		return nil
 	}

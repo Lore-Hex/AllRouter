@@ -13,6 +13,7 @@ type openAIChatResponse struct {
 	Choices      []openAIChoice   `json:"choices"`
 	StoppingWord json.RawMessage  `json:"stopping_word"`
 	Usage        *openAIUsageBody `json:"usage"`
+	Error        json.RawMessage  `json:"error"`
 }
 
 type openAIStopFields struct {
@@ -128,10 +129,13 @@ func TranslateResponse(raw []byte, visibleModel string) ([]byte, Usage, error) {
 	if err := decodeUseNumber(raw, &in); err != nil {
 		return nil, Usage{}, apiError(502, fmt.Sprintf("decode local response: %v", err))
 	}
-	var choice openAIChoice
-	if len(in.Choices) > 0 {
-		choice = in.Choices[0]
+	if msg := upstreamErrorMessage(in.Error, "local response contained an error"); msg != "" {
+		return nil, Usage{}, apiError(502, msg)
 	}
+	if len(in.Choices) == 0 {
+		return nil, Usage{}, apiError(502, "local response contained no choices")
+	}
+	choice := in.Choices[0]
 
 	blocks := make([]responseBlock, 0, 2+len(choice.Message.ToolCalls))
 	if reasoning := choice.Message.reasoningText(); reasoning != "" {

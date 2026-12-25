@@ -1,12 +1,14 @@
 package anthropic
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/Lore-Hex/AllRouter/internal/sse"
 )
 
 const (
@@ -14,7 +16,10 @@ const (
 	maxHeldToolCalls   = 256
 )
 
-var errToolArgsLimit = errors.New("local tool call arguments exceeded 8 MiB limit")
+var (
+	errToolArgsLimit    = errors.New("local tool call arguments exceeded 8 MiB limit")
+	errHeldContentLimit = errors.New("buffered stream content exceeded 8 MiB limit")
+)
 
 type openAIStreamChunk struct {
 	Choices []struct {
@@ -101,19 +106,26 @@ func (c *streamToolCall) isNewCall(deltaID, deltaName string) bool {
 	return deltaName != "" && c.json.complete()
 }
 
+type heldContent struct {
+	kind string
+	text strings.Builder
+}
+
 type streamTranslator struct {
-	w                 io.Writer
-	visibleModel      string
-	started           bool
-	nextBlockIndex    int
-	openKind          string
-	openBlockIndex    int
-	activeTool        *streamToolCall
-	toolsByIndex      map[int]*streamToolCall
-	heldTools         []*streamToolCall
-	bufferedToolBytes int
-	sawAnyTool        bool
-	usage             Usage
+	w                    io.Writer
+	visibleModel         string
+	started              bool
+	nextBlockIndex       int
+	openKind             string
+	openBlockIndex       int
+	activeTool           *streamToolCall
+	toolsByIndex         map[int]*streamToolCall
+	heldTools            []*streamToolCall
+	bufferedToolBytes    int
+	heldContent          []heldContent
+	bufferedContentBytes int
+	sawAnyTool           bool
+	usage                Usage
 }
 
 // TranslateStream converts OpenAI chat-completions SSE from the local leg into
@@ -126,9 +138,6 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		visibleModel: visibleModel,
 		toolsByIndex: map[int]*streamToolCall{},
 	}
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamLineBytes)
-
 	stopReason := "end_turn"
 	var stopSequence *string
 	sawFinish := false
@@ -142,49 +151,55 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		return state.usage, err
 	}
 
-	for scanner.Scan() {
-		after, ok := strings.CutPrefix(strings.TrimRight(scanner.Text(), "\r"), "data:")
-		if !ok {
-			continue
+	var streamErr error
+	dec := sse.Decoder{MaxBytes: maxStreamLineBytes}
+	if err := dec.Read(r, func(data []byte) bool {
+		payload := bytes.TrimSpace(data)
+		if len(payload) == 0 {
+			return true
 		}
-		payload := strings.TrimSpace(after)
-		if payload == "" {
-			continue
-		}
-		if payload == "[DONE]" {
+		if bytes.Equal(payload, []byte("[DONE]")) {
 			sawDone = true
-			break
+			return false
 		}
-
 		var chunk openAIStreamChunk
-		if err := decodeUseNumber([]byte(payload), &chunk); err != nil {
+		if err := decodeUseNumber(payload, &chunk); err != nil {
 			// Skip malformed chunks rather than aborting a live stream.
-			continue
+			return true
 		}
-		if msg := streamChunkErrorMessage(chunk.Error); msg != "" {
-			return fail(msg, errors.New(msg))
+		if msg := upstreamErrorMessage(chunk.Error, "upstream stream error"); msg != "" {
+			_, streamErr = fail(msg, errors.New(msg))
+			return false
 		}
 		state.latchUsage(chunk.Usage)
 		if len(chunk.Choices) == 0 {
-			continue
+			return true
 		}
 		choice := chunk.Choices[0]
-		if thinking := choice.Delta.reasoningText(); thinking != "" {
-			if err := state.writeContentDelta("thinking", thinkingEvent{Type: "thinking"}, thinkingEvent{Type: "thinking_delta", Thinking: thinking}); err != nil {
-				return state.usage, err
+		for _, part := range [2][2]string{
+			{"thinking", choice.Delta.reasoningText()},
+			{"text", responseContentText(choice.Delta.Content)},
+		} {
+			if part[1] == "" {
+				continue
 			}
-		}
-		if text := responseContentText(choice.Delta.Content); text != "" {
-			if err := state.writeContentDelta("text", textEvent{Type: "text"}, textEvent{Type: "text_delta", Text: text}); err != nil {
-				return state.usage, err
+			if err := state.writeContentDelta(part[0], part[1]); err != nil {
+				if errors.Is(err, errHeldContentLimit) {
+					_, streamErr = fail(err.Error(), err)
+				} else {
+					streamErr = err
+				}
+				return false
 			}
 		}
 		for _, delta := range choice.Delta.ToolCalls {
 			if err := state.writeToolDelta(delta); err != nil {
 				if errors.Is(err, errToolArgsLimit) {
-					return fail(err.Error(), err)
+					_, streamErr = fail(err.Error(), err)
+				} else {
+					streamErr = err
 				}
-				return state.usage, err
+				return false
 			}
 		}
 		if choice.FinishReason != "" {
@@ -198,9 +213,12 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 				}
 			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
+		return true
+	}); err != nil {
 		return fail(fmt.Sprintf("read OpenAI stream: %v", err), err)
+	}
+	if streamErr != nil {
+		return state.usage, streamErr
 	}
 	if !sawFinish && !sawDone {
 		err := errors.New("upstream stream ended before completion")
@@ -213,6 +231,12 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		return state.usage, err
 	}
 	if err := state.flushHeldTools(); err != nil {
+		return state.usage, err
+	}
+	if err := state.flushHeldContent(); err != nil {
+		return state.usage, err
+	}
+	if err := state.closeBlock(); err != nil {
 		return state.usage, err
 	}
 	if state.sawAnyTool && stopReason != "max_tokens" {
@@ -301,7 +325,48 @@ func (s *streamTranslator) closeBlock() error {
 	return writeEvent(s.w, streamEvent{Type: "content_block_stop", Index: &idx})
 }
 
-func (s *streamTranslator) writeContentDelta(kind string, block, delta any) error {
+func (s *streamTranslator) writeContentDelta(kind, text string) error {
+	// Keep text and thinking back while a tool call is still receiving arguments
+	// so the tool block is not closed early and the rest of its arguments dropped.
+	if s.openKind == "tool_use" && (!s.activeTool.json.complete() || len(s.heldTools) > 0) {
+		if s.bufferedContentBytes+len(text) > maxToolArgsBytes {
+			return errHeldContentLimit
+		}
+		s.bufferedContentBytes += len(text)
+		if n := len(s.heldContent); n > 0 && s.heldContent[n-1].kind == kind {
+			s.heldContent[n-1].text.WriteString(text)
+		} else {
+			s.heldContent = append(s.heldContent, heldContent{kind: kind})
+			s.heldContent[len(s.heldContent)-1].text.WriteString(text)
+		}
+		return nil
+	}
+	if err := s.flushHeldContent(); err != nil {
+		return err
+	}
+	return s.emitContentDelta(kind, text)
+}
+
+func (s *streamTranslator) flushHeldContent() error {
+	if len(s.heldContent) == 0 {
+		return nil
+	}
+	held := s.heldContent
+	s.heldContent = nil
+	s.bufferedContentBytes = 0
+	for i := range held {
+		if err := s.emitContentDelta(held[i].kind, held[i].text.String()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *streamTranslator) emitContentDelta(kind, text string) error {
+	var block, delta any = textEvent{Type: "text"}, textEvent{Type: "text_delta", Text: text}
+	if kind == "thinking" {
+		block, delta = thinkingEvent{Type: "thinking"}, thinkingEvent{Type: "thinking_delta", Thinking: text}
+	}
 	if s.openKind != kind {
 		if err := s.closeBlock(); err != nil {
 			return err
@@ -326,6 +391,11 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 		if call == s.activeTool {
 			if err := s.closeBlock(); err != nil {
 				return err
+			}
+			if len(s.heldTools) == 0 {
+				if err := s.flushHeldContent(); err != nil {
+					return err
+				}
 			}
 		}
 		call = nil
@@ -428,21 +498,21 @@ func (s *streamTranslator) flushHeldTools() error {
 	return nil
 }
 
-func streamChunkErrorMessage(raw json.RawMessage) string {
+func upstreamErrorMessage(raw json.RawMessage, fallback string) string {
 	trimmed := trimJSON(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("false")) {
 		return ""
 	}
-	if s := rawString(trimmed); s != "" {
-		return s
+	if trimmed[0] == '"' {
+		return strings.TrimSpace(rawString(trimmed))
 	}
 	var obj struct {
 		Message string `json:"message"`
 	}
-	if json.Unmarshal(trimmed, &obj) == nil && obj.Message != "" {
-		return obj.Message
+	if json.Unmarshal(trimmed, &obj) == nil && strings.TrimSpace(obj.Message) != "" {
+		return strings.TrimSpace(obj.Message)
 	}
-	return "upstream stream error"
+	return fallback
 }
 
 func writeEvent(w io.Writer, ev streamEvent) error {

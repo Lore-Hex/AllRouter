@@ -2492,7 +2492,7 @@ func TestStatsEndpointRouteCounters(t *testing.T) {
 	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/chat/completions":
-			writeTestJSON(w, http.StatusOK, map[string]any{"id": "chat-local"})
+			writeTestJSON(w, http.StatusOK, map[string]any{"id": "chat-local", "choices": []map[string]any{{"message": map[string]any{"content": "ok"}, "finish_reason": "stop"}}})
 		case "/v1/embeddings":
 			writeTestJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
 		default:

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Lore-Hex/AllRouter/internal/policy"
+	"github.com/Lore-Hex/AllRouter/internal/sse"
 )
 
 const (
@@ -22,9 +23,10 @@ const (
 )
 
 type usageCapture struct {
-	Usage    tokenUsage
-	Model    string
-	HasUsage bool
+	Usage         tokenUsage
+	Model         string
+	HasUsage      bool
+	HasFinalUsage bool
 }
 
 type tokenDetails struct {
@@ -101,6 +103,7 @@ func extractUsageAndModel(body []byte) usageCapture {
 		Usage *usageBody `json:"usage"`
 	}
 	var payload struct {
+		Type string `json:"type"`
 		carrier
 		Message  carrier `json:"message"`
 		Response carrier `json:"response"`
@@ -114,7 +117,7 @@ func extractUsageAndModel(body []byte) usageCapture {
 	}
 	var capture usageCapture
 	var fallbackModel string
-	for _, part := range []carrier{payload.carrier, payload.Message, payload.Response} {
+	for i, part := range [3]carrier{payload.carrier, payload.Message, payload.Response} {
 		if strings.TrimSpace(part.Model) != "" {
 			fallbackModel = part.Model
 		}
@@ -124,6 +127,9 @@ func extractUsageAndModel(body []byte) usageCapture {
 		if usage := part.Usage.tokens(); usage != (tokenUsage{}) {
 			capture.Usage.merge(usage)
 			capture.HasUsage = true
+			if (i == 0 && payload.Type != "message_start") || (i == 2 && payload.Type != "response.created" && payload.Type != "response.in_progress") {
+				capture.HasFinalUsage = true
+			}
 			if strings.TrimSpace(part.Model) != "" {
 				capture.Model = part.Model
 			}
@@ -155,69 +161,37 @@ func shouldCaptureUsage(route policy.Route, resp *http.Response) bool {
 }
 
 type streamUsageScanner struct {
-	line        []byte
+	dec         sse.Decoder
 	seen        usageCapture
-	discard     bool
 	trackOutput bool
 	outputEst   tokenEstimator
 	onCharged   func(tokenUsage)
 }
 
 func (s *streamUsageScanner) Feed(p []byte) {
-	for len(p) > 0 {
-		i := bytes.IndexByte(p, '\n')
-		if i < 0 {
-			s.appendLine(p)
-			return
-		}
-		s.appendLine(p[:i+1])
-		if !s.discard {
-			s.processLine(s.line)
-		}
-		if cap(s.line) > maxRetainedSSELineBytes {
-			s.line = nil
-		} else {
-			s.line = s.line[:0]
-		}
-		s.discard, p = false, p[i+1:]
+	if s.dec.MaxBytes == 0 {
+		s.dec.MaxBytes = maxSSELineBytes
 	}
+	s.dec.Feed(p, s.processEvent)
 }
 
 func (s *streamUsageScanner) Finish() usageCapture {
-	if len(s.line) > 0 && !s.discard {
-		s.processLine(s.line)
-	}
-	s.line, s.discard = nil, false
+	s.dec.Finish(s.processEvent)
 	return s.seen
 }
 
 func (s *streamUsageScanner) StreamedTokens() int64 { return s.outputEst.total() }
 
-func (s *streamUsageScanner) appendLine(p []byte) {
-	if s.discard {
-		return
-	}
-	if len(s.line)+len(p) > maxSSELineBytes {
-		s.line, s.discard = nil, true
-		return
-	}
-	s.line = append(s.line, p...)
-}
-
-func (s *streamUsageScanner) processLine(line []byte) {
-	data, ok := bytes.CutPrefix(bytes.TrimRight(line, "\r\n"), []byte("data:"))
-	if !ok {
-		return
-	}
+func (s *streamUsageScanner) processEvent(data []byte) bool {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-		return
+		return true
 	}
 	if s.trackOutput {
 		s.addStreamedDelta(data)
 	}
 	if !bytes.Contains(data, []byte(`"usage"`)) && !(s.trackOutput && !s.seen.HasUsage && bytes.Contains(data, []byte(`"model"`))) {
-		return
+		return true
 	}
 	capture := extractUsageAndModel(data)
 	// Counts only grow across a stream and Messages splits them over two events;
@@ -225,6 +199,9 @@ func (s *streamUsageScanner) processLine(line []byte) {
 	if capture.HasUsage {
 		s.seen.Usage.merge(capture.Usage)
 		s.seen.HasUsage = true
+		if capture.HasFinalUsage {
+			s.seen.HasFinalUsage = true
+		}
 		if strings.TrimSpace(capture.Model) != "" {
 			s.seen.Model = capture.Model
 		}
@@ -234,6 +211,7 @@ func (s *streamUsageScanner) processLine(line []byte) {
 	} else if !s.seen.HasUsage && strings.TrimSpace(capture.Model) != "" {
 		s.seen.Model = capture.Model
 	}
+	return true
 }
 
 func (s *streamUsageScanner) addStreamedDelta(data []byte) {
@@ -394,7 +372,10 @@ func hasJSONValue(raw json.RawMessage) bool {
 }
 
 type chatToolCall struct {
-	Function struct{ Name, Arguments string } `json:"function"`
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
 }
 
 func (e *tokenEstimator) addTexts(texts ...string) {
@@ -403,9 +384,25 @@ func (e *tokenEstimator) addTexts(texts ...string) {
 	}
 }
 
+func (e *tokenEstimator) addRawText(raw json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			e.addText(s)
+			return
+		}
+	}
+	e.addText(string(trimmed))
+}
+
 func (e *tokenEstimator) addToolCalls(calls []chatToolCall) {
 	for _, tc := range calls {
-		e.addTexts(tc.Function.Name, tc.Function.Arguments)
+		e.addText(tc.Function.Name)
+		e.addRawText(tc.Function.Arguments)
 	}
 }
 
@@ -471,17 +468,31 @@ func (e *tokenEstimator) addOpenAIItems(raw json.RawMessage, countTopString, cou
 	if trimmed[0] != '[' {
 		return
 	}
-	var items []struct {
-		Type, Role, Text, Name, Arguments, Input string
-		ReasoningContent                         string         `json:"reasoning_content"`
-		ToolCalls                                []chatToolCall `json:"tool_calls"`
-		Content, Output                          json.RawMessage
-		Summary                                  []struct{ Text string }
-	}
-	if json.Unmarshal(trimmed, &items) != nil {
+	var rawItems []json.RawMessage
+	if json.Unmarshal(trimmed, &rawItems) != nil {
 		return
 	}
-	for _, item := range items {
+	for _, rawItem := range rawItems {
+		rawItem = bytes.TrimSpace(rawItem)
+		if len(rawItem) == 0 {
+			continue
+		}
+		if rawItem[0] == '"' {
+			if countEachElement {
+				e.messages++
+			}
+			e.addRawText(rawItem)
+			continue
+		}
+		var item struct {
+			Type, Role, Name                                 string
+			Text, Arguments, Input, Content, Output, Summary json.RawMessage
+			ReasoningContent                                 json.RawMessage `json:"reasoning_content"`
+			ToolCalls                                        json.RawMessage `json:"tool_calls"`
+		}
+		if json.Unmarshal(rawItem, &item) != nil {
+			continue
+		}
 		if item.Type == "image_url" || item.Type == "input_image" {
 			e.images++
 			continue
@@ -489,12 +500,21 @@ func (e *tokenEstimator) addOpenAIItems(raw json.RawMessage, countTopString, cou
 		if countEachElement || item.Role != "" || item.Type == "message" {
 			e.messages++
 		}
-		e.addTexts(item.Text, item.Name, item.Arguments, item.Input, item.ReasoningContent)
-		e.addToolCalls(item.ToolCalls)
+		e.addText(item.Name)
+		for _, f := range [4]json.RawMessage{item.Text, item.Arguments, item.Input, item.ReasoningContent} {
+			e.addRawText(f)
+		}
+		var calls []chatToolCall
+		if len(item.ToolCalls) > 0 && json.Unmarshal(item.ToolCalls, &calls) == nil {
+			e.addToolCalls(calls)
+		}
 		e.addOpenAIItems(item.Content, false, false)
 		e.addOpenAIItems(item.Output, false, false)
-		for _, s := range item.Summary {
-			e.addText(s.Text)
+		var summary []struct{ Text json.RawMessage }
+		if len(item.Summary) > 0 && json.Unmarshal(item.Summary, &summary) == nil {
+			for _, s := range summary {
+				e.addRawText(s.Text)
+			}
 		}
 	}
 }

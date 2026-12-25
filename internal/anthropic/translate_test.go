@@ -1423,3 +1423,140 @@ func prepareAndTranslate(raw []byte) ([]byte, error) {
 	}
 	return TranslateRequest(body)
 }
+
+func TestTranslateStreamMultilineSSEAndNoBlankLineFallback(t *testing.T) {
+	stream := "" +
+		": keepalive\r\n" +
+		"data: {\r\n" +
+		"data:   \"choices\": [{\"delta\": {\"content\": \"hello \"}}]\r\n" +
+		"data: }\r\n" +
+		"\r\n" +
+		"data:{\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n" +
+		"data: [DONE]"
+
+	var out bytes.Buffer
+	usage, err := TranslateStream(strings.NewReader(stream), &out, "claude")
+	if err != nil {
+		t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+	}
+	events := parseSSEEvents(t, out.String())
+	assertStrictSequentialBlocks(t, events)
+	if got := textByIndex(t, events)[0]; got != "hello world" {
+		t.Fatalf("text = %q, want %q", got, "hello world")
+	}
+	if !usage.HasUsage || usage.PromptTokens != 12 || usage.CompletionTokens != 5 {
+		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+func TestTranslateResponseRejectsErrorBodyAndEmptyChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantSub string
+	}{
+		{"object error", `{"error":{"message":"backend OOM"}}`, "backend OOM"},
+		{"string error", `{"error":"model unloaded"}`, "model unloaded"},
+		{"error without message", `{"error":{"code":500}}`, "error"},
+		{"empty choices", `{"id":"c1","choices":[]}`, "choices"},
+		{"missing choices", `{"id":"c1"}`, "choices"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := TranslateResponse([]byte(tc.body), "claude")
+			var ae *Error
+			if !errors.As(err, &ae) || ae.HTTPStatus() != 502 || ae.Type != "api_error" || !strings.Contains(ae.Error(), tc.wantSub) {
+				t.Fatalf("err = %T %v, want 502 api_error mentioning %q", err, err, tc.wantSub)
+			}
+		})
+	}
+	for _, okBody := range []string{
+		`{"error":null,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`,
+		`{"error":false,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`,
+	} {
+		if _, _, err := TranslateResponse([]byte(okBody), "claude"); err != nil {
+			t.Fatalf("TranslateResponse(%s) error = %v", okBody, err)
+		}
+	}
+}
+
+func TestTranslateStreamHoldsTextAndThinkingDuringOpenToolCall(t *testing.T) {
+	t.Run("text and thinking between tool argument chunks stay intact after tool completes", func(t *testing.T) {
+		input := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write","arguments":"{\"path\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"content":"saving "}}]}`,
+			`data: {"choices":[{"delta":{"content":"file"}}]}`,
+			`data: {"choices":[{"delta":{"reasoning_content":"double check path"}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		var out bytes.Buffer
+		if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+			t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		assertEventIndexes(t, events, "content_block_start", []int{0, 1, 2})
+		assertEventIndexes(t, events, "content_block_stop", []int{0, 1, 2})
+		if got := partialJSONByIndex(t, events)[0]; got != `{"path":"a.go"}` {
+			t.Fatalf("tool arguments = %q, want %q", got, `{"path":"a.go"}`)
+		}
+		if got := textByIndex(t, events)[1]; got != "saving file" {
+			t.Fatalf("held text = %q, want %q", got, "saving file")
+		}
+		var thinking string
+		for _, ev := range events {
+			if ev.name == "content_block_delta" && eventIndex(t, ev) == 2 {
+				thinking += ev.data["delta"].(map[string]any)["thinking"].(string)
+			}
+		}
+		if thinking != "double check path" {
+			t.Fatalf("held thinking = %q, want %q", thinking, "double check path")
+		}
+	})
+
+	t.Run("interleaved text during parallel held tool calls", func(t *testing.T) {
+		input := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"first","arguments":"{\"a\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"second","arguments":"{\"b\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"content":"between calls"}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		var out bytes.Buffer
+		if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+			t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		partials := partialJSONByIndex(t, events)
+		if partials[0] != `{"a":1}` || partials[1] != `{"b":2}` {
+			t.Fatalf("partials = %#v, want complete args for both calls", partials)
+		}
+		if got := textByIndex(t, events)[2]; got != "between calls" {
+			t.Fatalf("text[2] = %q, want %q", got, "between calls")
+		}
+	})
+
+	t.Run("held content buffer is bounded", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"f","arguments":"{"}}]}}]}` + "\n\n")
+		pad := strings.Repeat("x", 512*1024)
+		for range 18 {
+			fmt.Fprintf(&b, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", pad)
+		}
+		b.WriteString("data: [DONE]\n\n")
+		var out bytes.Buffer
+		_, err := TranslateStream(strings.NewReader(b.String()), &out, "claude")
+		if !errors.Is(err, errHeldContentLimit) {
+			t.Fatalf("err = %v, want errHeldContentLimit", err)
+		}
+		events := parseSSEEvents(t, out.String())
+		if hasEvent(events, "message_stop") || !hasEvent(events, "error") {
+			t.Fatalf("expected error event and no message_stop:\n%s", out.String())
+		}
+	})
+}

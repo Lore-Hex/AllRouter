@@ -1,7 +1,7 @@
 package responses
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/policy"
+	"github.com/Lore-Hex/AllRouter/internal/sse"
 )
 
 const (
@@ -93,45 +94,43 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string, state *State
 		toolByIndex: map[int]*streamToolCall{},
 	}
 
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
-
-	for scanner.Scan() {
-		raw, ok := strings.CutPrefix(strings.TrimRight(scanner.Text(), "\r"), "data:")
-		payload := strings.TrimSpace(raw)
-		if !ok || payload == "" {
-			continue
+	var streamErr error
+	if err := (&sse.Decoder{MaxBytes: maxSSELineBytes}).Read(r, func(data []byte) bool {
+		payload := bytes.TrimSpace(data)
+		if len(payload) == 0 {
+			return true
 		}
-		if payload == "[DONE]" {
+		if bytes.Equal(payload, []byte("[DONE]")) {
 			sw.sawEnd = true
-			break
+			return false
 		}
-
 		var chunk chatPayload
-		if err := decodeUseNumber([]byte(payload), &chunk); err != nil {
-			continue // Skip malformed chunks rather than aborting the stream.
+		if decodeUseNumber(payload, &chunk) != nil {
+			return true // Skip malformed chunks rather than aborting the stream.
 		}
-		if code, msg, hasErr := chunkErrorMessage(chunk.Error); hasErr {
-			return sw.failWithCode(code, msg)
+		if code, msg, hasErr := upstreamErrorMessage(chunk.Error, "upstream stream error"); hasErr {
+			streamErr = sw.failWithCode(code, msg)
+			return false
 		}
 		if len(chunk.Choices) == 0 && chunk.Usage == nil && chunk.ID == "" {
-			continue
+			return true
 		}
 		if chunk.Created > 0 && !sw.started {
 			sw.createdAt = chunk.Created
 		}
 		sw.ensureStarted()
 		if err := sw.processChunk(chunk); err != nil {
-			return sw.fail(err.Error())
+			streamErr = sw.fail(err.Error())
+		} else {
+			streamErr = sw.err
 		}
-		if sw.err != nil {
-			return sw.err
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
+		return streamErr == nil
+	}); err != nil {
 		_ = sw.fail(fmt.Sprintf("upstream stream read failed: %v", err))
 		return err
+	}
+	if streamErr != nil {
+		return streamErr
 	}
 	if !sw.sawEnd {
 		return sw.fail("upstream stream ended before completion")
@@ -144,7 +143,7 @@ func (s *streamWriter) fail(msg string) error {
 }
 
 func (s *streamWriter) failWithCode(code, msg string) error {
-	s.emitResponse("response.failed", responseParams{status: "failed", output: s.output, errCode: code, errMsg: msg})
+	s.emitResponse("response.failed", responseParams{status: "failed", output: s.finishedOutput(), errCode: code, errMsg: msg})
 	return errors.New(msg)
 }
 
@@ -196,8 +195,21 @@ func (s *streamWriter) emitItemEvent(event, itemID string, outputIndex int, fiel
 }
 
 func (s *streamWriter) finishOutputItem(index int, item map[string]any) {
-	s.output = append(s.output, item)
+	if index >= len(s.output) {
+		s.output = append(s.output, make([]any, index+1-len(s.output))...)
+	}
+	s.output[index] = item
 	s.emit("response.output_item.done", map[string]any{"output_index": index, "item": item})
+}
+
+func (s *streamWriter) finishedOutput() []any {
+	out := make([]any, 0, len(s.output))
+	for _, item := range s.output {
+		if item != nil {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func (s *streamWriter) emitResponse(event string, p responseParams) {
@@ -392,23 +404,24 @@ func (s *streamWriter) finish() error {
 		s.openText(kindMessage)
 		s.closeText(kindMessage, status)
 	}
-	s.emitResponse("response."+status, responseParams{status: status, output: s.output, usage: s.usage, incompleteReason: incompleteReason})
+	s.emitResponse("response."+status, responseParams{status: status, output: s.finishedOutput(), usage: s.usage, incompleteReason: incompleteReason})
 	return s.err
 }
 
-func chunkErrorMessage(raw json.RawMessage) (code, msg string, hasErr bool) {
-	if decodeArgumentsRaw(raw) == "" {
+func upstreamErrorMessage(raw json.RawMessage, fallback string) (code, msg string, hasErr bool) {
+	if s := decodeArgumentsRaw(raw); s == "" || s == "false" {
 		return "", "", false
 	}
 	if policy.MentionsContextOverflow(string(raw)) {
 		code = "context_length_exceeded"
 	}
+	if s, ok := rawJSONString(raw); ok {
+		s = strings.TrimSpace(s)
+		return code, s, s != ""
+	}
 	var obj struct{ Message string }
-	if json.Unmarshal(raw, &obj) == nil && obj.Message != "" {
-		return code, obj.Message, true
+	if json.Unmarshal(raw, &obj) == nil && strings.TrimSpace(obj.Message) != "" {
+		return code, strings.TrimSpace(obj.Message), true
 	}
-	if s, ok := rawJSONString(raw); ok && s != "" {
-		return code, s, true
-	}
-	return code, "upstream stream error", true
+	return code, fallback, true
 }

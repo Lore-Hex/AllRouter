@@ -1338,3 +1338,155 @@ func TestNativeStateCheck(t *testing.T) {
 		t.Fatalf("missing conversation: got %T %v, want 400 mentioning conversation", err, err)
 	}
 }
+
+func TestTranslateStreamMultilineSSEAndNoBlankLineFallback(t *testing.T) {
+	// Multi-line JSON event across several data: lines with CRLF, followed by
+	// two complete JSON events with no blank line between them.
+	stream := "" +
+		": keepalive\r\n" +
+		"data: {\r\n" +
+		"data:   \"id\": \"c1\",\r\n" +
+		"data:   \"choices\": [{\"delta\": {\"content\": \"hello \"}}]\r\n" +
+		"data: }\r\n" +
+		"\r\n" +
+		"data:{\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n" +
+		"data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n" +
+		"data: [DONE]"
+
+	var buf bytes.Buffer
+	if err := TranslateStream(strings.NewReader(stream), &buf, "m", nil); err != nil {
+		t.Fatalf("TranslateStream: %v", err)
+	}
+	events := parseResponsesSSE(t, buf.String())
+	assertSequenceNumbers(t, events)
+	out := finalStreamOutput(t, events)
+	if len(out) != 1 {
+		t.Fatalf("len(output) = %d, want 1: %#v", len(out), out)
+	}
+	text := out[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]
+	if text != "hello world" {
+		t.Fatalf("text = %q, want %q", text, "hello world")
+	}
+	usage := events[len(events)-1].Data["response"].(map[string]any)["usage"].(map[string]any)
+	if usage["input_tokens"] != json.Number("10") || usage["output_tokens"] != json.Number("4") {
+		t.Fatalf("usage = %#v", usage)
+	}
+}
+
+func TestTranslateResponseRejectsErrorBodyAndEmptyChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantSub string
+	}{
+		{"object error", `{"error":{"message":"backend OOM"}}`, "backend OOM"},
+		{"string error", `{"error":"model unloaded"}`, "model unloaded"},
+		{"error without message", `{"error":{"code":500}}`, "error"},
+		{"empty choices", `{"id":"c1","choices":[]}`, "choices"},
+		{"missing choices", `{"id":"c1"}`, "choices"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := TranslateResponse([]byte(tc.body), "m", nil)
+			var re *Error
+			if !errors.As(err, &re) || re.HTTPStatus() != 502 || !strings.Contains(re.Error(), tc.wantSub) {
+				t.Fatalf("err = %T %v, want 502 mentioning %q", err, err, tc.wantSub)
+			}
+		})
+	}
+	// Explicit null or false error with choices still succeeds.
+	for _, okBody := range []string{
+		`{"error":null,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`,
+		`{"error":false,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`,
+	} {
+		if _, err := TranslateResponse([]byte(okBody), "m", nil); err != nil {
+			t.Fatalf("TranslateResponse(%s) error = %v", okBody, err)
+		}
+	}
+}
+
+func TestTranslateStreamCompletedOutputOrderedByOutputIndex(t *testing.T) {
+	// Tool call (output_index 0) opens first, then text (output_index 1) opens
+	// and finishes before tool 0 when tool 1 (output_index 2) opens.
+	events := runStream(t, []string{
+		`data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"first","arguments":"{\"a\":"}}]}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{"content":"middle text"}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","function":{"name":"second","arguments":"{\"b\":2}"}}]}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "m", nil)
+
+	// Confirm output_index 1 really finished before output_index 0.
+	var doneIndexes []int
+	for _, ev := range events {
+		if ev.Event == "response.output_item.done" {
+			doneIndexes = append(doneIndexes, mustJSONInt(ev.Data["output_index"]))
+		}
+	}
+	if !reflect.DeepEqual(doneIndexes, []int{1, 0, 2}) {
+		t.Fatalf("output_item.done order = %v, want [1 0 2]", doneIndexes)
+	}
+
+	out := finalStreamOutput(t, events)
+	if len(out) != 3 {
+		t.Fatalf("len(output) = %d, want 3: %#v", len(out), out)
+	}
+	gotTypes := []string{
+		out[0].(map[string]any)["type"].(string),
+		out[1].(map[string]any)["type"].(string),
+		out[2].(map[string]any)["type"].(string),
+	}
+	if !reflect.DeepEqual(gotTypes, []string{"function_call", "message", "function_call"}) {
+		t.Fatalf("response.completed output types = %v, want [function_call message function_call]", gotTypes)
+	}
+	if out[0].(map[string]any)["name"] != "first" || out[2].(map[string]any)["name"] != "second" {
+		t.Fatalf("output items = %#v", out)
+	}
+
+	// Failing while an earlier item is still open must not emit null holes.
+	var failBuf bytes.Buffer
+	failStream := strings.Join([]string{
+		`data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"first","arguments":"{\"a\":"}}]}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{"content":"done text"}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{"reasoning_content":"closes text"}}]}`,
+		`data: {"error":{"message":"boom"}}`,
+	}, "\n\n") + "\n\n"
+	if err := TranslateStream(strings.NewReader(failStream), &failBuf, "m", nil); err == nil {
+		t.Fatal("expected stream error")
+	}
+	failEvents := parseResponsesSSE(t, failBuf.String())
+	failOut := failEvents[len(failEvents)-1].Data["response"].(map[string]any)["output"].([]any)
+	if len(failOut) != 1 || failOut[0] == nil || failOut[0].(map[string]any)["type"] != "message" {
+		t.Fatalf("response.failed output = %#v, want [message] with no nil holes", failOut)
+	}
+}
+
+func TestPromptRefRejectedLikeStateRefs(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"m","input":"hi","prompt":{"id":"pmpt_123"}}`,
+		`{"model":"m","prompt":{"id":"pmpt_123","version":"2"}}`,
+	} {
+		_, _, err := TranslateRequest([]byte(body))
+		var re *Error
+		if !errors.As(err, &re) || re.HTTPStatus() != 400 || !strings.Contains(re.Error(), "prompt") {
+			t.Fatalf("TranslateRequest(%s): err = %T %v, want 400 mentioning prompt", body, err, err)
+		}
+	}
+
+	// Null or empty prompt object is not treated as a saved prompt reference.
+	if _, _, err := TranslateRequest([]byte(`{"model":"m","input":"hi","prompt":null}`)); err != nil {
+		t.Fatalf("prompt:null error = %v", err)
+	}
+
+	check := NativeStateCheck([]byte(`{"model":"q","prompt":{"id":"pmpt_1"},"input":"hi"}`))
+	if check == nil {
+		t.Fatal("expected NativeStateCheck for prompt")
+	}
+	if err := check([]byte(`{"id":"resp_2","prompt":{"id":"pmpt_1"}}`)); err != nil {
+		t.Fatalf("echoed prompt failed: %v", err)
+	}
+	err := check([]byte(`{"id":"resp_2","output":[]}`))
+	var re *Error
+	if !errors.As(err, &re) || re.HTTPStatus() != 400 || !strings.Contains(re.Error(), "prompt") {
+		t.Fatalf("missing echoed prompt: err = %T %v, want 400 mentioning prompt", err, err)
+	}
+}

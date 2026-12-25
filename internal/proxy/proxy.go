@@ -994,7 +994,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			out.capture = meta.serverUsage()
 		}
 		cutOff := readErr != nil || writeErr != nil || r.Context().Err() != nil
-		if (cutOff || !out.capture.HasUsage) && scanner != nil && scanner.trackOutput && (liveRecorder == nil || !liveRecorder.recordedExact) {
+		if (cutOff || !out.capture.HasFinalUsage) && scanner != nil && scanner.trackOutput && (liveRecorder == nil || !liveRecorder.recordedExact) {
 			var estPrompt int64
 			if out.capture.Usage.PromptTokens == 0 {
 				estPrompt = estimateRequestTokens(endpoint, meta.cloudBody)
