@@ -1,26 +1,44 @@
 package proxy
 
 import (
-	"errors"
 	"io"
 
 	"github.com/Lore-Hex/AllRouter/internal/anthropic"
+	"github.com/Lore-Hex/AllRouter/internal/responses"
 )
 
 var messagesTranslation = translation{
-	request: anthropic.TranslateRequest,
-	response: func(body []byte, visibleModel string) ([]byte, error) {
-		converted, _, err := anthropic.TranslateResponse(body, visibleModel)
-		return converted, err
-	},
-	stream: func(r io.Reader, w io.Writer, visibleModel string) error {
-		_, err := anthropic.TranslateStream(r, w, visibleModel)
-		return err
+	request: func(body []byte) ([]byte, reply, error) {
+		chat, err := anthropic.TranslateRequest(body)
+		if err != nil {
+			return nil, reply{}, err
+		}
+		return chat, reply{
+			response: func(body []byte, visibleModel string) ([]byte, error) {
+				converted, _, err := anthropic.TranslateResponse(body, visibleModel)
+				return converted, err
+			},
+			stream: func(r io.Reader, w io.Writer, visibleModel string) error {
+				_, err := anthropic.TranslateStream(r, w, visibleModel)
+				return err
+			},
+		}, nil
 	},
 }
 
 var responsesTranslation = translation{
-	request:  func([]byte) ([]byte, error) { return nil, errors.New("not implemented") },
-	response: func([]byte, string) ([]byte, error) { return nil, errors.New("not implemented") },
-	stream:   func(io.Reader, io.Writer, string) error { return errors.New("not implemented") },
+	request: func(body []byte) ([]byte, reply, error) {
+		chat, state, err := responses.TranslateRequest(body)
+		if err != nil {
+			return nil, reply{}, err
+		}
+		return chat, reply{
+			response: func(body []byte, visibleModel string) ([]byte, error) {
+				return responses.TranslateResponse(body, visibleModel, state)
+			},
+			stream: func(r io.Reader, w io.Writer, visibleModel string) error {
+				return responses.TranslateStream(r, w, visibleModel, state)
+			},
+		}, nil
+	},
 }

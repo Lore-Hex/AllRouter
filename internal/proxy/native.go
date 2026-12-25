@@ -17,16 +17,22 @@ import (
 // that is upgraded while the proxy runs is noticed.
 const nativeRecheck = 10 * time.Minute
 
-// translation lets a server that only has chat completions answer another API.
-type translation struct {
-	// request converts a request body to chat completions.
-	request func(body []byte) ([]byte, error)
+// reply converts one chat-completions answer back to the client's API,
+// closing over any per-request state captured when translating the request.
+type reply struct {
 	// response converts a successful JSON response.
 	response func(body []byte, visibleModel string) ([]byte, error)
 	// stream converts a successful event stream. It must write nothing until
 	// the server has sent something, and must report a broken stream to the
 	// client in the client's own format.
 	stream func(r io.Reader, w io.Writer, visibleModel string) error
+}
+
+// translation lets a server that only has chat completions answer another API.
+type translation struct {
+	// request converts a request body to chat completions and returns the
+	// reply translators for that request.
+	request func(body []byte) ([]byte, reply, error)
 }
 
 // nativeFirst asks a local server in the API the client speaks, because the
@@ -73,7 +79,7 @@ func nativeFirst(family endpointFamily, path string, t translation, decision pol
 }
 
 func translated(ctx context.Context, backend *localBackend, t translation, body []byte, header http.Header, decision policy.Decision) (*http.Response, error) {
-	chat, err := t.request(body)
+	chat, rep, err := t.request(body)
 	if err != nil {
 		return errorResponse(err), nil
 	}
@@ -83,7 +89,7 @@ func translated(ctx context.Context, backend *localBackend, t translation, body 
 	}
 	if isEventStream(resp.Header) {
 		return translateStream(resp, func(r io.Reader, w io.Writer) error {
-			return t.stream(r, w, decision.View.Model)
+			return rep.stream(r, w, decision.View.Model)
 		}), nil
 	}
 	defer resp.Body.Close()
@@ -91,7 +97,7 @@ func translated(ctx context.Context, backend *localBackend, t translation, body 
 	if err != nil {
 		return nil, err
 	}
-	converted, err := t.response(raw, decision.View.Model)
+	converted, err := rep.response(raw, decision.View.Model)
 	if err != nil {
 		return errorResponse(err), nil
 	}

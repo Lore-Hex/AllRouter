@@ -2513,14 +2513,14 @@ func TestStatsEndpointRouteCounters(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatalf("stats JSON: %v\n%s", err, body)
 	}
-	if payload.Routes["local"] != 2 || payload.Routes["trustedrouter"] != 2 {
-		t.Fatalf("routes = %#v, want local=2 trustedrouter=2", payload.Routes)
+	if payload.Routes["local"] != 3 || payload.Routes["trustedrouter"] != 1 {
+		t.Fatalf("routes = %#v, want local=3 trustedrouter=1", payload.Routes)
 	}
 	want := map[string]map[string]int64{
 		"chat_completions": {"local": 1, "trustedrouter": 0},
 		"embeddings":       {"local": 1, "trustedrouter": 0},
 		"messages":         {"local": 0, "trustedrouter": 1},
-		"responses":        {"local": 0, "trustedrouter": 1},
+		"responses":        {"local": 1, "trustedrouter": 0},
 	}
 	for endpoint, routes := range want {
 		for route, count := range routes {
