@@ -1580,6 +1580,9 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c3","function":{"name":"fourth","arguments":"{}"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"name":"fifth","arguments":""}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":2,"id":"c5","function":{"name":"sixth","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":3,"function":{"name":"seventh","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"c7","function":{"name":"","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"c7","function":{"name":"eighth","arguments":"{}"}}]}}]}`,
 		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 		`data: [DONE]`,
 	}, "m", nil)
@@ -1588,7 +1591,7 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		call := item.(map[string]any)
 		got = append(got, fmt.Sprint(call["name"], call["arguments"]))
 	}
-	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}"}; !slices.Equal(got, want) {
+	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}"}; !slices.Equal(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }

@@ -100,10 +100,13 @@ type streamToolCall struct {
 // tool call (as older Ollama builds do when sending every parallel call at
 // index 0) rather than continuing c.
 func (c *streamToolCall) isNewCall(deltaID, deltaName string) bool {
+	if deltaName != "" && c.name != "" && deltaName != c.name {
+		return true
+	}
 	if deltaID != "" && c.id != "" {
 		return deltaID != c.id
 	}
-	return deltaName != "" && (c.json.complete() || c.name != "" && c.name != deltaName)
+	return deltaName != "" && c.json.complete()
 }
 
 type heldContent struct {
@@ -332,7 +335,7 @@ func (s *streamTranslator) closeBlock() error {
 func (s *streamTranslator) writeContentDelta(kind, text string) error {
 	// Keep text and thinking back while a tool call is still receiving arguments
 	// so the tool block is not closed early and the rest of its arguments dropped.
-	if s.openKind == "tool_use" && (!s.activeTool.json.complete() || len(s.heldTools) > 0) {
+	if len(s.heldTools) > 0 || s.openKind == "tool_use" && !s.activeTool.json.complete() {
 		if s.bufferedContentBytes+len(text) > maxToolArgsBytes {
 			return errHeldContentLimit
 		}
@@ -412,7 +415,7 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 	if call == nil {
 		call = &streamToolCall{id: deltaID, name: deltaName}
 		s.toolsByIndex[delta.Index] = call
-		if s.openKind == "tool_use" {
+		if s.openKind == "tool_use" || len(s.heldTools) > 0 {
 			// Hold concurrent tool calls so blocks emit strictly one at a time.
 			if len(s.heldTools) >= maxHeldToolCalls {
 				return errToolArgsLimit

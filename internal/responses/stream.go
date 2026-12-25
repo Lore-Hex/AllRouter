@@ -291,9 +291,9 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 		if tc, ok := s.toolByIndex[*td.Index]; ok {
 			// Some servers (older Ollama among them) send every parallel call with index 0.
 			differentID := td.ID != "" && tc.upstreamID != "" && td.ID != tc.upstreamID
-			anotherName := (td.ID == "" || tc.upstreamID == "") && td.Function.Name != "" &&
-				(tc.rawName != "" && tc.rawName != td.Function.Name || json.Valid([]byte(tc.rawArgs.String())))
-			if !differentID && !anotherName {
+			anotherName := td.Function.Name != "" && tc.rawName != "" && td.Function.Name != tc.rawName
+			newAfterComplete := (td.ID == "" || tc.upstreamID == "") && td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
+			if !differentID && !anotherName && !newAfterComplete {
 				return tc, nil
 			}
 		}

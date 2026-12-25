@@ -832,6 +832,9 @@ func (s *Server) now() time.Time {
 // does not exist. "The Responses API is not available for model x" says no such thing.
 var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has|have|could|can|currently)\W+)*(?:not|cannot)\s+(?:been\s+|be\s+|currently\s+)?(?:found|exist|loaded|available)\b`)
 
+// namesAPI finds what is really missing in "the Messages API for model x is not available".
+var namesAPI = regexp.MustCompile(`\b(?:api|endpoint)\b`)
+
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	var payload struct {
 		Error struct {
@@ -862,15 +865,16 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 		}
 	}
 	for _, name := range append(modelCandidates(strings.ToLower(model)), "model") {
-		for rest := text; name != ""; {
-			_, after, ok := strings.Cut(rest, name)
-			if !ok {
+		for end := 0; name != ""; {
+			i := strings.Index(text[end:], name)
+			if i < 0 {
 				break
 			}
-			if missingAfter.MatchString(after) {
+			start := end + i
+			end = start + len(name)
+			if missingAfter.MatchString(text[end:]) && !namesAPI.MatchString(text[:start]) {
 				return true
 			}
-			rest = after
 		}
 	}
 	return false
@@ -1863,7 +1867,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		if payload.Part != nil && !hasText(*payload.Part) {
 			return sseIgnore, eventType, data
 		}
-	case "":
+	case "", "message", "usage":
 		if payload.Choices == nil && len(payload.Usage) > 0 {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
@@ -2293,13 +2297,12 @@ func (s *Server) cachedModelList(ctx context.Context, cache *modelsCache, fetch 
 		cache.fetching = nil
 		close(wait)
 		if err != nil {
-			failed := ctx.Err() == nil // and not just given up by the caller
-			if failed {
+			if ctx.Err() == nil {
 				cache.failedUntil = s.now().Add(time.Minute)
 				cache.lastErr = err
 			}
 			cache.mu.Unlock()
-			if failed && s.stats != nil {
+			if s.stats != nil && !errors.Is(ctx.Err(), context.Canceled) { // cancelled: no longer needed
 				s.stats.catalogErrors.Add(1)
 			}
 			if hasStale {

@@ -574,23 +574,27 @@ func defaultConfigFile(lookupEnv func(string) (string, bool)) string {
 }
 
 // DisplayURL returns raw without any user or password so addresses shown in
-// logs, the start banner, /stats, and -help never expose credentials. It works
-// on the text, because a password can make an address impossible to parse.
+// logs, the start banner, /stats, and -help never expose credentials.
 func DisplayURL(raw string) string {
 	raw = strings.TrimSpace(raw)
+	candidate, hasScheme := raw, strings.Contains(raw, "://")
+	if !hasScheme {
+		candidate = "http://" + raw
+	}
+	if parsed, err := url.Parse(candidate); err == nil && parsed.Host != "" {
+		parsed.User = nil
+		if hasScheme {
+			return parsed.String()
+		}
+		return strings.TrimPrefix(parsed.String(), "http://")
+	}
+	// Not a usable address, so a password may hold any character: keep only
+	// what follows the last @.
 	at := strings.LastIndexByte(raw, '@')
-	if at < 0 {
-		return raw
+	if scheme, _, ok := strings.Cut(raw, "://"); ok && at >= 0 && (scheme == "http" || scheme == "https") {
+		return scheme + "://" + raw[at+1:]
 	}
-	start := 0
-	if i := strings.Index(raw, "://"); i >= 0 && !strings.ContainsAny(raw[:i], ":/@") {
-		start = i + len("://")
-	}
-	user := raw[start:at]
-	if strings.ContainsAny(user, "/?#") && !strings.Contains(user, ":") {
-		return raw // the @ is part of the path, and nothing here can be a password
-	}
-	return raw[:start] + raw[at+1:]
+	return raw[at+1:]
 }
 
 func applyPreset(cfg *Config) {

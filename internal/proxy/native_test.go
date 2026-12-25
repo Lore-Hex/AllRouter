@@ -1183,6 +1183,8 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 				"The Responses API is not available for model qwen",
 				"For model qwen, the Responses API is not available",
 				"model: qwen does not support the Responses API",
+				"The Responses API for model qwen is currently not available.",
+				"The endpoint for qwen does not exist",
 				`","type":"not_found_error","message":"The Responses API is not available for model qwen`,
 			} {
 				t.Run(http.StatusText(status)+" "+message, func(t *testing.T) {
@@ -1276,6 +1278,9 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 	for data, want := range map[string]sseVerdict{
 		`{"usage":{"prompt_tokens":1}}`:                                                                                   sseIgnore,
 		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
+		`{"type":"usage","usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
+		`{"type":"message","usage":{"prompt_tokens":1}}`:                                                                  sseIgnore,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`:                         sseContent,
 		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                                      sseIgnore,
 		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}`:                                   sseIgnore,
 		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"status":"in_progress"}}`:           sseIgnore,

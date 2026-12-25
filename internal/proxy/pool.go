@@ -72,7 +72,8 @@ type localPool struct {
 	backends []*localBackend
 	// next is the round-robin cursor used to break ties among equal servers.
 	next int
-	// changed is closed and replaced whenever a slot frees up, waking waiters.
+	// changed is closed and replaced whenever a slot frees up or a server
+	// answers again, waking waiters.
 	changed chan struct{}
 	now     func() time.Time
 }
@@ -114,12 +115,13 @@ func (p *localPool) acquire(ctx context.Context, model string, wait time.Duratio
 			return nil, localSlotCanceled
 		}
 		p.mu.Lock()
-		backend, result := p.pickLocked(model, skip, ignoreBreaker)
+		now := p.now()
+		backend, result := p.pickLocked(now, model, skip, ignoreBreaker)
 		if backend != nil {
 			backend.inFlight++
 		}
 		changed := p.changed
-		reopened := p.reopenedLocked(skip)
+		reopened := p.reopenedLocked(now, skip)
 		p.mu.Unlock()
 		if backend != nil || result == localSlotDown || result == localSlotNoModel || wait <= 0 {
 			return backend, result
@@ -136,10 +138,10 @@ func (p *localPool) acquire(ctx context.Context, model string, wait time.Duratio
 }
 
 // reopenedLocked fires when the next resting server may be tried again.
-func (p *localPool) reopenedLocked(skip map[*localBackend]bool) <-chan time.Time {
+func (p *localPool) reopenedLocked(now time.Time, skip map[*localBackend]bool) <-chan time.Time {
 	var soonest time.Duration
 	for _, backend := range p.backends {
-		if wait := backend.openUntil.Sub(p.now()); wait > 0 && !skip[backend] && (soonest == 0 || wait < soonest) {
+		if wait := backend.openUntil.Sub(now); wait > 0 && !skip[backend] && (soonest == 0 || wait < soonest) {
 			soonest = wait
 		}
 	}
@@ -176,12 +178,11 @@ func (p *localPool) rankLocked(backend *localBackend, model string, now time.Tim
 	return rank
 }
 
-func (p *localPool) pickLocked(model string, skip map[*localBackend]bool, ignoreBreaker bool) (*localBackend, localSlotResult) {
+func (p *localPool) pickLocked(now time.Time, model string, skip map[*localBackend]bool, ignoreBreaker bool) (*localBackend, localSlotResult) {
 	n := len(p.backends)
 	if n == 0 {
 		return nil, localSlotDown
 	}
-	now := p.now()
 	start := p.next % n
 	bestSeen, bestRank := rankExcluded, rankExcluded
 	var best *localBackend
@@ -253,9 +254,14 @@ func (p *localPool) seedModels(modelsByURL map[string][]string) {
 func (p *localPool) release(backend *localBackend) {
 	p.mu.Lock()
 	backend.inFlight--
+	p.wakeLocked()
+	p.mu.Unlock()
+}
+
+// wakeLocked lets every waiting request look at the servers again.
+func (p *localPool) wakeLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
-	p.mu.Unlock()
 }
 
 // connected closes the breaker after any response, even an error status: the
@@ -265,6 +271,9 @@ func (p *localPool) connected(backend *localBackend) {
 	recovered := backend.failures > 0
 	backend.failures = 0
 	backend.openUntil = time.Time{}
+	if recovered {
+		p.wakeLocked()
+	}
 	p.mu.Unlock()
 	if recovered {
 		logf("local: %s is reachable again", config.DisplayURL(backend.upstream.BaseURL()))

@@ -1697,3 +1697,67 @@ data: [DONE]
 		t.Fatalf("tool calls = %d, want four:\n%s", got, out.String())
 	}
 }
+
+func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		deltas []string
+		want   []string
+	}{
+		"id alone between two names": {[]string{
+			`{"index":0,"function":{"name":"first","arguments":""}}`,
+			`{"index":0,"id":"c1","function":{"name":"","arguments":""}}`,
+			`{"index":0,"id":"c1","function":{"name":"second","arguments":"{\"x\":1}"}}`,
+		}, []string{"first", `second{"x":1}`}},
+		"replaced call with another one waiting": {[]string{
+			`{"index":0,"function":{"name":"first","arguments":""}}`,
+			`{"index":1,"id":"cx","function":{"name":"middle","arguments":"{}"}}`,
+			`{"index":0,"id":"c1","function":{"name":"second","arguments":"{\"x\":"}}`,
+			`text`,
+			`{"index":0,"function":{"arguments":"1}"}}`,
+		}, []string{"first", "middle{}", `second{"x":1}`, "text"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var in, out strings.Builder
+			for _, delta := range tc.deltas {
+				if delta == "text" {
+					in.WriteString(`data: {"choices":[{"delta":{"content":"text"}}]}` + "\n\n")
+				} else {
+					in.WriteString(`data: {"choices":[{"delta":{"tool_calls":[` + delta + `]}}]}` + "\n\n")
+				}
+			}
+			in.WriteString(`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n")
+			if _, err := TranslateStream(strings.NewReader(in.String()), &out, "m"); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for line := range strings.Lines(out.String()) {
+				var event struct {
+					Type  string `json:"type"`
+					Block struct {
+						Name string `json:"name"`
+					} `json:"content_block"`
+					Delta struct {
+						Args string `json:"partial_json"`
+						Text string `json:"text"`
+					} `json:"delta"`
+				}
+				data, ok := strings.CutPrefix(line, "data: ")
+				if !ok || json.Unmarshal([]byte(data), &event) != nil {
+					continue
+				}
+				switch event.Type {
+				case "content_block_start":
+					got = append(got, event.Block.Name)
+				case "content_block_delta":
+					got[len(got)-1] += event.Delta.Args + event.Delta.Text
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("blocks = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

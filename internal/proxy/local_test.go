@@ -2865,6 +2865,41 @@ func TestLocalAnswerIsNotLostWhileTheCloudModelListLoads(t *testing.T) {
 	})
 }
 
+func TestWaitingRequestNoticesAServerThatAnswersAgain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newSlowLocalProxy(t, silentTransport, silentTransport)
+		pool := withPool(t, p, 1, silentTransport, silentTransport)
+		pool.setModels(0, "q")
+		pool.setModels(1, "q")
+		busy, resting := pool.backends[0], pool.backends[1]
+		busy.inFlight = 1
+		pool.connectFailed(resting)
+		time.AfterFunc(50*time.Millisecond, func() { pool.connected(resting) })
+
+		start := time.Now()
+		got, _ := pool.acquire(t.Context(), "q", time.Hour, nil, false)
+		if took := time.Since(start); got != resting || took != 50*time.Millisecond {
+			t.Fatalf("got the recovered server = %v after %s, want it after 50ms", got == resting, took)
+		}
+	})
+}
+
+func TestModelListTimeoutIsCounted(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newSlowLocalProxy(t, silentTransport, silentTransport)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if _, err := p.cachedTrustedRouterModels(ctx); err == nil {
+			t.Fatal("no error")
+		}
+		if got := p.stats.catalogErrors.Value(); got != 1 {
+			t.Fatalf("catalog_errors = %d, want 1", got)
+		}
+	})
+}
+
 func TestWaitingRequestTakesAServerThatMayBeTriedAgain(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
