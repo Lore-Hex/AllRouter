@@ -1,123 +1,109 @@
 package proxy
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
 	"strings"
+
+	"github.com/Lore-Hex/AllRouter/internal/policy"
 )
 
-func normalizeAnthropicSystemMessages(raw []byte) ([]byte, int, error) {
-	var payload map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return raw, 0, nil
-	}
+const (
+	maxLocalErrorBodyBytes = 1 << 20
+	maxPlainErrorTextBytes = 4096
+)
 
-	messagesRaw, ok := payload["messages"]
-	if !ok {
-		return raw, 0, nil
+// respondLocalMessages writes a local /v1/messages response while guaranteeing
+// every error uses Anthropic's error shape and that a local context overflow
+// which could not burst to cloud reaches Claude Code as a 400 starting with
+// "prompt is too long" so it triggers compaction.
+func (s *Server) respondLocalMessages(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision) {
+	if resp.StatusCode >= 400 {
+		normalizeLocalAnthropicErrorResponse(resp)
 	}
-	var messages []json.RawMessage
-	if err := json.Unmarshal(messagesRaw, &messages); err != nil {
-		return nil, 0, fmt.Errorf("messages must be an array: %w", err)
-	}
-
-	filtered := make([]json.RawMessage, 0, len(messages))
-	systemValues := make([]json.RawMessage, 0, 2)
-	if existing, exists := payload["system"]; exists && !isJSONNull(existing) {
-		systemValues = append(systemValues, existing)
-	}
-
-	moved := 0
-	for _, messageRaw := range messages {
-		var message struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(messageRaw, &message); err != nil {
-			return nil, 0, fmt.Errorf("invalid message: %w", err)
-		}
-		if strings.TrimSpace(message.Role) != "system" {
-			filtered = append(filtered, messageRaw)
-			continue
-		}
-
-		content := message.Content
-		if len(bytes.TrimSpace(content)) == 0 || isJSONNull(content) {
-			content = json.RawMessage(`""`)
-		}
-		systemValues = append(systemValues, content)
-		moved++
-	}
-	if moved == 0 {
-		return raw, 0, nil
-	}
-
-	filteredJSON, err := json.Marshal(filtered)
-	if err != nil {
-		return nil, 0, fmt.Errorf("encode messages: %w", err)
-	}
-	payload["messages"] = filteredJSON
-
-	if len(systemValues) == 1 {
-		payload["system"] = systemValues[0]
-	} else {
-		blocks, err := mergeAnthropicSystemContent(systemValues)
-		if err != nil {
-			return nil, 0, err
-		}
-		payload["system"] = blocks
-	}
-
-	normalized, err := json.Marshal(payload)
-	if err != nil {
-		return nil, 0, fmt.Errorf("encode request: %w", err)
-	}
-	return normalized, moved, nil
+	s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, endpointMessages, decision)
 }
 
-func mergeAnthropicSystemContent(values []json.RawMessage) (json.RawMessage, error) {
-	blocks := make([]json.RawMessage, 0, len(values))
-	for _, value := range values {
-		trimmed := bytes.TrimSpace(value)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			continue
-		}
+func normalizeLocalAnthropicErrorResponse(resp *http.Response) {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxLocalErrorBodyBytes))
+	_ = resp.Body.Close()
 
-		switch trimmed[0] {
-		case '"':
-			var text string
-			if err := json.Unmarshal(trimmed, &text); err != nil {
-				return nil, fmt.Errorf("invalid system text: %w", err)
-			}
-			block, err := json.Marshal(map[string]any{"type": "text", "text": text})
-			if err != nil {
-				return nil, fmt.Errorf("encode system text: %w", err)
-			}
-			blocks = append(blocks, block)
-		case '[':
-			var valueBlocks []json.RawMessage
-			if err := json.Unmarshal(trimmed, &valueBlocks); err != nil {
-				return nil, fmt.Errorf("invalid system content blocks: %w", err)
-			}
-			blocks = append(blocks, valueBlocks...)
-		case '{':
-			blocks = append(blocks, append(json.RawMessage(nil), trimmed...))
-		default:
-			return nil, fmt.Errorf("unsupported system content")
-		}
+	if mentionsContextOverflow(raw) {
+		msg := ensurePromptTooLongPrefix(extractUpstreamErrorMessage(raw, resp.StatusCode))
+		resp.StatusCode = http.StatusBadRequest
+		setBody(resp, marshalAnthropicError("invalid_request_error", msg))
+		return
 	}
-
-	merged, err := json.Marshal(blocks)
-	if err != nil {
-		return nil, fmt.Errorf("encode system content blocks: %w", err)
+	if isValidAnthropicError(raw) {
+		setBody(resp, raw)
+		return
 	}
-	return merged, nil
+	msg := extractUpstreamErrorMessage(raw, resp.StatusCode)
+	setBody(resp, marshalAnthropicError(anthropicErrorType(resp.StatusCode), msg))
 }
 
-func isJSONNull(value json.RawMessage) bool {
-	return bytes.Equal(bytes.TrimSpace(value), []byte("null"))
+func isValidAnthropicError(body []byte) bool {
+	var p struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(body, &p) == nil && p.Type == "error" && p.Error.Type != "" && p.Error.Message != ""
+}
+
+func extractUpstreamErrorMessage(body []byte, status int) string {
+	if msg, ok := jsonErrorMessage(body); ok && strings.TrimSpace(msg) != "" {
+		return strings.TrimSpace(msg)
+	}
+	var payload struct {
+		Error   any    `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal(body, &payload) == nil {
+		errStr, _ := payload.Error.(string)
+		for _, candidate := range []string{errStr, payload.Message, payload.Detail} {
+			if s := strings.TrimSpace(candidate); s != "" {
+				return s
+			}
+		}
+	}
+	if text := strings.TrimSpace(string(body)); text != "" && !strings.HasPrefix(text, "{") {
+		return text[:min(len(text), maxPlainErrorTextBytes)]
+	}
+	if status == 529 {
+		return "overloaded"
+	}
+	if text := http.StatusText(status); text != "" {
+		return text
+	}
+	return fmt.Sprintf("upstream returned status %d", status)
+}
+
+func ensurePromptTooLongPrefix(msg string) string {
+	const prefix = "prompt is too long"
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return prefix
+	}
+	if len(msg) >= len(prefix) && strings.EqualFold(msg[:len(prefix)], prefix) {
+		return prefix + msg[len(prefix):]
+	}
+	return prefix + ": " + msg
+}
+
+func marshalAnthropicError(errType, message string) []byte {
+	body, _ := json.Marshal(map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": errType, "message": message},
+	})
+	return body
 }
 
 func unsupportedAnthropicMessageRoles(raw []byte) []string {
@@ -142,10 +128,5 @@ func unsupportedAnthropicMessageRoles(raw []byte) []string {
 		seen[role] = struct{}{}
 	}
 
-	roles := make([]string, 0, len(seen))
-	for role := range seen {
-		roles = append(roles, role)
-	}
-	sort.Strings(roles)
-	return roles
+	return slices.Sorted(maps.Keys(seen))
 }

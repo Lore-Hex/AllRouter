@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/anthropic"
 	"github.com/Lore-Hex/AllRouter/internal/brand"
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/policy"
@@ -47,6 +48,7 @@ const (
 	endpointChatCompletions endpointFamily = "chat_completions"
 	endpointEmbeddings      endpointFamily = "embeddings"
 	endpointMessages        endpointFamily = "messages"
+	endpointCountTokens     endpointFamily = "count_tokens"
 	endpointResponses       endpointFamily = "responses"
 )
 
@@ -200,6 +202,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleEmbeddings(w, r)
 	case messagesPath:
 		s.handleMessages(w, r)
+	case countTokensPath:
+		s.handleCountTokens(w, r)
 	case responsesPath:
 		s.handleResponses(w, r)
 	case modelsPath:
@@ -301,17 +305,6 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusBadRequest, err.Error(), "invalid_request_error")
 		return
 	}
-	raw, movedSystemMessages, err := normalizeAnthropicSystemMessages(raw)
-	if err != nil {
-		writeAnthropicRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusBadRequest, err.Error(), "invalid_request_error")
-		return
-	}
-	if movedSystemMessages > 0 {
-		logf("anthropic: normalized inline system messages count=%d", movedSystemMessages)
-	}
-	if roles := unsupportedAnthropicMessageRoles(raw); len(roles) > 0 {
-		logf("anthropic: unsupported message roles=%q", roles)
-	}
 	decision, err := policy.Decide(raw, s.pool != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
@@ -344,11 +337,23 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	switch decision.Route {
 	case policy.RouteLocal:
-		s.serveLocal(w, r, decision, decision.LocalBody, localEndpoint{
+		nativeBody, translateBody, err := anthropic.Prepare(decision.LocalBody)
+		if err != nil {
+			writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadRequest, err.Error(), "invalid_request_error")
+			return
+		}
+		if roles := unsupportedAnthropicMessageRoles(nativeBody); len(roles) > 0 {
+			logf("anthropic: unsupported message roles=%q", roles)
+		}
+		t := messagesTranslation
+		t.request = func([]byte) ([]byte, error) {
+			return messagesTranslation.request(translateBody)
+		}
+		s.serveLocal(w, r, decision, nativeBody, localEndpoint{
 			family:  endpointMessages,
 			trPath:  trMessagesPath,
-			post:    nativeFirst(endpointMessages, "/messages", messagesTranslation, decision),
-			respond: s.respondLocal(endpointMessages),
+			post:    nativeFirst(endpointMessages, "/messages", t, decision),
+			respond: s.respondLocalMessages,
 		})
 	case policy.RouteTrustedRouter:
 		s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, decision.Reason, endpointMessages, decision)

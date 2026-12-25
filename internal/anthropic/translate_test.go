@@ -2,8 +2,12 @@ package anthropic
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -13,9 +17,10 @@ func TestTranslateRequestGolden(t *testing.T) {
 		"model":"llama3",
 		"anthropic_version":"2023-06-01",
 		"metadata":{"user_id":"u"},
+		"context_management":{"edits":[{"type":"clear_thinking_20251015"}]},
 		"extra":"dropped",
 		"system":[
-			{"type":"text","text":"You are "},
+			{"type":"text","text":"You are"},
 			{"type":"text","text":"local","cache_control":{"type":"ephemeral"}}
 		],
 		"max_tokens":64,
@@ -26,10 +31,10 @@ func TestTranslateRequestGolden(t *testing.T) {
 		"tools":[{"name":"lookup","description":"Lookup","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}],
 		"tool_choice":{"type":"tool","name":"lookup"},
 		"messages":[
-			{"role":"user","content":[{"type":"text","text":"hi"}]},
+			{"role":"user","content":[{"type":"text","text":"hi"},{"type":"text","text":"there"}]},
 			{"role":"assistant","content":[
 				{"type":"text","text":""},
-				{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"a"}}
+				{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"a < b & c"}}
 			]},
 			{"role":"user","content":[
 				{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"result"}],"is_error":true},
@@ -38,17 +43,21 @@ func TestTranslateRequestGolden(t *testing.T) {
 		]
 	}`)
 
-	got, err := TranslateRequest(raw)
+	_, prepared, err := Prepare(raw)
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	got, err := TranslateRequest(prepared)
 	if err != nil {
 		t.Fatalf("TranslateRequest() error = %v", err)
 	}
 	want := []byte(`{
 		"model":"llama3",
 		"messages":[
-			{"role":"system","content":"You are local"},
-			{"role":"user","content":"hi"},
-			{"role":"assistant","content":"","tool_calls":[{"id":"toolu_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"a\"}"}}]},
-			{"role":"tool","content":"[error] result","tool_call_id":"toolu_1"},
+			{"role":"system","content":"You are\nlocal"},
+			{"role":"user","content":"hi\nthere"},
+			{"role":"assistant","content":"","tool_calls":[{"id":"toolu_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"a < b & c\"}"}}]},
+			{"role":"tool","content":"Error: result","tool_call_id":"toolu_1"},
 			{"role":"user","content":" thanks"}
 		],
 		"tools":[{"type":"function","function":{"name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}],
@@ -61,29 +70,74 @@ func TestTranslateRequestGolden(t *testing.T) {
 		"stream_options":{"include_usage":true}
 	}`)
 	assertJSONEqual(t, got, want)
+	if bytes.Contains(got, []byte(`\u003c`)) || bytes.Contains(got, []byte(`\u0026`)) {
+		t.Fatalf("escaped HTML characters in JSON: %s", got)
+	}
 }
 
-func TestTranslateRequestForwardsTopKAndThinking(t *testing.T) {
-	raw := []byte(`{
-		"model":"qwen3",
-		"max_tokens":100,
-		"top_k":40,
-		"thinking":{"type":"enabled","budget_tokens":2048},
-		"messages":[{"role":"user","content":"hi"}]
-	}`)
-	got, err := TranslateRequest(raw)
-	if err != nil {
-		t.Fatalf("TranslateRequest() error = %v", err)
+func TestTranslateRequestForwardsTopKThinkingAndOutputConfigEffort(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantEffort string
+		wantTopK   int
+	}{
+		{
+			name:       "thinking budget medium",
+			raw:        `{"model":"qwen3","max_tokens":100,"top_k":40,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "medium",
+			wantTopK:   40,
+		},
+		{
+			name:       "thinking adaptive with output_config effort high",
+			raw:        `{"model":"qwen3","max_tokens":100,"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "high",
+		},
+		{
+			name:       "output_config effort xhigh maps to high",
+			raw:        `{"model":"qwen3","max_tokens":100,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "high",
+		},
+		{
+			name:       "output_config effort max maps to high",
+			raw:        `{"model":"qwen3","max_tokens":100,"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "high",
+		},
+		{
+			name:       "output_config effort low without thinking",
+			raw:        `{"model":"qwen3","max_tokens":100,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "low",
+		},
+		{
+			name:       "thinking adaptive without output_config defaults to medium",
+			raw:        `{"model":"qwen3","max_tokens":100,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "medium",
+		},
+		{
+			name:       "thinking disabled overrides output_config effort",
+			raw:        `{"model":"qwen3","max_tokens":100,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`,
+			wantEffort: "",
+		},
 	}
-	want := []byte(`{
-		"model":"qwen3",
-		"messages":[{"role":"user","content":"hi"}],
-		"max_tokens":100,
-		"top_k":40,
-		"reasoning_effort":"medium",
-		"stream":false
-	}`)
-	assertJSONEqual(t, got, want)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TranslateRequest([]byte(tt.raw))
+			if err != nil {
+				t.Fatalf("TranslateRequest() error = %v", err)
+			}
+			var payload struct {
+				TopK            int    `json:"top_k"`
+				ReasoningEffort string `json:"reasoning_effort"`
+			}
+			if err := json.Unmarshal(got, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.ReasoningEffort != tt.wantEffort || payload.TopK != tt.wantTopK {
+				t.Fatalf("got effort=%q top_k=%d, want effort=%q top_k=%d (%s)", payload.ReasoningEffort, payload.TopK, tt.wantEffort, tt.wantTopK, got)
+			}
+		})
+	}
 }
 
 func TestReasoningEffortFromThinking(t *testing.T) {
@@ -94,6 +148,7 @@ func TestReasoningEffortFromThinking(t *testing.T) {
 		{``, ""},
 		{`null`, ""},
 		{`{"type":"disabled"}`, ""},
+		{`{"type":"adaptive"}`, "medium"},
 		{`{"type":"enabled","budget_tokens":512}`, "low"},
 		{`{"type":"enabled","budget_tokens":1024}`, "low"},
 		{`{"type":"enabled","budget_tokens":2048}`, "medium"},
@@ -113,83 +168,459 @@ func TestReasoningEffortFromThinking(t *testing.T) {
 	}
 }
 
-func TestTranslateContentFilterMapsToRefusal(t *testing.T) {
-	t.Run("non-stream", func(t *testing.T) {
-		raw := []byte(`{"model":"m","choices":[{"message":{"content":"blocked"},"finish_reason":"content_filter"}]}`)
-		got, _, err := TranslateResponse(raw, "visible")
+func TestTranslateRequestToolChoiceAndArguments(t *testing.T) {
+	tests := []struct {
+		name         string
+		raw          string
+		wantChoice   string
+		wantParallel *bool
+		wantArgs     []string
+	}{
+		{
+			name: "tool_choice auto with disable_parallel_tool_use and null/string tool_use inputs",
+			raw: `{
+				"model":"qwen3","max_tokens":64,
+				"tools":[{"name":"Read","input_schema":{"type":"object"}}],
+				"tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+				"messages":[{"role":"assistant","content":[
+					{"type":"tool_use","id":"a","name":"first","input":null},
+					{"type":"tool_use","id":"b","name":"second","input":"raw-json"}
+				]}]
+			}`,
+			wantChoice:   `"auto"`,
+			wantParallel: boolPtr(false),
+			wantArgs:     []string{`{}`, `raw-json`},
+		},
+		{
+			name: "tool_choice none",
+			raw: `{
+				"model":"qwen3","max_tokens":64,
+				"tools":[{"name":"Read","input_schema":{"type":"object"}}],
+				"tool_choice":{"type":"none"},
+				"messages":[{"role":"user","content":"hi"}]
+			}`,
+			wantChoice: `"none"`,
+		},
+		{
+			name: "tool_choice any with disable_parallel_tool_use and large integer tool_use input",
+			raw: `{
+				"model":"qwen3","max_tokens":64,
+				"tools":[{"name":"Read","input_schema":{"type":"object"}}],
+				"tool_choice":{"type":"any","disable_parallel_tool_use":true},
+				"messages":[{"role":"assistant","content":[
+					{"type":"tool_use","id":"a","name":"first","input":{"n":9007199254740993}},
+					{"type":"tool_use","id":"b","name":"second","input":{"ok":true}}
+				]}]
+			}`,
+			wantChoice:   `"required"`,
+			wantParallel: boolPtr(false),
+			wantArgs:     []string{`{"n":9007199254740993}`, `{"ok":true}`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TranslateRequest([]byte(tt.raw))
+			if err != nil {
+				t.Fatalf("TranslateRequest() error = %v", err)
+			}
+			var payload struct {
+				ToolChoice        json.RawMessage `json:"tool_choice"`
+				ParallelToolCalls *bool           `json:"parallel_tool_calls"`
+				Messages          []struct {
+					ToolCalls []struct {
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(got, &payload); err != nil {
+				t.Fatal(err)
+			}
+			assertJSONEqual(t, payload.ToolChoice, []byte(tt.wantChoice))
+			if (tt.wantParallel == nil) != (payload.ParallelToolCalls == nil) ||
+				(tt.wantParallel != nil && *tt.wantParallel != *payload.ParallelToolCalls) {
+				t.Fatalf("parallel_tool_calls = %v, want %v", payload.ParallelToolCalls, tt.wantParallel)
+			}
+			for i, wantArg := range tt.wantArgs {
+				if gotArg := payload.Messages[0].ToolCalls[i].Function.Arguments; gotArg != wantArg {
+					t.Fatalf("arg[%d] = %q, want %q in %s", i, gotArg, wantArg, got)
+				}
+			}
+		})
+	}
+}
+
+func TestTranslateRequestImagesAndDocuments(t *testing.T) {
+	t.Run("base64 and url images in user message", func(t *testing.T) {
+		raw := []byte(`{
+			"model":"qwen2.5-vl","max_tokens":64,
+			"messages":[{"role":"user","content":[
+				{"type":"text","text":"line 1"},
+				{"type":"text","text":"line 2"},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+				{"type":"image","source":{"type":"url","url":"https://example.com/a.jpg"}},
+				{"type":"text","text":"compare"}
+			]}]
+		}`)
+		got, err := TranslateRequest(raw)
 		if err != nil {
-			t.Fatalf("TranslateResponse() error = %v", err)
+			t.Fatalf("TranslateRequest() error = %v", err)
 		}
-		var out map[string]any
-		if err := json.Unmarshal(got, &out); err != nil {
-			t.Fatalf("invalid JSON: %v\n%s", err, got)
+		want := []byte(`{
+			"model":"qwen2.5-vl","max_tokens":64,"stream":false,
+			"messages":[{"role":"user","content":[
+				{"type":"text","text":"line 1\nline 2"},
+				{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},
+				{"type":"image_url","image_url":{"url":"https://example.com/a.jpg"}},
+				{"type":"text","text":"compare"}
+			]}]
+		}`)
+		assertJSONEqual(t, got, want)
+	})
+
+	t.Run("images in tool_result go in a user message right after tool messages", func(t *testing.T) {
+		raw := []byte(`{
+			"model":"qwen2.5-vl","max_tokens":64,
+			"messages":[
+				{"role":"assistant","content":[
+					{"type":"tool_use","id":"c1","name":"screenshot","input":{}},
+					{"type":"tool_use","id":"c2","name":"read","input":{}}
+				]},
+				{"role":"user","content":[
+					{"type":"tool_result","tool_use_id":"c1","content":[
+						{"type":"text","text":"captured"},
+						{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BB=="}}
+					]},
+					{"type":"tool_result","tool_use_id":"c2","content":[
+						{"type":"image","source":{"type":"url","url":"https://example.com/b.png"}}
+					]},
+					{"type":"text","text":"what do you see?"}
+				]}
+			]
+		}`)
+		got, err := TranslateRequest(raw)
+		if err != nil {
+			t.Fatalf("TranslateRequest() error = %v", err)
 		}
-		if out["stop_reason"] != "refusal" {
-			t.Fatalf("stop_reason = %v, want refusal", out["stop_reason"])
+		want := []byte(`{
+			"model":"qwen2.5-vl","max_tokens":64,"stream":false,
+			"messages":[
+				{"role":"assistant","content":"","tool_calls":[
+					{"id":"c1","type":"function","function":{"name":"screenshot","arguments":"{}"}},
+					{"id":"c2","type":"function","function":{"name":"read","arguments":"{}"}}
+				]},
+				{"role":"tool","tool_call_id":"c1","content":"captured"},
+				{"role":"tool","tool_call_id":"c2","content":""},
+				{"role":"user","content":[
+					{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BB=="}},
+					{"type":"image_url","image_url":{"url":"https://example.com/b.png"}},
+					{"type":"text","text":"what do you see?"}
+				]}
+			]
+		}`)
+		assertJSONEqual(t, got, want)
+	})
+
+	t.Run("text and base64-text documents become text", func(t *testing.T) {
+		b64Text := base64.StdEncoding.EncodeToString([]byte("from base64"))
+		raw := []byte(`{
+			"model":"llama3","max_tokens":64,
+			"messages":[{"role":"user","content":[
+				{"type":"document","source":{"type":"text","media_type":"text/plain","data":"plain doc"}},
+				{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"` + b64Text + `"}},
+				{"type":"text","text":"summarize"}
+			]}]
+		}`)
+		got, err := TranslateRequest(raw)
+		if err != nil {
+			t.Fatalf("TranslateRequest() error = %v", err)
+		}
+		want := []byte(`{
+			"model":"llama3","max_tokens":64,"stream":false,
+			"messages":[{"role":"user","content":"plain doc\nfrom base64\nsummarize"}]
+		}`)
+		assertJSONEqual(t, got, want)
+	})
+
+	t.Run("PDF documents fail with clear 400", func(t *testing.T) {
+		for _, source := range []string{
+			`{"type":"base64","media_type":"application/pdf","data":"JVBERi0x"}`,
+			`{"type":"url","url":"https://example.com/file.pdf"}`,
+		} {
+			_, err := TranslateRequest([]byte(`{
+				"model":"llama3","max_tokens":64,
+				"messages":[{"role":"user","content":[{"type":"document","source":` + source + `}]}]
+			}`))
+			var anthropicErr *Error
+			if !errors.As(err, &anthropicErr) {
+				t.Fatalf("error = %v, want *Error", err)
+			}
+			if anthropicErr.Status != 400 || anthropicErr.Type != "invalid_request_error" || !strings.Contains(anthropicErr.Message, "PDF") {
+				t.Fatalf("anthropic error = %#v", anthropicErr)
+			}
+		}
+		// PDF inside tool_result also fails with clear 400.
+		_, err := TranslateRequest([]byte(`{
+			"model":"llama3","max_tokens":64,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[
+					{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0x"}}
+				]}]}
+			]
+		}`))
+		var anthropicErr *Error
+		if !errors.As(err, &anthropicErr) || anthropicErr.Status != 400 || !strings.Contains(anthropicErr.Message, "PDF") {
+			t.Fatalf("tool_result PDF error = %#v, want 400 PDF error", err)
 		}
 	})
 
-	t.Run("stream", func(t *testing.T) {
-		input := strings.Join([]string{
-			`data: {"choices":[{"delta":{"content":"blocked"},"finish_reason":"content_filter"}]}`,
-			`data: [DONE]`,
-			``,
-		}, "\n\n")
-		var out bytes.Buffer
-		if _, err := TranslateStream(strings.NewReader(input), &out, "visible"); err != nil {
-			t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+	t.Run("is_error already prefixed with Error: is not doubled", func(t *testing.T) {
+		got, err := TranslateRequest([]byte(`{
+			"model":"llama3","max_tokens":64,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"run","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"Error: exit 1","is_error":true}]}
+			]
+		}`))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := stopReason(t, parseSSEEvents(t, out.String())); got != "refusal" {
-			t.Fatalf("stream stop_reason = %q, want refusal", got)
+		var payload openAIChatRequest
+		if err := json.Unmarshal(got, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Messages[1].Content != "Error: exit 1" {
+			t.Fatalf("tool content = %q, want %q", payload.Messages[1].Content, "Error: exit 1")
 		}
 	})
 }
 
-func TestTranslateResponseSurfacesReasoningAndCacheTokens(t *testing.T) {
+func TestTranslateRequestOrphanToolCallsAndResults(t *testing.T) {
+	t.Run("missing tool_result adds placeholder before next user turn and at end", func(t *testing.T) {
+		raw := []byte(`{
+			"model":"llama3","max_tokens":64,
+			"messages":[
+				{"role":"assistant","content":[
+					{"type":"tool_use","id":"c1","name":"a","input":{}},
+					{"type":"tool_use","id":"c2","name":"b","input":{}}
+				]},
+				{"role":"user","content":[
+					{"type":"tool_result","tool_use_id":"c1","content":"ok"},
+					{"type":"text","text":"continue"}
+				]},
+				{"role":"assistant","content":[
+					{"type":"tool_use","id":"c3","name":"c","input":{}}
+				]}
+			]
+		}`)
+		got, err := TranslateRequest(raw)
+		if err != nil {
+			t.Fatalf("TranslateRequest() error = %v", err)
+		}
+		var payload openAIChatRequest
+		if err := json.Unmarshal(got, &payload); err != nil {
+			t.Fatal(err)
+		}
+		// Expect: assistant(c1,c2), tool(c1), tool(c2 placeholder), user(continue), assistant(c3), tool(c3 placeholder).
+		if len(payload.Messages) != 6 {
+			t.Fatalf("len(messages) = %d, want 6: %s", len(payload.Messages), got)
+		}
+		if payload.Messages[1].Role != "tool" || payload.Messages[1].ToolCallID != "c1" || payload.Messages[1].Content != "ok" {
+			t.Fatalf("msg[1] = %+v", payload.Messages[1])
+		}
+		if payload.Messages[2].Role != "tool" || payload.Messages[2].ToolCallID != "c2" || payload.Messages[2].Content == "" {
+			t.Fatalf("msg[2] = %+v, want placeholder tool result for c2", payload.Messages[2])
+		}
+		if payload.Messages[3].Role != "user" || payload.Messages[3].Content != "continue" {
+			t.Fatalf("msg[3] = %+v", payload.Messages[3])
+		}
+		if payload.Messages[5].Role != "tool" || payload.Messages[5].ToolCallID != "c3" || payload.Messages[5].Content == "" {
+			t.Fatalf("msg[5] = %+v, want placeholder tool result for c3", payload.Messages[5])
+		}
+	})
+
+	t.Run("orphan tool_result becomes user text", func(t *testing.T) {
+		raw := []byte(`{
+			"model":"llama3","max_tokens":64,
+			"messages":[
+				{"role":"user","content":[
+					{"type":"tool_result","tool_use_id":"stray","content":"old output","is_error":true},
+					{"type":"text","text":"now answer"}
+				]}
+			]
+		}`)
+		got, err := TranslateRequest(raw)
+		if err != nil {
+			t.Fatalf("TranslateRequest() error = %v", err)
+		}
+		want := []byte(`{
+			"model":"llama3","max_tokens":64,"stream":false,
+			"messages":[{"role":"user","content":"Error: old output\nnow answer"}]
+		}`)
+		assertJSONEqual(t, got, want)
+	})
+}
+
+func TestTranslateRequestThinkingHistoryAndRedactedThinking(t *testing.T) {
+	raw := []byte(`{
+		"model":"qwen3","max_tokens":64,
+		"messages":[
+			{"role":"user","content":"solve"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"step 1","signature":"sig1"},
+				{"type":"redacted_thinking","data":"opaque"},
+				{"type":"thinking","thinking":"step 2","signature":"sig2"},
+				{"type":"text","text":"answer"}
+			]}
+		]
+	}`)
+	_, prepared, err := Prepare(raw)
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	got, err := TranslateRequest(prepared)
+	if err != nil {
+		t.Fatalf("TranslateRequest() error = %v", err)
+	}
+	want := []byte(`{
+		"model":"qwen3","max_tokens":64,"stream":false,
+		"messages":[
+			{"role":"user","content":"solve"},
+			{"role":"assistant","content":"answer","reasoning_content":"step 1\nstep 2"}
+		]
+	}`)
+	assertJSONEqual(t, got, want)
+}
+
+func TestTranslateResponseStopReasonsAndUsage(t *testing.T) {
+	tests := []struct {
+		name        string
+		raw         string
+		wantStop    string
+		wantStopSeq *string
+		wantInput   int64
+		wantCached  int64
+		wantOutput  int64
+	}{
+		{
+			name:        "matched vLLM stop_reason string",
+			raw:         `{"model":"m","choices":[{"message":{"content":"hello"},"finish_reason":"stop","stop_reason":"END"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4}}}`,
+			wantStop:    "stop_sequence",
+			wantStopSeq: strPtr("END"),
+			wantInput:   6,
+			wantCached:  4,
+			wantOutput:  5,
+		},
+		{
+			name:        "matched llama.cpp stopping_word",
+			raw:         `{"model":"m","choices":[{"message":{"content":"hello"},"finish_reason":"stop"}],"stopping_word":"</done>"}`,
+			wantStop:    "stop_sequence",
+			wantStopSeq: strPtr("</done>"),
+		},
+		{
+			name:     "vLLM integer stop_reason is EOS not stop_sequence",
+			raw:      `{"model":"m","choices":[{"message":{"content":"hello"},"finish_reason":"stop","stop_reason":151645}]}`,
+			wantStop: "end_turn",
+		},
+		{
+			name:     "length maps to max_tokens",
+			raw:      `{"model":"m","choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}`,
+			wantStop: "max_tokens",
+		},
+		{
+			name:     "content_filter maps to refusal",
+			raw:      `{"model":"m","choices":[{"message":{"content":"blocked"},"finish_reason":"content_filter"}]}`,
+			wantStop: "refusal",
+		},
+		{
+			name:       "cached exceeding prompt clamps input_tokens to zero",
+			raw:        `{"model":"m","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"prompt_cache_hit_tokens":8}}`,
+			wantStop:   "end_turn",
+			wantInput:  0,
+			wantCached: 8,
+			wantOutput: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, _, err := TranslateResponse([]byte(tt.raw), "visible")
+			if err != nil {
+				t.Fatalf("TranslateResponse() error = %v", err)
+			}
+			var out struct {
+				StopReason   string  `json:"stop_reason"`
+				StopSequence *string `json:"stop_sequence"`
+				Usage        struct {
+					InputTokens          int64 `json:"input_tokens"`
+					OutputTokens         int64 `json:"output_tokens"`
+					CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.Unmarshal(got, &out); err != nil {
+				t.Fatalf("invalid JSON: %v\n%s", err, got)
+			}
+			if out.StopReason != tt.wantStop {
+				t.Fatalf("stop_reason = %q, want %q", out.StopReason, tt.wantStop)
+			}
+			if (out.StopSequence == nil) != (tt.wantStopSeq == nil) ||
+				(out.StopSequence != nil && *out.StopSequence != *tt.wantStopSeq) {
+				t.Fatalf("stop_sequence = %v, want %v", out.StopSequence, tt.wantStopSeq)
+			}
+			if out.Usage.InputTokens != tt.wantInput || out.Usage.CacheReadInputTokens != tt.wantCached || out.Usage.OutputTokens != tt.wantOutput {
+				t.Fatalf("usage = %+v, want input=%d cached=%d output=%d", out.Usage, tt.wantInput, tt.wantCached, tt.wantOutput)
+			}
+		})
+	}
+}
+
+func TestTranslateResponseMissingIDAndObjectArguments(t *testing.T) {
+	withFixedMessageID(t, "msg_test")
+	seq := 0
+	prev := makeToolCallID
+	makeToolCallID = func() string { seq++; return fmt.Sprintf("toolu_gen_%d", seq) }
+	t.Cleanup(func() { makeToolCallID = prev })
+
 	raw := []byte(`{
 		"model":"m",
-		"choices":[{"message":{"reasoning_content":"let me think","content":"answer"},"finish_reason":"stop"}],
-		"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4}}
+		"choices":[{
+			"message":{
+				"content":null,
+				"tool_calls":[
+					{"id":"","type":"function","function":{"name":"read","arguments":{"path":"a.go","id":9007199254740993}}},
+					{"type":"function","function":{"name":"write","arguments":"{\"text\":\"a < b\"}"}}
+				]
+			},
+			"finish_reason":"stop"
+		}]
 	}`)
-	got, usage, err := TranslateResponse(raw, "visible")
+	got, _, err := TranslateResponse(raw, "claude")
 	if err != nil {
 		t.Fatalf("TranslateResponse() error = %v", err)
 	}
-	if usage.CachedTokens != 4 {
-		t.Fatalf("Usage.CachedTokens = %d, want 4", usage.CachedTokens)
-	}
-	var out struct {
-		Content []struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens          int64 `json:"input_tokens"`
-			OutputTokens         int64 `json:"output_tokens"`
-			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(got, &out); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, got)
-	}
-	if len(out.Content) != 2 {
-		t.Fatalf("content blocks = %d, want 2 (thinking, text)\n%s", len(out.Content), got)
-	}
-	if out.Content[0].Type != "thinking" || out.Content[0].Thinking != "let me think" {
-		t.Fatalf("block[0] = %+v, want thinking 'let me think'", out.Content[0])
-	}
-	if out.Content[1].Type != "text" || out.Content[1].Text != "answer" {
-		t.Fatalf("block[1] = %+v, want text 'answer'", out.Content[1])
-	}
-	if out.Usage.CacheReadInputTokens != 4 {
-		t.Fatalf("usage.cache_read_input_tokens = %d, want 4", out.Usage.CacheReadInputTokens)
+	want := []byte(`{
+		"id":"msg_test",
+		"type":"message",
+		"role":"assistant",
+		"model":"claude",
+		"content":[
+			{"type":"tool_use","id":"toolu_gen_1","name":"read","input":{"path":"a.go","id":9007199254740993}},
+			{"type":"tool_use","id":"toolu_gen_2","name":"write","input":{"text":"a < b"}}
+		],
+		"stop_reason":"tool_use",
+		"stop_sequence":null,
+		"usage":{"input_tokens":0,"output_tokens":0}
+	}`)
+	assertJSONEqual(t, got, want)
+	if !bytes.Contains(got, []byte("9007199254740993")) {
+		t.Fatalf("large integer lost precision in %s", got)
 	}
 }
 
 func TestTranslateResponseToleratesNonStringReasoning(t *testing.T) {
-	// A provider that returns reasoning as an object (not a string) must not
-	// fail the decode; the text is translated and no thinking block is emitted.
 	raw := []byte(`{"model":"m","choices":[{"message":{"content":"ok","reasoning":{"effort":"high"}},"finish_reason":"stop"}]}`)
 	got, _, err := TranslateResponse(raw, "visible")
 	if err != nil {
@@ -205,107 +636,7 @@ func TestTranslateResponseToleratesNonStringReasoning(t *testing.T) {
 		t.Fatalf("invalid JSON: %v\n%s", err, got)
 	}
 	if len(out.Content) != 1 || out.Content[0].Type != "text" || out.Content[0].Text != "ok" {
-		t.Fatalf("content = %+v, want a single text block \"ok\" and no thinking", out.Content)
-	}
-}
-
-func TestTranslateStreamIgnoresTrailingZeroUsage(t *testing.T) {
-	input := strings.Join([]string{
-		`data: {"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":8,"completion_tokens":3}}`,
-		`data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}`,
-		`data: [DONE]`,
-		``,
-	}, "\n\n")
-	var out bytes.Buffer
-	usage, err := TranslateStream(strings.NewReader(input), &out, "visible")
-	if err != nil {
-		t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
-	}
-	if usage.PromptTokens != 8 || usage.CompletionTokens != 3 {
-		t.Fatalf("usage = %+v, want prompt 8 completion 3", usage)
-	}
-}
-
-func TestTranslateRequestToolChoiceAndArguments(t *testing.T) {
-	tests := []struct {
-		name          string
-		toolChoice    string
-		wantChoice    string
-		toolUseInput1 string
-		toolUseInput2 string
-		wantArg1      string
-		wantArg2      string
-	}{
-		{
-			name:          "auto",
-			toolChoice:    `{"type":"auto"}`,
-			wantChoice:    `"auto"`,
-			toolUseInput1: `null`,
-			toolUseInput2: `"raw-json"`,
-			wantArg1:      `{}`,
-			wantArg2:      `raw-json`,
-		},
-		{
-			name:          "any",
-			toolChoice:    `{"type":"any"}`,
-			wantChoice:    `"required"`,
-			toolUseInput1: `{"n":1}`,
-			toolUseInput2: `{"ok":true}`,
-			wantArg1:      `{"n":1}`,
-			wantArg2:      `{"ok":true}`,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			raw := []byte(`{
-				"model":"llama3",
-				"max_tokens":8,
-				"tool_choice":` + tt.toolChoice + `,
-				"messages":[{"role":"assistant","content":[
-					{"type":"tool_use","id":"a","name":"first","input":` + tt.toolUseInput1 + `},
-					{"type":"tool_use","id":"b","name":"second","input":` + tt.toolUseInput2 + `}
-				]}]
-			}`)
-			got, err := TranslateRequest(raw)
-			if err != nil {
-				t.Fatalf("TranslateRequest() error = %v", err)
-			}
-			var payload struct {
-				ToolChoice json.RawMessage `json:"tool_choice"`
-				Messages   []struct {
-					ToolCalls []struct {
-						Function struct {
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"messages"`
-			}
-			if err := json.Unmarshal(got, &payload); err != nil {
-				t.Fatalf("translated JSON: %v\n%s", err, got)
-			}
-			assertJSONEqual(t, payload.ToolChoice, []byte(tt.wantChoice))
-			if gotArg := payload.Messages[0].ToolCalls[0].Function.Arguments; gotArg != tt.wantArg1 {
-				t.Fatalf("arg1 = %q, want %q in %s", gotArg, tt.wantArg1, got)
-			}
-			if gotArg := payload.Messages[0].ToolCalls[1].Function.Arguments; gotArg != tt.wantArg2 {
-				t.Fatalf("arg2 = %q, want %q in %s", gotArg, tt.wantArg2, got)
-			}
-		})
-	}
-}
-
-func TestTranslateRequestRejectsImages(t *testing.T) {
-	_, err := TranslateRequest([]byte(`{
-		"model":"llama3",
-		"max_tokens":8,
-		"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]
-	}`))
-	var anthropicErr *Error
-	if !errors.As(err, &anthropicErr) {
-		t.Fatalf("error = %v, want *Error", err)
-	}
-	if anthropicErr.Status != 400 || anthropicErr.Type != "invalid_request_error" || anthropicErr.Message != imageUnsupportedMessage {
-		t.Fatalf("anthropic error = %#v", anthropicErr)
+		t.Fatalf("content = %+v", out.Content)
 	}
 }
 
@@ -316,12 +647,13 @@ func TestTranslateResponseGolden(t *testing.T) {
 		"model":"llama3",
 		"choices":[{
 			"message":{
+				"reasoning_content":"let me think",
 				"content":"hello",
 				"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"a\"}"}}]
 			},
 			"finish_reason":"tool_calls"
 		}],
-		"usage":{"prompt_tokens":11,"completion_tokens":3}
+		"usage":{"prompt_tokens":11,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}
 	}`)
 	got, usage, err := TranslateResponse(raw, "anthropic/claude-haiku-4.5")
 	if err != nil {
@@ -333,20 +665,21 @@ func TestTranslateResponseGolden(t *testing.T) {
 		"role":"assistant",
 		"model":"anthropic/claude-haiku-4.5",
 		"content":[
+			{"type":"thinking","thinking":"let me think"},
 			{"type":"text","text":"hello"},
 			{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"a"}}
 		],
 		"stop_reason":"tool_use",
 		"stop_sequence":null,
-		"usage":{"input_tokens":11,"output_tokens":3}
+		"usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":4}
 	}`)
 	assertJSONEqual(t, got, want)
-	if !usage.HasUsage || usage.PromptTokens != 11 || usage.CompletionTokens != 3 {
+	if !usage.HasUsage || usage.PromptTokens != 11 || usage.CompletionTokens != 3 || usage.CachedTokens != 4 {
 		t.Fatalf("usage = %#v", usage)
 	}
 }
 
-func TestTranslateStreamGolden(t *testing.T) {
+func TestTranslateStreamGoldenStrictSequentialBlocks(t *testing.T) {
 	withFixedMessageID(t, "msg_test")
 
 	input := strings.Join([]string{
@@ -365,13 +698,15 @@ func TestTranslateStreamGolden(t *testing.T) {
 	}
 	want := "" +
 		"event: message_start\n" +
-		`data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"anthropic/claude-haiku-4.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0}}}` + "\n\n" +
+		`data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"anthropic/claude-haiku-4.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}` + "\n\n" +
 		"event: content_block_start\n" +
 		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
 		"event: content_block_delta\n" +
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello "}}` + "\n\n" +
 		"event: content_block_delta\n" +
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}` + "\n\n" +
+		"event: content_block_stop\n" +
+		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
 		"event: content_block_start\n" +
 		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}` + "\n\n" +
 		"event: content_block_delta\n" +
@@ -379,22 +714,144 @@ func TestTranslateStreamGolden(t *testing.T) {
 		"event: content_block_delta\n" +
 		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"q\":\"a\"}"}}` + "\n\n" +
 		"event: content_block_stop\n" +
-		`data: {"type":"content_block_stop","index":0}` + "\n\n" +
-		"event: content_block_stop\n" +
 		`data: {"type":"content_block_stop","index":1}` + "\n\n" +
 		"event: message_delta\n" +
-		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4,"cache_read_input_tokens":6}}` + "\n\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":4,"output_tokens":4,"cache_read_input_tokens":6}}` + "\n\n" +
 		"event: message_stop\n" +
 		`data: {"type":"message_stop"}` + "\n\n"
 	if got := out.String(); got != want {
 		t.Fatalf("stream =\n%s\nwant\n%s", got, want)
 	}
+	assertStrictSequentialBlocks(t, parseSSEEvents(t, out.String()))
 	if !usage.HasUsage || usage.PromptTokens != 10 || usage.CompletionTokens != 4 || usage.CachedTokens != 6 {
 		t.Fatalf("usage = %#v", usage)
 	}
 }
 
-func TestTranslateStreamInterleavedToolCallsKeepBlocksOpen(t *testing.T) {
+func TestTranslateStreamReusedToolIndex(t *testing.T) {
+	type wantCall struct {
+		id   string
+		name string
+		args string
+	}
+	tests := []struct {
+		name      string
+		chunks    []string
+		wantCalls []wantCall
+	}{
+		{
+			name: "parallel calls on index 0 with distinct ids and trailing delta for newest call",
+			chunks: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"edit","arguments":"{\"p\":"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"b\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			},
+			wantCalls: []wantCall{
+				{id: "call_1", name: "read", args: `{"p":"a"}`},
+				{id: "call_2", name: "edit", args: `{"p":"b"}`},
+			},
+		},
+		{
+			name: "closed index 0 reused with a different non-empty id starts a new call",
+			chunks: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"a\":1}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"content":"between"}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"write","arguments":"{\"b\":2}"}}]},"finish_reason":"tool_calls"}]}`,
+			},
+			wantCalls: []wantCall{
+				{id: "call_1", name: "read", args: `{"a":1}`},
+				{id: "call_2", name: "write", args: `{"b":2}`},
+			},
+		},
+		{
+			name: "held index 1 reused with a different id keeps both calls and routes trailing delta to newest",
+			chunks: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"first","arguments":"{\"k\":"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"second","arguments":"{\"x\":1}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"third","arguments":"{\"y\":"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"0}"}}]},"finish_reason":"tool_calls"}]}`,
+			},
+			wantCalls: []wantCall{
+				{id: "c0", name: "first", args: `{"k":0}`},
+				{id: "c1", name: "second", args: `{"x":1}`},
+				{id: "c2", name: "third", args: `{"y":2}`},
+			},
+		},
+		{
+			name: "no id with function name starts new call only after complete JSON arguments",
+			chunks: []string{
+				// Braces inside a string must not mark JSON complete prematurely.
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"s\":\"}\","}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"\"n\":1}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{\"p\":"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"b\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			},
+			wantCalls: []wantCall{
+				{name: "read", args: `{"s":"}","n":1}`},
+				{name: "write", args: `{"p":"b"}`},
+			},
+		},
+		{
+			name: "repeating the same id and name in every chunk stays one call",
+			chunks: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_same","type":"function","function":{"name":"read","arguments":"{\"a\":"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_same","type":"function","function":{"name":"read","arguments":"1}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_same","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":"tool_calls"}]}`,
+			},
+			wantCalls: []wantCall{
+				{id: "call_same", name: "read", args: `{"a":1}`},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := strings.Join(append(tt.chunks, "data: [DONE]", ""), "\n\n")
+			var out bytes.Buffer
+			if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+				t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+			}
+			events := parseSSEEvents(t, out.String())
+			assertStrictSequentialBlocks(t, events)
+			partials := partialJSONByIndex(t, events)
+
+			var gotCalls []wantCall
+			for _, ev := range events {
+				if ev.name != "content_block_start" {
+					continue
+				}
+				block := ev.data["content_block"].(map[string]any)
+				if block["type"] != "tool_use" {
+					continue
+				}
+				idx := eventIndex(t, ev)
+				gotCalls = append(gotCalls, wantCall{
+					id:   block["id"].(string),
+					name: block["name"].(string),
+					args: partials[idx],
+				})
+			}
+			if len(gotCalls) != len(tt.wantCalls) {
+				t.Fatalf("got %d tool calls %+v, want %d %+v", len(gotCalls), gotCalls, len(tt.wantCalls), tt.wantCalls)
+			}
+			for i, want := range tt.wantCalls {
+				got := gotCalls[i]
+				if want.id != "" && got.id != want.id {
+					t.Fatalf("call[%d].id = %q, want %q", i, got.id, want.id)
+				}
+				if got.id == "" {
+					t.Fatalf("call[%d].id is empty", i)
+				}
+				if got.name != want.name || got.args != want.args {
+					t.Fatalf("call[%d] = %+v, want %+v", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTranslateStreamInterleavedToolCallsEmitConsecutively(t *testing.T) {
 	input := strings.Join([]string{
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"first","arguments":"{\"a\":"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":"{\"b\":"}}]}}]}`,
@@ -408,7 +865,7 @@ func TestTranslateStreamInterleavedToolCallsKeepBlocksOpen(t *testing.T) {
 		t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
 	}
 	events := parseSSEEvents(t, out.String())
-	assertWellFormedContentBlocks(t, events)
+	assertStrictSequentialBlocks(t, events)
 	assertEventIndexes(t, events, "content_block_start", []int{0, 1})
 	assertEventIndexes(t, events, "content_block_stop", []int{0, 1})
 	if got := partialJSONByIndex(t, events); got[0] != `{"a":1}` || got[1] != `{"b":2}` {
@@ -419,8 +876,9 @@ func TestTranslateStreamInterleavedToolCallsKeepBlocksOpen(t *testing.T) {
 	}
 }
 
-func TestTranslateStreamContentAfterToolCallKeepsBlocksOpen(t *testing.T) {
+func TestTranslateStreamContentAfterToolCallOpensNewBlock(t *testing.T) {
 	input := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_content":"think"}}]}`,
 		`data: {"choices":[{"delta":{"content":"hello "}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`,
 		`data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`,
@@ -432,23 +890,154 @@ func TestTranslateStreamContentAfterToolCallKeepsBlocksOpen(t *testing.T) {
 		t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
 	}
 	events := parseSSEEvents(t, out.String())
-	assertWellFormedContentBlocks(t, events)
-	assertEventIndexes(t, events, "content_block_start", []int{0, 1})
-	assertEventIndexes(t, events, "content_block_stop", []int{0, 1})
-	if got := textByIndex(t, events)[0]; got != "hello done" {
-		t.Fatalf("text index 0 = %q, want %q", got, "hello done")
+	assertStrictSequentialBlocks(t, events)
+	assertEventIndexes(t, events, "content_block_start", []int{0, 1, 2, 3})
+	assertEventIndexes(t, events, "content_block_stop", []int{0, 1, 2, 3})
+	if got := textByIndex(t, events); got[1] != "hello " || got[3] != "done" {
+		t.Fatalf("text by index = %#v", got)
 	}
-	if got := partialJSONByIndex(t, events)[1]; got != `{}` {
-		t.Fatalf("tool JSON index 1 = %q, want {}", got)
+	if got := partialJSONByIndex(t, events)[2]; got != `{}` {
+		t.Fatalf("tool JSON index 2 = %q, want {}", got)
 	}
 	if got := stopReason(t, events); got != "tool_use" {
 		t.Fatalf("stop_reason = %q, want tool_use", got)
 	}
 }
 
-func TestTranslateStreamToolCallsForceToolUseStopReason(t *testing.T) {
+func TestTranslateStreamIncrementalAndWritesNothingBeforeServerSends(t *testing.T) {
+	chunks := []string{
+		"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"second\"},\"finish_reason\":\"stop\"}]}\n\n",
+		"data: [DONE]\n\n",
+	}
+	var out bytes.Buffer
+	step := 0
+	reader := funcReader(func(p []byte) (int, error) {
+		switch step {
+		case 0:
+			if out.Len() != 0 {
+				t.Errorf("wrote %d bytes before server sent anything: %s", out.Len(), out.String())
+			}
+		case 1:
+			if !strings.Contains(out.String(), `"text":"first"`) {
+				t.Errorf("first chunk was not flushed before reading second chunk:\n%s", out.String())
+			}
+		case 2:
+			if !strings.Contains(out.String(), `"text":"second"`) {
+				t.Errorf("second chunk was not flushed before reading third chunk:\n%s", out.String())
+			}
+		default:
+			return 0, io.EOF
+		}
+		n := copy(p, chunks[step])
+		step++
+		return n, nil
+	})
+
+	if _, err := TranslateStream(reader, &out, "claude"); err != nil {
+		t.Fatalf("TranslateStream() error = %v", err)
+	}
+	assertStrictSequentialBlocks(t, parseSSEEvents(t, out.String()))
+}
+
+func TestTranslateStreamMessageStartUsageAndFinalUsage(t *testing.T) {
 	input := strings.Join([]string{
-		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"stop"}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":40}}}`,
+		`data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40}}}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n")
+	var out bytes.Buffer
+	usage, err := TranslateStream(strings.NewReader(input), &out, "claude")
+	if err != nil {
+		t.Fatalf("TranslateStream() error = %v", err)
+	}
+	if usage.PromptTokens != 100 || usage.CompletionTokens != 7 || usage.CachedTokens != 40 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	events := parseSSEEvents(t, out.String())
+	startMsg := events[0].data["message"].(map[string]any)
+	startUsage := startMsg["usage"].(map[string]any)
+	if startUsage["input_tokens"] != float64(60) || startUsage["cache_read_input_tokens"] != float64(40) {
+		t.Fatalf("message_start usage = %#v, want input=60 cached=40", startUsage)
+	}
+	delta := findEvent(t, events, "message_delta")
+	deltaUsage := delta.data["usage"].(map[string]any)
+	if deltaUsage["input_tokens"] != float64(60) || deltaUsage["output_tokens"] != float64(7) || deltaUsage["cache_read_input_tokens"] != float64(40) {
+		t.Fatalf("message_delta usage = %#v, want input=60 output=7 cached=40", deltaUsage)
+	}
+}
+
+func TestTranslateStreamStopReasonsMissingIDsAndObjectArgs(t *testing.T) {
+	t.Run("stop sequence, length, content_filter", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			chunk   string
+			want    string
+			wantSeq any
+		}{
+			{"stop sequence", `data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop","stop_reason":"STOP"}]}`, "stop_sequence", "STOP"},
+			{"length", `data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}`, "max_tokens", nil},
+			{"content_filter", `data: {"choices":[{"delta":{"content":"x"},"finish_reason":"content_filter"}]}`, "refusal", nil},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var out bytes.Buffer
+				if _, err := TranslateStream(strings.NewReader(tt.chunk+"\n\ndata: [DONE]\n\n"), &out, "claude"); err != nil {
+					t.Fatalf("TranslateStream() error = %v", err)
+				}
+				events := parseSSEEvents(t, out.String())
+				delta := findEvent(t, events, "message_delta").data["delta"].(map[string]any)
+				if delta["stop_reason"] != tt.want || delta["stop_sequence"] != tt.wantSeq {
+					t.Fatalf("delta = %#v, want stop_reason=%q stop_sequence=%v", delta, tt.want, tt.wantSeq)
+				}
+			})
+		}
+	})
+
+	t.Run("missing tool call ids and object arguments", func(t *testing.T) {
+		seq := 0
+		prev := makeToolCallID
+		makeToolCallID = func() string { seq++; return fmt.Sprintf("toolu_auto_%d", seq) }
+		t.Cleanup(func() { makeToolCallID = prev })
+
+		input := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"read","arguments":{"file":"a.go"}}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"edit","arguments":{"n":9007199254740993}}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		var out bytes.Buffer
+		if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+			t.Fatalf("TranslateStream() error = %v", err)
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		var ids []string
+		for _, ev := range events {
+			if ev.name == "content_block_start" {
+				block := ev.data["content_block"].(map[string]any)
+				ids = append(ids, block["id"].(string))
+			}
+		}
+		if len(ids) != 2 || ids[0] != "toolu_auto_1" || ids[1] != "toolu_auto_2" {
+			t.Fatalf("generated ids = %v", ids)
+		}
+		partials := partialJSONByIndex(t, events)
+		if partials[0] != `{"file":"a.go"}` || partials[1] != `{"n":9007199254740993}` {
+			t.Fatalf("partials = %#v", partials)
+		}
+	})
+}
+
+func TestTranslateStreamSkipsMalformedAndEmptyChunks(t *testing.T) {
+	input := strings.Join([]string{
+		`: keep-alive`,
+		`data: `,
+		`data: {"choices":`,
+		`data: []`,
+		`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`,
 		`data: [DONE]`,
 		``,
 	}, "\n\n")
@@ -456,92 +1045,107 @@ func TestTranslateStreamToolCallsForceToolUseStopReason(t *testing.T) {
 	if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
 		t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
 	}
-	if got := stopReason(t, parseSSEEvents(t, out.String())); got != "tool_use" {
-		t.Fatalf("stream stop_reason = %q, want tool_use", got)
+	events := parseSSEEvents(t, out.String())
+	assertStrictSequentialBlocks(t, events)
+	if got := textByIndex(t, events)[0]; got != "ok" {
+		t.Fatalf("text = %q, want ok", got)
 	}
+	findEvent(t, events, "message_stop")
 }
 
-func TestTranslateResponseToolCallsForceStopAndParseMultipleInputs(t *testing.T) {
-	withFixedMessageID(t, "msg_test")
-
-	raw := []byte(`{
-		"model":"llama3",
-		"choices":[{
-			"message":{
-				"content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}],
-				"tool_calls":[
-					{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"a\"}"}},
-					{"id":"call_2","type":"function","function":{"name":"save","arguments":"{\"n\":2}"}}
-				]
+func TestTranslateStreamBrokenStreamsEmitErrorAndNoMessageStop(t *testing.T) {
+	failCases := []struct {
+		name       string
+		reader     func() io.Reader
+		wantErr    error
+		wantSubstr string
+	}{
+		{
+			name: "early EOF without finish_reason or DONE",
+			reader: func() io.Reader {
+				return strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
 			},
-			"finish_reason":"stop"
-		}],
-		"usage":{"prompt_tokens":11,"completion_tokens":3}
-	}`)
-	got, _, err := TranslateResponse(raw, "anthropic/claude-haiku-4.5")
-	if err != nil {
-		t.Fatalf("TranslateResponse() error = %v", err)
+		},
+		{
+			name:   "empty EOF",
+			reader: func() io.Reader { return strings.NewReader("") },
+		},
+		{
+			name: "read error mid-stream",
+			reader: func() io.Reader {
+				sent := false
+				return funcReader(func(p []byte) (int, error) {
+					if !sent {
+						sent = true
+						return copy(p, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"), nil
+					}
+					return 0, errors.New("connection reset")
+				})
+			},
+		},
+		{
+			name: "held tool arguments exceeding 8 MiB",
+			reader: func() io.Reader {
+				var b strings.Builder
+				b.WriteString(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"a","arguments":"{"}}]}}]}` + "\n\n")
+				pad := strings.Repeat("x", 512*1024)
+				for range 18 {
+					fmt.Fprintf(&b, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"b\",\"arguments\":%q}}]}}]}\n\n", pad)
+				}
+				b.WriteString("data: [DONE]\n\n")
+				return strings.NewReader(b.String())
+			},
+			wantErr: errToolArgsLimit,
+		},
+		{
+			name: "upstream error JSON frame",
+			reader: func() io.Reader {
+				return strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"backend crashed\"}}\n\n")
+			},
+			wantSubstr: "backend crashed",
+		},
 	}
-	want := []byte(`{
-		"id":"msg_test",
-		"type":"message",
-		"role":"assistant",
-		"model":"anthropic/claude-haiku-4.5",
-		"content":[
-			{"type":"text","text":"hello world"},
-			{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"a"}},
-			{"type":"tool_use","id":"call_2","name":"save","input":{"n":2}}
-		],
-		"stop_reason":"tool_use",
-		"stop_sequence":null,
-		"usage":{"input_tokens":11,"output_tokens":3}
-	}`)
-	assertJSONEqual(t, got, want)
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			_, err := TranslateStream(tc.reader(), &out, "claude")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			events := parseSSEEvents(t, out.String())
+			if hasEvent(events, "message_stop") || !hasEvent(events, "error") {
+				t.Fatalf("broken stream must emit error and no message_stop:\n%s", out.String())
+			}
+			if tc.wantSubstr != "" && !strings.Contains(out.String(), tc.wantSubstr) {
+				t.Fatalf("missing %q in:\n%s", tc.wantSubstr, out.String())
+			}
+		})
+	}
+
+	t.Run("finish_reason without DONE completes cleanly", func(t *testing.T) {
+		var out bytes.Buffer
+		_, err := TranslateStream(strings.NewReader("data: {\"choices\":[{\"delta\":{\"reasoning\":\"ponder\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"), &out, "claude")
+		if err != nil {
+			t.Fatalf("TranslateStream() error = %v", err)
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		if !strings.Contains(out.String(), `"thinking":"ponder"`) {
+			t.Fatalf("missing reasoning delta:\n%s", out.String())
+		}
+		findEvent(t, events, "message_stop")
+	})
 }
 
-func TestTranslateRequestAssistantToolOnlyContentIsEmptyString(t *testing.T) {
-	got, err := TranslateRequest([]byte(`{
-		"model":"llama3",
-		"max_tokens":8,
-		"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"a"}}]}]
-	}`))
-	if err != nil {
-		t.Fatalf("TranslateRequest() error = %v", err)
-	}
-	var payload openAIChatRequest
-	if err := json.Unmarshal(got, &payload); err != nil {
-		t.Fatalf("translated JSON: %v\n%s", err, got)
-	}
-	if len(payload.Messages) != 1 {
-		t.Fatalf("messages = %#v", payload.Messages)
-	}
-	content, ok := payload.Messages[0].Content.(string)
-	if !ok || content != "" {
-		t.Fatalf("assistant content = %#v (%T), want empty string", payload.Messages[0].Content, payload.Messages[0].Content)
-	}
-}
+type funcReader func([]byte) (int, error)
 
-func TestTranslateStreamReasoningAndMalformedChunk(t *testing.T) {
-	withFixedMessageID(t, "msg_test")
+func (f funcReader) Read(p []byte) (int, error) { return f(p) }
 
-	var reasoning bytes.Buffer
-	_, err := TranslateStream(strings.NewReader("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), &reasoning, "claude")
-	if err != nil {
-		t.Fatalf("TranslateStream(reasoning) error = %v", err)
-	}
-	if got := reasoning.String(); !strings.Contains(got, `"content_block":{"type":"thinking","thinking":""}`) || !strings.Contains(got, `"type":"thinking_delta","thinking":"think"`) {
-		t.Fatalf("reasoning stream missing thinking events:\n%s", got)
-	}
-
-	var malformed bytes.Buffer
-	_, err = TranslateStream(strings.NewReader("data: {\"choices\":\n\n"), &malformed, "claude")
-	if err == nil {
-		t.Fatal("TranslateStream(malformed) error = nil")
-	}
-	if got := malformed.String(); !strings.Contains(got, "event: error") || !strings.Contains(got, "malformed OpenAI stream chunk") {
-		t.Fatalf("malformed stream missing error event:\n%s", got)
-	}
-}
+func boolPtr(v bool) *bool    { return &v }
+func strPtr(v string) *string { return &v }
 
 func withFixedMessageID(t *testing.T, id string) {
 	t.Helper()
@@ -553,15 +1157,15 @@ func withFixedMessageID(t *testing.T, id string) {
 func assertJSONEqual(t *testing.T, got, want []byte) {
 	t.Helper()
 	var gotAny any
-	if err := json.Unmarshal(got, &gotAny); err != nil {
+	if err := decodeUseNumber(got, &gotAny); err != nil {
 		t.Fatalf("got invalid JSON: %v\n%s", err, got)
 	}
 	var wantAny any
-	if err := json.Unmarshal(want, &wantAny); err != nil {
+	if err := decodeUseNumber(want, &wantAny); err != nil {
 		t.Fatalf("want invalid JSON: %v\n%s", err, want)
 	}
-	gotCanonical, _ := json.Marshal(gotAny)
-	wantCanonical, _ := json.Marshal(wantAny)
+	gotCanonical, _ := marshalJSON(gotAny)
+	wantCanonical, _ := marshalJSON(wantAny)
 	if !bytes.Equal(gotCanonical, wantCanonical) {
 		t.Fatalf("JSON = %s, want %s", gotCanonical, wantCanonical)
 	}
@@ -599,44 +1203,43 @@ func parseSSEEvents(t *testing.T, stream string) []sseEvent {
 	return events
 }
 
-func assertWellFormedContentBlocks(t *testing.T, events []sseEvent) {
+// assertStrictSequentialBlocks enforces Anthropic's streaming invariant: at most
+// one content block open at a time, with rising indexes 0, 1, 2, ...
+func assertStrictSequentialBlocks(t *testing.T, events []sseEvent) {
 	t.Helper()
-	started := map[int]bool{}
-	stopped := map[int]bool{}
+	open := -1
+	next := 0
 	for _, event := range events {
 		switch event.name {
 		case "content_block_start":
 			index := eventIndex(t, event)
-			if started[index] {
-				t.Fatalf("content block %d started more than once", index)
+			if open != -1 {
+				t.Fatalf("content block %d started while block %d was still open", index, open)
 			}
-			if stopped[index] {
-				t.Fatalf("content block %d started after stop", index)
+			if index != next {
+				t.Fatalf("content block %d started, want rising index %d", index, next)
 			}
-			started[index] = true
+			open = index
+			next++
 		case "content_block_delta":
 			index := eventIndex(t, event)
-			if !started[index] {
-				t.Fatalf("content block %d received delta before start", index)
-			}
-			if stopped[index] {
-				t.Fatalf("content block %d received delta after stop", index)
+			if open != index {
+				t.Fatalf("delta for block %d while open block is %d", index, open)
 			}
 		case "content_block_stop":
 			index := eventIndex(t, event)
-			if !started[index] {
-				t.Fatalf("content block %d stopped before start", index)
+			if open != index {
+				t.Fatalf("stop for block %d while open block is %d", index, open)
 			}
-			if stopped[index] {
-				t.Fatalf("content block %d stopped more than once", index)
+			open = -1
+		case "message_delta", "message_stop":
+			if open != -1 {
+				t.Fatalf("%s arrived with block %d still open", event.name, open)
 			}
-			stopped[index] = true
 		}
 	}
-	for index := range started {
-		if !stopped[index] {
-			t.Fatalf("content block %d was not stopped", index)
-		}
+	if open != -1 {
+		t.Fatalf("stream ended with block %d still open", open)
 	}
 }
 
@@ -648,34 +1251,20 @@ func assertEventIndexes(t *testing.T, events []sseEvent, name string, want []int
 			got = append(got, eventIndex(t, event))
 		}
 	}
-	if len(got) != len(want) {
+	if !slices.Equal(got, want) {
 		t.Fatalf("%s indexes = %#v, want %#v", name, got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("%s indexes = %#v, want %#v", name, got, want)
-		}
 	}
 }
 
 func partialJSONByIndex(t *testing.T, events []sseEvent) map[int]string {
-	t.Helper()
-	out := map[int]string{}
-	for _, event := range events {
-		if event.name != "content_block_delta" {
-			continue
-		}
-		delta, ok := event.data["delta"].(map[string]any)
-		if !ok || delta["type"] != "input_json_delta" {
-			continue
-		}
-		partial, _ := delta["partial_json"].(string)
-		out[eventIndex(t, event)] += partial
-	}
-	return out
+	return deltaByIndex(t, events, "input_json_delta", "partial_json")
 }
 
 func textByIndex(t *testing.T, events []sseEvent) map[int]string {
+	return deltaByIndex(t, events, "text_delta", "text")
+}
+
+func deltaByIndex(t *testing.T, events []sseEvent, deltaType, field string) map[int]string {
 	t.Helper()
 	out := map[int]string{}
 	for _, event := range events {
@@ -683,30 +1272,35 @@ func textByIndex(t *testing.T, events []sseEvent) map[int]string {
 			continue
 		}
 		delta, ok := event.data["delta"].(map[string]any)
-		if !ok || delta["type"] != "text_delta" {
+		if !ok || delta["type"] != deltaType {
 			continue
 		}
-		text, _ := delta["text"].(string)
-		out[eventIndex(t, event)] += text
+		val, _ := delta[field].(string)
+		out[eventIndex(t, event)] += val
 	}
 	return out
 }
 
 func stopReason(t *testing.T, events []sseEvent) string {
 	t.Helper()
-	for _, event := range events {
-		if event.name != "message_delta" {
-			continue
+	delta := findEvent(t, events, "message_delta").data["delta"].(map[string]any)
+	reason, _ := delta["stop_reason"].(string)
+	return reason
+}
+
+func findEvent(t *testing.T, events []sseEvent, name string) sseEvent {
+	t.Helper()
+	for _, ev := range events {
+		if ev.name == name {
+			return ev
 		}
-		delta, ok := event.data["delta"].(map[string]any)
-		if !ok {
-			t.Fatalf("message_delta missing delta: %#v", event.data)
-		}
-		reason, _ := delta["stop_reason"].(string)
-		return reason
 	}
-	t.Fatal("message_delta not found")
-	return ""
+	t.Fatalf("event %q not found", name)
+	return sseEvent{}
+}
+
+func hasEvent(events []sseEvent, name string) bool {
+	return slices.ContainsFunc(events, func(ev sseEvent) bool { return ev.name == name })
 }
 
 func eventIndex(t *testing.T, event sseEvent) int {
