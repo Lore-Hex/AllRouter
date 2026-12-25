@@ -1588,6 +1588,11 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c9","function":{"name":"tenth","arguments":"{\"x\":"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c9","function":{"arguments":"1}"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":5,"id":"c9","function":{"name":"eleventh","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":6,"function":{"name":"twelfth","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":6,"id":"c12","function":{"name":"","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c12","function":{"name":"13th","arguments":"{\"x\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":6,"id":"c12","function":{"arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":7,"id":" ","function":{"name":"14th","arguments":"{}"}}]}}]}`,
 		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 		`data: [DONE]`,
 	}, "m", nil)
@@ -1596,12 +1601,12 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 	for _, item := range finalStreamOutput(t, events) {
 		call := item.(map[string]any)
 		got = append(got, fmt.Sprint(call["name"], call["arguments"]))
-		if ids[call["call_id"]] {
-			t.Errorf("two calls have the ID %v", call["call_id"])
+		if id := call["call_id"]; ids[id] || strings.TrimSpace(fmt.Sprint(id)) == "" {
+			t.Errorf("the ID %q is empty or used twice", id)
 		}
 		ids[call["call_id"]] = true
 	}
-	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}"}; !slices.Equal(got, want) {
+	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}", "twelfth{}", `13th{"x":1}`, "14th{}"}; !slices.Equal(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }

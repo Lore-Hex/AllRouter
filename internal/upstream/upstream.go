@@ -216,12 +216,36 @@ func NewTrustedRouterWithOptions(opts TrustedRouterOptions) (*TrustedRouter, err
 		opts:      opts,
 		telemetry: opts.VerifyCloud != config.VerifyCloudAlways && telemetryEnabled(os.Getenv, opts.BaseURL, opts.CatalogURL),
 	}
+	for name, address := range map[string]*string{"-tr-base-url": &tr.opts.BaseURL, "-tr-catalog-url": &tr.opts.CatalogURL} {
+		if err := cleanCloudURL(address); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+	}
 	client, err := trustedrouter.NewClient(tr.sdkOptions(nil))
 	if err != nil {
 		return nil, err
 	}
 	tr.client = client
 	return tr, nil
+}
+
+// cleanCloudURL checks an address of the cloud and removes a user and password:
+// the SDK sends its key in a header, and its errors repeat the address.
+func cleanCloudURL(address *string) error {
+	if strings.TrimSpace(*address) == "" {
+		*address = ""
+		return nil
+	}
+	parsed, err := config.ParseURL(*address)
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(*address, "://") {
+		return errors.New("the address must begin with https:// (or http://)")
+	}
+	parsed.User = nil
+	*address = parsed.String()
+	return nil
 }
 
 // sdkOptions disables SDK retries and timeouts for proxy semantics.

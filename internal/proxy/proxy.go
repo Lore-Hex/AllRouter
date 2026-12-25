@@ -185,7 +185,7 @@ func (s *Server) WarmPricingCatalog() {
 			s.models.clearFailure()
 			continue
 		}
-		logf("savings: pricing catalog warm failed: %v", err)
+		logf("savings: pricing catalog warm failed: %s", localErrorMessage(err))
 	}
 }
 
@@ -837,6 +837,8 @@ var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has
 // only begins with "API error:" is about the model.
 var apiFor = regexp.MustCompile(`\b(?:api|endpoint)\s+(?:for|of|with|on)\W+(?:(?:the|this|requested|model)\W+)*$`)
 
+var insideName = regexp.MustCompile(`[\w./-]$`)
+
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	var payload struct {
 		Error struct {
@@ -874,6 +876,9 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 			}
 			start := end + i
 			end = start + len(name)
+			if name == "model" && insideName.MatchString(text[:start]) {
+				continue // as in my-model
+			}
 			if missingAfter.MatchString(text[end:]) && !apiFor.MatchString(text[:start]) {
 				return true
 			}
@@ -1485,7 +1490,7 @@ func trustedRouterError(err error) (int, string) {
 		}
 		return status, trErr.Message
 	}
-	return http.StatusBadGateway, err.Error()
+	return http.StatusBadGateway, localErrorMessage(err)
 }
 
 func passthroughEndpointNotFound(endpoint endpointFamily, err error) bool {
@@ -1871,7 +1876,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			return sseIgnore, eventType, data
 		}
 	case "", "message", "usage":
-		if payload.Choices == nil && payload.Content == nil && len(payload.Usage) > 0 {
+		if payload.Choices == nil && isEmptyJSON(payload.Content) && len(payload.Usage) > 0 {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
 	}
@@ -1888,6 +1893,14 @@ type ssePartText struct {
 
 func hasText(parts ...ssePartText) bool {
 	return slices.ContainsFunc(parts, func(p ssePartText) bool { return p.Text != "" || p.Refusal != "" })
+}
+
+func isEmptyJSON(raw json.RawMessage) bool {
+	switch string(bytes.Join(bytes.Fields(raw), nil)) {
+	case "", "null", "[]", `""`:
+		return true
+	}
+	return false
 }
 
 func hasStreamErrorValue(raw json.RawMessage) bool {

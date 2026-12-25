@@ -321,6 +321,11 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 		return nil, errors.New("upstream stream exceeded maximum tool calls")
 	}
 	tc := &streamToolCall{}
+	for index, replaced := range s.toolByIndex {
+		if replaced == known {
+			s.toolByIndex[index] = tc
+		}
+	}
 	if td.Index != nil {
 		s.toolByIndex[*td.Index] = tc
 	}
@@ -362,7 +367,7 @@ func (s *streamWriter) openToolCall(tc *streamToolCall) {
 	tc.outputIndex = s.nextOutputIndex
 	s.nextOutputIndex++
 	tc.meta = s.state.tools.resolve(tc.rawName)
-	tc.callID = tc.upstreamID
+	tc.callID = strings.TrimSpace(tc.upstreamID)
 	if tc.callID == "" || s.usedCallIDs[tc.callID] {
 		tc.callID = fmt.Sprintf("call_%s_%d", s.suffix, tc.outputIndex)
 	}

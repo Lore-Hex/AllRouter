@@ -1736,6 +1736,20 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 			`{"index":0,"function":{"arguments":"1}"}}`,
 			`{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}`,
 		}, []string{`first{"x":1}`, "text", "second{}"}},
+		"text before and after a call that waits": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"first","arguments":"{"}}`,
+			`text`,
+			`{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}`,
+			`text`,
+			`{"index":0,"function":{"arguments":"}"}}`,
+		}, []string{"first{}", "text", "second{}", "text"}},
+		"name after the arguments of a call that waits": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{"}}`,
+			`{"index":1,"id":"c1","function":{"arguments":"{}"}}`,
+			`{"index":0,"function":{"arguments":"}"}}`,
+			`text`,
+			`{"index":1,"id":"c1","function":{"name":"second","arguments":""}}`,
+		}, []string{"lead{}", "second{}", "text"}},
 		"text after a replaced call without arguments": {[]string{
 			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{}"}}`,
 			`{"index":1,"function":{"name":"first","arguments":""}}`,
@@ -1797,29 +1811,57 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 func TestTranslateStreamSendsTextOnceTheCallsAreComplete(t *testing.T) {
 	t.Parallel()
 
-	var out strings.Builder
-	var beforeTheEnd string
-	reads := 0
-	in := funcReader(func(p []byte) (int, error) {
-		switch reads++; reads {
-		case 1:
-			return copy(p, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"first","arguments":"{}"}}]}}]}
-
-data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}]}}]}
-
-data: {"choices":[{"delta":{"content":"hello"}}]}
-
-`), nil
-		case 2:
-			beforeTheEnd = out.String()
-			return copy(p, "data: [DONE]\n\n"), nil
-		}
-		return 0, io.EOF
-	})
-	if _, err := TranslateStream(in, &out, "m"); err != nil {
-		t.Fatal(err)
+	for name, calls := range map[string][]string{
+		"two calls": {
+			`{"index":0,"id":"c0","function":{"name":"first","arguments":"{}"}}`,
+			`{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}`,
+		},
+		"a call that waits is replaced": {
+			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{"}}`,
+			`{"index":1,"function":{"name":"first","arguments":""}}`,
+			`{"index":1,"function":{"name":"second","arguments":"{}"}}`,
+			`{"index":0,"function":{"arguments":"}"}}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var first, out strings.Builder
+			for _, call := range calls {
+				first.WriteString(`data: {"choices":[{"delta":{"tool_calls":[` + call + `]}}]}` + "\n\n")
+			}
+			first.WriteString(`data: {"choices":[{"delta":{"content":"hello"}}]}` + "\n\n")
+			var beforeTheEnd string
+			reads := 0
+			in := funcReader(func(p []byte) (int, error) {
+				switch reads++; reads {
+				case 1:
+					return copy(p, first.String()), nil
+				case 2:
+					beforeTheEnd = out.String()
+					return copy(p, "data: [DONE]\n\n"), nil
+				}
+				return 0, io.EOF
+			})
+			if _, err := TranslateStream(in, &out, "m"); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(beforeTheEnd, "hello") {
+				t.Fatalf("the text waited for the end of the stream:\n%s", beforeTheEnd)
+			}
+		})
 	}
-	if !strings.Contains(beforeTheEnd, "hello") {
-		t.Fatalf("the text waited for the end of the stream:\n%s", beforeTheEnd)
+}
+
+func TestTranslateStreamLimitsTheCallsThatWait(t *testing.T) {
+	t.Parallel()
+
+	var in, out strings.Builder
+	in.WriteString(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"lead","arguments":"{"}}]}}]}` + "\n\n")
+	for i := range maxHeldToolCalls + 1 {
+		fmt.Fprintf(&in, `data: {"choices":[{"delta":{"tool_calls":[{"index":%d,"id":"d%d","function":{"name":"next","arguments":"{}"}}]}}]}`+"\n\n", i+1, i)
+	}
+	in.WriteString("data: [DONE]\n\n")
+	if _, err := TranslateStream(strings.NewReader(in.String()), &out, "m"); !errors.Is(err, errToolArgsLimit) {
+		t.Fatalf("err = %v, want %v", err, errToolArgsLimit)
 	}
 }

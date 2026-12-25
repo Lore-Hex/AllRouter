@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1243,6 +1244,7 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 			{"cannot be found", http.StatusNotFound, "x", `{"error":{"message":"Model x cannot be found."}}`},
 			{"currently not", http.StatusNotFound, "x", `{"error":{"message":"Model 'x' is currently not available."}}`},
 			{"not currently", http.StatusNotFound, "x", `{"error":{"message":"Model 'x' is not currently loaded."}}`},
+			{"with a folder", http.StatusNotFound, "x", `{"error":{"message":"The model org/x does not exist"}}`},
 			{"API error", http.StatusNotFound, "x", `{"error":{"message":"API error: model 'x' not found"}}`},
 			{"endpoint error", http.StatusNotFound, "x", `{"error":{"message":"The chat endpoint says: x does not exist"}}`},
 			{"unknown model", http.StatusBadRequest, "qwen", `{"error":{"message":"UNKNOWN MODEL qwen"}}`},
@@ -1275,6 +1277,31 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 	})
 }
 
+func TestMissingModelIsNotReadOutOfAnotherName(t *testing.T) {
+	t.Parallel()
+
+	for message, want := range map[string]bool{
+		"The Responses API for model my-model is currently not available.": false,
+		"The endpoint for org/model does not exist":                        false,
+		"API error: model my-model not found":                              true,
+		"The requested model does not exist: my-model or org/model":        true,
+	} {
+		body, _ := json.Marshal(map[string]any{"error": map[string]string{"message": message}})
+		if got := bodyMentionsModelNotFound(body, "my-model") || bodyMentionsModelNotFound(body, "org/model"); got != want {
+			t.Errorf("%q: missing = %v, want %v", message, got, want)
+		}
+	}
+}
+
+func TestCloudErrorsHideTheUserOfAnAddress(t *testing.T) {
+	t.Parallel()
+
+	_, message := trustedRouterError(&url.Error{Op: "Get", URL: "https://samplepw@cloud.test/v1/models", Err: errors.New("offline")})
+	if strings.Contains(message, "samplepw") || !strings.Contains(message, "cloud.test") {
+		t.Fatalf("message = %q", message)
+	}
+}
+
 func TestOpeningEventsAreNotAnswers(t *testing.T) {
 	t.Parallel()
 
@@ -1282,6 +1309,9 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 		`{"usage":{"prompt_tokens":1}}`:                                                                                   sseIgnore,
 		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
 		`{"type":"usage","usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
+		`{"type":"message","content":[ ],"usage":{"input_tokens":1}}`:                                                     sseIgnore,
+		`{"type":"message","content":null,"usage":{"input_tokens":1}}`:                                                    sseIgnore,
+		`{"type":"message","content":"hello","usage":{"input_tokens":1}}`:                                                 sseContent,
 		`{"type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":1}}`:                        sseContent,
 		`{"type":"message","usage":{"prompt_tokens":1}}`:                                                                  sseIgnore,
 		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`:                         sseContent,

@@ -110,9 +110,12 @@ func (c *streamToolCall) isNewCall(deltaID, deltaName string) bool {
 	return deltaName != "" && c.json.complete()
 }
 
-type heldContent struct {
+// heldItem is text, thinking or a tool call that waits until the calls before
+// it have all their arguments.
+type heldItem struct {
 	kind string
 	text strings.Builder
+	call *streamToolCall
 }
 
 type streamTranslator struct {
@@ -124,10 +127,10 @@ type streamTranslator struct {
 	openBlockIndex       int
 	activeTool           *streamToolCall
 	toolsByIndex         map[int]*streamToolCall
-	heldTools            []*streamToolCall
 	usedToolIDs          map[string]bool
+	held                 []*heldItem // in the order of arrival
+	heldToolCalls        int
 	bufferedToolBytes    int
-	heldContent          []heldContent
 	bufferedContentBytes int
 	sawAnyTool           bool
 	usage                Usage
@@ -240,10 +243,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 	if err := state.closeBlock(); err != nil {
 		return state.usage, err
 	}
-	if err := state.flushHeldTools(); err != nil {
-		return state.usage, err
-	}
-	if err := state.flushHeldContent(); err != nil {
+	if err := state.flushHeld(); err != nil {
 		return state.usage, err
 	}
 	if err := state.closeBlock(); err != nil {
@@ -337,8 +337,10 @@ func (s *streamTranslator) closeBlock() error {
 
 // awaitsToolArgs reports whether a tool call may still receive arguments.
 func (s *streamTranslator) awaitsToolArgs() bool {
-	awaits := func(c *streamToolCall) bool { return !c.closed && !c.json.complete() }
-	return s.activeTool != nil && awaits(s.activeTool) || slices.ContainsFunc(s.heldTools, awaits)
+	awaits := func(c *streamToolCall) bool {
+		return c != nil && !c.closed && (!c.json.complete() || c.name == "" && !c.started)
+	}
+	return awaits(s.activeTool) || slices.ContainsFunc(s.held, func(item *heldItem) bool { return awaits(item.call) })
 }
 
 func (s *streamTranslator) writeContentDelta(kind, text string) error {
@@ -349,29 +351,39 @@ func (s *streamTranslator) writeContentDelta(kind, text string) error {
 			return errHeldContentLimit
 		}
 		s.bufferedContentBytes += len(text)
-		if n := len(s.heldContent); n > 0 && s.heldContent[n-1].kind == kind {
-			s.heldContent[n-1].text.WriteString(text)
-		} else {
-			s.heldContent = append(s.heldContent, heldContent{kind: kind})
-			s.heldContent[len(s.heldContent)-1].text.WriteString(text)
+		if n := len(s.held); n == 0 || s.held[n-1].kind != kind {
+			s.held = append(s.held, &heldItem{kind: kind})
 		}
+		s.held[len(s.held)-1].text.WriteString(text)
 		return nil
 	}
-	if err := s.flushHeldContent(); err != nil {
+	if err := s.flushHeld(); err != nil {
 		return err
 	}
 	return s.emitContentDelta(kind, text)
 }
 
-func (s *streamTranslator) flushHeldContent() error {
-	if len(s.heldContent) == 0 {
-		return nil
-	}
-	held := s.heldContent
-	s.heldContent = nil
-	s.bufferedContentBytes = 0
-	for i := range held {
-		if err := s.emitContentDelta(held[i].kind, held[i].text.String()); err != nil {
+func (s *streamTranslator) flushHeld() error {
+	held := s.held
+	s.held, s.heldToolCalls, s.bufferedToolBytes, s.bufferedContentBytes = nil, 0, 0, 0
+	for _, item := range held {
+		if item.call == nil {
+			if err := s.emitContentDelta(item.kind, item.text.String()); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := s.closeBlock(); err != nil {
+			return err
+		}
+		args := item.call.args.String()
+		item.call.args.Reset()
+		s.openKind = "tool_use"
+		s.activeTool = item.call
+		if err := s.emitActiveTool(item.call, args); err != nil {
+			return err
+		}
+		if err := s.closeBlock(); err != nil {
 			return err
 		}
 	}
@@ -385,9 +397,6 @@ func (s *streamTranslator) emitContentDelta(kind, text string) error {
 	}
 	if s.openKind != kind {
 		if err := s.closeBlock(); err != nil {
-			return err
-		}
-		if err := s.flushHeldTools(); err != nil {
 			return err
 		}
 		if err := s.openBlock(kind, block); err != nil {
@@ -412,12 +421,6 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 		call.closed = true
 		call = nil
 	}
-	if call == nil && !s.awaitsToolArgs() {
-		// Text that came before this call also goes out before it.
-		if err := s.flushHeldContent(); err != nil {
-			return err
-		}
-	}
 	if call != nil && call.closed {
 		return nil
 	}
@@ -426,13 +429,17 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 	if call == nil {
 		call = &streamToolCall{id: deltaID, name: deltaName}
 		s.toolsByIndex[delta.Index] = call
-		if s.openKind == "tool_use" || len(s.heldTools) > 0 {
+		if s.awaitsToolArgs() {
 			// Hold concurrent tool calls so blocks emit strictly one at a time.
-			if len(s.heldTools) >= maxHeldToolCalls {
+			if s.heldToolCalls >= maxHeldToolCalls {
 				return errToolArgsLimit
 			}
-			s.heldTools = append(s.heldTools, call)
+			s.heldToolCalls++
+			s.held = append(s.held, &heldItem{kind: "tool_use", call: call})
 		} else {
+			if err := s.flushHeld(); err != nil {
+				return err
+			}
 			if err := s.closeBlock(); err != nil {
 				return err
 			}
@@ -495,27 +502,6 @@ func (s *streamTranslator) emitActiveTool(call *streamToolCall, args string) err
 	call.argsBytes += len(args)
 	call.json.feed(args)
 	return s.writeDelta(inputJSONDelta{Type: "input_json_delta", PartialJSON: args})
-}
-
-func (s *streamTranslator) flushHeldTools() error {
-	for _, call := range s.heldTools {
-		args := call.args.String()
-		s.bufferedToolBytes -= len(args)
-		call.args.Reset()
-		call.argsBytes = 0
-		call.json = jsonTracker{}
-
-		s.openKind = "tool_use"
-		s.activeTool = call
-		if err := s.emitActiveTool(call, args); err != nil {
-			return err
-		}
-		if err := s.closeBlock(); err != nil {
-			return err
-		}
-	}
-	s.heldTools = nil
-	return nil
 }
 
 func upstreamErrorMessage(raw json.RawMessage, fallback string) string {
