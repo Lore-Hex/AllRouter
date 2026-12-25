@@ -37,6 +37,10 @@ type translation struct {
 	// needed reports whether a request uses something that local servers
 	// accept in their own version of the API and then silently ignore.
 	needed func(body []byte) bool
+	// checkNative, when set, checks a 2xx native answer (a JSON body or the
+	// data payload of an opening response.created event) for fields the request
+	// required the server to honor.
+	checkNative func(body []byte) func([]byte) error
 	// request converts a request body to chat completions and returns the
 	// reply translators for that request.
 	request func(body []byte) ([]byte, reply, error)
@@ -62,6 +66,12 @@ func nativeFirst(family endpointFamily, path string, t translation, decision pol
 			}
 			switch verdict {
 			case nativeServed:
+				if t.checkNative != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					if check := t.checkNative(body); check != nil {
+						checked, err := checkNativeState(ctx, resp, check)
+						return checked, nil, err
+					}
+				}
 				return resp, nil, nil
 			case nativeMissing:
 				_ = resp.Body.Close()
@@ -109,6 +119,13 @@ func translated(ctx context.Context, backend *localBackend, t translation, body 
 		return resp, nil, err
 	}
 	if isEventStream(resp.Header) {
+		if err := inspectEventStream(ctx, resp, nil); err != nil {
+			_ = resp.Body.Close()
+			return nil, nil, &afterResponseError{err: err}
+		}
+		if resp.StatusCode >= 300 {
+			return resp, nil, nil
+		}
 		resp, usage := translateStream(resp, func(r io.Reader, w io.Writer) (usageCapture, error) {
 			return rep.stream(r, w, decision.View.Model)
 		})
@@ -128,6 +145,65 @@ func translated(ctx context.Context, backend *localBackend, t translation, body 
 	}
 	setBody(resp, converted)
 	return resp, func() usageCapture { return usage }, nil
+}
+
+// checkNativeState ensures a 2xx native Responses answer honors stateful
+// request references (previous_response_id, conversation) before serving it.
+func checkNativeState(ctx context.Context, resp *http.Response, check func([]byte) error) (*http.Response, error) {
+	if isEventStream(resp.Header) {
+		var (
+			stateChecked bool
+			stateErr     error
+		)
+		err := inspectEventStream(ctx, resp, func(eventType string, data []byte, verdict sseVerdict) bool {
+			if stateChecked {
+				return true
+			}
+			if eventType == "response.created" {
+				stateChecked = true
+				if cerr := check(data); cerr != nil {
+					stateErr = cerr
+					return false
+				}
+				return true
+			}
+			if verdict == sseContent {
+				stateChecked = true
+				stateErr = check(nil)
+				return false
+			}
+			return true
+		})
+		if stateErr != nil {
+			_ = resp.Body.Close()
+			return errorResponse(stateErr), nil
+		}
+		if err != nil {
+			_ = resp.Body.Close()
+			return nil, &afterResponseError{err: err}
+		}
+		if resp.StatusCode >= 300 {
+			return resp, nil
+		}
+		if !stateChecked {
+			if cerr := check(nil); cerr != nil {
+				_ = resp.Body.Close()
+				return errorResponse(cerr), nil
+			}
+		}
+		resp.Body = inspectedStreamBody{ReadCloser: resp.Body}
+		return resp, nil
+	}
+	raw, err := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, &afterResponseError{err: err}
+	}
+	if err := check(raw); err != nil {
+		return errorResponse(err), nil
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	return resp, nil
 }
 
 type nativeVerdict int

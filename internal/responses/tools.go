@@ -13,6 +13,7 @@ const (
 	toolFunction toolKind = iota
 	toolCustom
 	toolLocalShell
+	toolToolSearch
 )
 
 type toolMeta struct {
@@ -53,6 +54,8 @@ func (r *toolRegistry) registerTool(kind toolKind, ns, name string) toolMeta {
 		sent = r.allocateName(name, "custom\x00"+name, false)
 	case toolLocalShell:
 		sent = r.allocateName("local_shell", "local_shell", true)
+	case toolToolSearch:
+		sent = r.allocateName("tool_search", "tool_search", true)
 	}
 	meta := toolMeta{kind: kind, sent: sent, name: name, namespace: ns}
 	r.bySent[sent] = meta
@@ -132,23 +135,23 @@ var (
 	}
 )
 
-// buildTools converts Responses tools to chat completions tools and populates
+// buildTools converts Responses tools (including tools revealed by
+// tool_search_output items in input) to chat completions tools and populates
 // the registry. Hosted and unknown tool types are left out because a local
 // server cannot execute them.
 func buildTools(rawTools []any, rawInput any) (*toolRegistry, []map[string]any, error) {
 	reg := newToolRegistry()
 
-	// Reserve bare names from top-level tools and replayed history first so
-	// generated namespaced names never collide with them.
+	// Reserve bare names from top-level tools, tool_search_output tools, and
+	// replayed history first so generated namespaced names never collide with them.
 	items, _ := inputItemsSlice(rawInput)
-	for _, list := range [][]any{rawTools, items} {
-		for _, item := range list {
-			m, _ := item.(map[string]any)
-			typ := stringVal(m["type"])
-			if typ == "function" || typ == "custom" || typ == "custom_tool_call" || (typ == "function_call" && trimStr(m["namespace"]) == "") {
-				if name := trimStr(functionSource(m)["name"]); isValidToolName(name) {
-					reg.reserved[name] = true
-				}
+	reg.reserveBareNames(rawTools)
+	reg.reserveBareNames(items)
+	for _, item := range items {
+		m, _ := item.(map[string]any)
+		if stringVal(m["type"]) == "tool_search_output" {
+			if found, ok := m["tools"].([]any); ok {
+				reg.reserveBareNames(found)
 			}
 		}
 	}
@@ -159,54 +162,130 @@ func buildTools(rawTools []any, rawInput any) (*toolRegistry, []map[string]any, 
 		if !ok {
 			return nil, nil, badRequest(fmt.Sprintf("tools[%d] must be an object", i))
 		}
-		switch stringVal(m["type"]) {
-		case "function":
-			tool, err := reg.addFunctionTool(m, "", "")
-			if err != nil {
+		if err := reg.addTool(m, fmt.Sprintf("tools[%d]", i), &chatTools, false); err != nil {
+			return nil, nil, err
+		}
+	}
+	for i, item := range items {
+		m, _ := item.(map[string]any)
+		if stringVal(m["type"]) != "tool_search_output" {
+			continue
+		}
+		found, _ := m["tools"].([]any)
+		for j, sub := range found {
+			sm, ok := sub.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := reg.addTool(sm, fmt.Sprintf("input[%d].tools[%d]", i, j), &chatTools, true); err != nil {
 				return nil, nil, err
 			}
-			chatTools = append(chatTools, tool)
-
-		case "namespace":
-			ns := trimStr(m["name"])
-			inner, ok := m["tools"].([]any)
-			if ns == "" || !ok {
-				return nil, nil, badRequest(fmt.Sprintf("tools[%d] namespace requires name and tools array", i))
-			}
-			prefix := ""
-			if nsDesc := trimStr(m["description"]); nsDesc != "" {
-				prefix = "Part of the " + ns + " tools: " + nsDesc
-			}
-			for j, sub := range inner {
-				subMap, ok := sub.(map[string]any)
-				if !ok {
-					return nil, nil, badRequest(fmt.Sprintf("tools[%d].tools[%d] must be an object", i, j))
-				}
-				if subType := stringVal(subMap["type"]); subType != "" && subType != "function" {
-					continue
-				}
-				tool, err := reg.addFunctionTool(subMap, ns, prefix)
-				if err != nil {
-					return nil, nil, err
-				}
-				chatTools = append(chatTools, tool)
-			}
-
-		case "custom":
-			origName := trimStr(m["name"])
-			if origName == "" {
-				return nil, nil, badRequest(fmt.Sprintf("tools[%d].name is required for custom tool", i))
-			}
-			meta := reg.registerTool(toolCustom, "", origName)
-			desc := joinNonEmpty("\n\n", stringVal(m["description"]), formatDescription(m["format"]))
-			chatTools = append(chatTools, chatToolDef(meta.sent, desc, customToolParams, false))
-
-		case "local_shell":
-			meta := reg.registerTool(toolLocalShell, "", "local_shell")
-			chatTools = append(chatTools, chatToolDef(meta.sent, "Execute a shell command locally.", localShellToolParams, false))
 		}
 	}
 	return reg, chatTools, nil
+}
+
+func (r *toolRegistry) reserveBareNames(list []any) {
+	for _, item := range list {
+		m, _ := item.(map[string]any)
+		typ := stringVal(m["type"])
+		if typ == "function" || typ == "custom" || typ == "custom_tool_call" || (typ == "function_call" && trimStr(m["namespace"]) == "") {
+			if name := trimStr(functionSource(m)["name"]); isValidToolName(name) {
+				r.reserved[name] = true
+			}
+		}
+	}
+}
+
+func (r *toolRegistry) addTool(m map[string]any, label string, chatTools *[]map[string]any, skipDupes bool) error {
+	switch stringVal(m["type"]) {
+	case "function":
+		if skipDupes {
+			if name := trimStr(functionSource(m)["name"]); name != "" {
+				if _, exists := r.find(toolFunction, "", name); exists {
+					return nil
+				}
+			}
+		}
+		tool, err := r.addFunctionTool(m, "", "")
+		if err != nil {
+			return err
+		}
+		*chatTools = append(*chatTools, tool)
+
+	case "namespace":
+		ns := trimStr(m["name"])
+		inner, ok := m["tools"].([]any)
+		if ns == "" || !ok {
+			return badRequest(label + " namespace requires name and tools array")
+		}
+		prefix := ""
+		if nsDesc := trimStr(m["description"]); nsDesc != "" {
+			prefix = "Part of the " + ns + " tools: " + nsDesc
+		}
+		for j, sub := range inner {
+			subMap, ok := sub.(map[string]any)
+			if !ok {
+				return badRequest(fmt.Sprintf("%s.tools[%d] must be an object", label, j))
+			}
+			if subType := stringVal(subMap["type"]); subType != "" && subType != "function" {
+				continue
+			}
+			if skipDupes {
+				if name := trimStr(functionSource(subMap)["name"]); name != "" {
+					if _, exists := r.find(toolFunction, ns, name); exists {
+						continue
+					}
+				}
+			}
+			tool, err := r.addFunctionTool(subMap, ns, prefix)
+			if err != nil {
+				return err
+			}
+			*chatTools = append(*chatTools, tool)
+		}
+
+	case "custom":
+		origName := trimStr(m["name"])
+		if origName == "" {
+			return badRequest(label + ".name is required for custom tool")
+		}
+		if skipDupes {
+			if _, exists := r.find(toolCustom, "", origName); exists {
+				return nil
+			}
+		}
+		meta := r.registerTool(toolCustom, "", origName)
+		desc := joinNonEmpty("\n\n", stringVal(m["description"]), formatDescription(m["format"]))
+		*chatTools = append(*chatTools, chatToolDef(meta.sent, desc, customToolParams, false))
+
+	case "local_shell":
+		if skipDupes {
+			if _, exists := r.find(toolLocalShell, "", "local_shell"); exists {
+				return nil
+			}
+		}
+		meta := r.registerTool(toolLocalShell, "", "local_shell")
+		*chatTools = append(*chatTools, chatToolDef(meta.sent, "Execute a shell command locally.", localShellToolParams, false))
+
+	case "tool_search":
+		if trimStr(m["execution"]) != "client" {
+			return nil
+		}
+		if skipDupes {
+			if _, exists := r.find(toolToolSearch, "", "tool_search"); exists {
+				return nil
+			}
+		}
+		params, ok := m["parameters"].(map[string]any)
+		if !ok || len(params) == 0 {
+			params = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		strict, _ := m["strict"].(bool)
+		meta := r.registerTool(toolToolSearch, "", "tool_search")
+		*chatTools = append(*chatTools, chatToolDef(meta.sent, stringVal(m["description"]), params, strict))
+	}
+	return nil
 }
 
 func (r *toolRegistry) addFunctionTool(m map[string]any, ns, descPrefix string) (map[string]any, error) {
@@ -274,7 +353,7 @@ func (r *toolRegistry) translateToolChoice(choice any, chatTools []map[string]an
 
 	case map[string]any:
 		switch typ := trimStr(v["type"]); typ {
-		case "function", "custom", "local_shell":
+		case "function", "custom", "local_shell", "tool_search":
 			sent, err := r.resolveNamedChoice(typ, v)
 			if err != nil {
 				return nil, nil, err
@@ -306,6 +385,8 @@ func (r *toolRegistry) resolveNamedChoice(typ string, v map[string]any) (string,
 		kind = toolCustom
 	case "local_shell":
 		kind, name = toolLocalShell, "local_shell"
+	case "tool_search":
+		kind, name = toolToolSearch, "tool_search"
 	default:
 		return "", badRequest(fmt.Sprintf("unsupported tool_choice type %q", typ))
 	}

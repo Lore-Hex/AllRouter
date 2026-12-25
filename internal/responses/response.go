@@ -91,11 +91,11 @@ func (u *chatUsage) toResponseUsage() map[string]any {
 }
 
 type responseParams struct {
-	id, model, status        string
-	createdAt                int64
-	output                   []any
-	usage                    *chatUsage
-	incompleteReason, errMsg string
+	id, model, status                 string
+	createdAt                         int64
+	output                            []any
+	usage                             *chatUsage
+	incompleteReason, errCode, errMsg string
 }
 
 func buildResponseObject(state *State, p responseParams) map[string]any {
@@ -109,7 +109,15 @@ func buildResponseObject(state *State, p responseParams) map[string]any {
 		obj["output"] = []any{}
 	}
 	if p.errMsg != "" {
-		obj["error"] = map[string]any{"code": "server_error", "message": p.errMsg}
+		code := p.errCode
+		if code == "" {
+			if isContextOverflow(p.errMsg) {
+				code = "context_length_exceeded"
+			} else {
+				code = "server_error"
+			}
+		}
+		obj["error"] = map[string]any{"code": code, "message": p.errMsg}
 	}
 	if p.incompleteReason != "" {
 		obj["incomplete_details"] = map[string]any{"reason": p.incompleteReason}
@@ -205,7 +213,7 @@ func messageOutputItem(id, status, text string) map[string]any {
 	return map[string]any{"id": id, "type": "message", "status": status, "role": "assistant", "content": itemParts(status, outputTextPart(text))}
 }
 
-var toolItemPrefixes = [...]string{toolFunction: "fc", toolCustom: "ctc", toolLocalShell: "lsh"}
+var toolItemPrefixes = [...]string{toolFunction: "fc", toolCustom: "ctc", toolLocalShell: "lsh", toolToolSearch: "tsc"}
 
 func toolItemID(kind toolKind, suffix string, idx int) string {
 	return fmt.Sprintf("%s_%s_%d", toolItemPrefixes[kind], suffix, idx)
@@ -221,6 +229,10 @@ func toolCallOutputItem(meta toolMeta, id, callID, status, payload string) map[s
 	case toolLocalShell:
 		item["type"] = "local_shell_call"
 		item["action"] = parseLocalShellAction(payload)
+	case toolToolSearch:
+		item["type"] = "tool_search_call"
+		item["execution"] = "client"
+		item["arguments"] = parseToolSearchArguments(payload)
 	default:
 		if status != "in_progress" && payload == "" {
 			payload = "{}"
@@ -233,6 +245,37 @@ func toolCallOutputItem(meta toolMeta, id, callID, status, payload string) map[s
 		}
 	}
 	return item
+}
+
+func parseToolSearchArguments(rawArgs string) map[string]any {
+	var m map[string]any
+	if err := decodeUseNumber([]byte(rawArgs), &m); err == nil && m != nil {
+		return m
+	}
+	return map[string]any{}
+}
+
+var contextOverflowPhrases = []string{
+	"exceed_context_size_error",
+	"context_length_exceeded",
+	"available context size",
+	"maximum context length",
+	"greater than the context length",
+	"exceeds the context window",
+	"exceeds the model's context",
+	"longer than the model's context",
+	"prompt is too long",
+	"input is too long",
+}
+
+func isContextOverflow(text string) bool {
+	lower := strings.ToLower(text)
+	for _, phrase := range contextOverflowPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func rawJSONString(raw json.RawMessage) (string, bool) {

@@ -39,7 +39,8 @@ func anthropicUsageCapture(u anthropic.Usage) usageCapture {
 }
 
 var responsesTranslation = translation{
-	needed: responses.NeedsChat,
+	needed:      responses.NeedsChat,
+	checkNative: responses.NativeStateCheck,
 	request: func(body []byte) ([]byte, reply, error) {
 		chat, state, err := responses.TranslateRequest(body)
 		if err != nil {

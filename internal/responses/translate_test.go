@@ -1054,3 +1054,287 @@ func TestReplayNamespacedAndCustomToolsInInput(t *testing.T) {
 		t.Fatalf("output = %#v", out)
 	}
 }
+
+func TestNeedsChat(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"custom tool", `{"model":"q","input":"hi","tools":[{"type":"custom","name":"apply_patch"}]}`, true},
+		{"local_shell tool", `{"model":"q","input":"hi","tools":[{"type":"local_shell"}]}`, true},
+		{"mixed with custom", `{"model":"q","input":"hi","tools":[{"type":"function","name":"f"},{"type":"custom","name":"apply_patch"}]}`, true},
+		{"function and namespace only", `{"model":"q","input":"hi","tools":[{"type":"function","name":"f"},{"type":"namespace","name":"ns","tools":[{"type":"function","name":"g"}]}]}`, false},
+		{"no tools", `{"model":"q","input":"hi"}`, false},
+		{"invalid json", `{broken`, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NeedsChat([]byte(tc.body)); got != tc.want {
+				t.Fatalf("NeedsChat() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestToolSearchRoundTrip(t *testing.T) {
+	reqJSON := `{
+		"model": "q",
+		"stream": true,
+		"tools": [
+			{"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+			{"type": "tool_search", "execution": "client", "description": "Search deferred tools", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "number"}}, "required": ["query"], "additionalProperties": false}},
+			{"type": "tool_search", "execution": "server"}
+		],
+		"input": [
+			{"type": "message", "role": "user", "content": "open an issue"},
+			{"type": "tool_search_call", "call_id": "call_t", "status": "completed", "execution": "client", "arguments": {"query": "create github issue", "limit": 8}},
+			{"type": "tool_search_output", "call_id": "call_t", "status": "completed", "execution": "client", "tools": [
+				{"type": "namespace", "name": "mcp__gh", "description": "GitHub tools", "tools": [
+					{"type": "function", "name": "create_issue", "description": "Create a GitHub issue", "strict": false, "defer_loading": true, "parameters": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}
+				]},
+				{"type": "function", "name": "ping_status", "description": "Check status", "defer_loading": true, "parameters": {"type": "object", "properties": {}}}
+			]},
+			{"type": "tool_search_call", "call_id": "call_u", "status": "completed", "execution": "client", "arguments": {"query": "goals"}},
+			{"type": "tool_search_output", "call_id": "call_u", "status": "completed", "execution": "client", "tools": [
+				{"type": "namespace", "name": "mcp__gh", "description": "GitHub tools", "tools": [
+					{"type": "function", "name": "create_issue", "description": "Create a GitHub issue", "defer_loading": true, "parameters": {"type": "object"}}
+				]},
+				{"type": "namespace", "name": "goals", "description": "Goal tools", "tools": [
+					{"type": "function", "name": "create_goal", "description": "Create a goal", "defer_loading": true, "parameters": {"type": "object", "properties": {"objective": {"type": "string"}}}}
+				]}
+			]}
+		]
+	}`
+
+	chat, state := mustTranslateReq(t, reqJSON)
+
+	// Verify offered tools include client tool_search (with its description and
+	// parameters) plus discovered tools deduplicated across search outputs.
+	tools := chat["tools"].([]any)
+	byName := map[string]map[string]any{}
+	for _, raw := range tools {
+		fn := raw.(map[string]any)["function"].(map[string]any)
+		name := fn["name"].(string)
+		if _, dup := byName[name]; dup {
+			t.Fatalf("duplicate chat tool %q in %#v", name, tools)
+		}
+		byName[name] = fn
+	}
+	if len(byName) != 5 {
+		t.Fatalf("got %d chat tools (%v), want 5", len(byName), byName)
+	}
+	tsFn, ok := byName["tool_search"]
+	if !ok || tsFn["description"] != "Search deferred tools" {
+		t.Fatalf("tool_search def = %#v", tsFn)
+	}
+	tsProps := tsFn["parameters"].(map[string]any)["properties"].(map[string]any)
+	if tsProps["query"] == nil || tsProps["limit"] == nil {
+		t.Fatalf("tool_search parameters = %#v", tsFn["parameters"])
+	}
+	for _, want := range []string{"exec_command", "mcp__gh__create_issue", "ping_status", "goals__create_goal"} {
+		if _, ok := byName[want]; !ok {
+			t.Fatalf("missing chat tool %q in %v", want, byName)
+		}
+	}
+
+	// Verify replayed tool_search_call and tool_search_output messages.
+	msgs := chat["messages"].([]any)
+	if len(msgs) != 5 {
+		t.Fatalf("len(messages) = %d, want 5: %#v", len(msgs), msgs)
+	}
+	tc0 := msgs[1].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	if tc0["id"] != "call_t" || tc0["function"].(map[string]any)["name"] != "tool_search" {
+		t.Fatalf("replayed tool_search_call = %#v", tc0)
+	}
+	var tc0Args map[string]any
+	if err := json.Unmarshal([]byte(tc0["function"].(map[string]any)["arguments"].(string)), &tc0Args); err != nil || tc0Args["query"] != "create github issue" {
+		t.Fatalf("replayed tool_search_call arguments = %#v", tc0)
+	}
+	toolOut0 := msgs[2].(map[string]any)
+	if toolOut0["role"] != "tool" || toolOut0["tool_call_id"] != "call_t" || !strings.Contains(stringVal(toolOut0["content"]), "mcp__gh__create_issue") {
+		t.Fatalf("replayed tool_search_output = %#v", toolOut0)
+	}
+
+	// Non-streaming: model calls tool_search and a discovered namespaced tool.
+	resp := mustTranslateResp(t, `{"id":"c","choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[`+
+		`{"id":"call_2","type":"function","function":{"name":"tool_search","arguments":"{\"query\":\"x\",\"limit\":4}"}},`+
+		`{"id":"call_3","type":"function","function":{"name":"mcp__gh__create_issue","arguments":"{\"title\":\"bug\"}"}}`+
+		`]}}]}`, "m", state)
+	output := resp["output"].([]any)
+	if len(output) != 2 {
+		t.Fatalf("len(output) = %d, want 2: %#v", len(output), output)
+	}
+	tsc := output[0].(map[string]any)
+	tscArgs, ok := tsc["arguments"].(map[string]any)
+	if tsc["type"] != "tool_search_call" || tsc["execution"] != "client" || tsc["call_id"] != "call_2" ||
+		!ok || tscArgs["query"] != "x" || tscArgs["limit"] != json.Number("4") {
+		t.Fatalf("non-streaming tool_search_call = %#v", tsc)
+	}
+	if _, hasName := tsc["name"]; hasName {
+		t.Fatalf("tool_search_call should not include name: %#v", tsc)
+	}
+	fc := output[1].(map[string]any)
+	if fc["type"] != "function_call" || fc["namespace"] != "mcp__gh" || fc["name"] != "create_issue" {
+		t.Fatalf("discovered tool call = %#v", fc)
+	}
+
+	// Streaming: model streams a tool_search call across chunks.
+	events := runStream(t, []string{
+		`data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_s","function":{"name":"tool_search","arguments":"{\"query\":"}}]}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"find agent\"}"}}]}}]}`,
+		`data: {"id":"c1","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "m", state)
+	var sawAdded, sawDone bool
+	for _, ev := range events {
+		if strings.HasPrefix(ev.Event, "response.function_call_arguments") {
+			t.Fatalf("tool_search_call must not emit function_call_arguments events: %#v", ev)
+		}
+		if ev.Event == "response.output_item.added" {
+			item := ev.Data["item"].(map[string]any)
+			if item["type"] != "tool_search_call" || item["execution"] != "client" || item["status"] != "in_progress" {
+				t.Fatalf("added item = %#v", item)
+			}
+			if _, ok := item["arguments"].(map[string]any); !ok {
+				t.Fatalf("added arguments not object: %#v", item["arguments"])
+			}
+			sawAdded = true
+		}
+		if ev.Event == "response.output_item.done" {
+			item := ev.Data["item"].(map[string]any)
+			args, ok := item["arguments"].(map[string]any)
+			if item["type"] != "tool_search_call" || item["execution"] != "client" || item["call_id"] != "call_s" || !ok || args["query"] != "find agent" {
+				t.Fatalf("done item = %#v", item)
+			}
+			sawDone = true
+		}
+	}
+	if !sawAdded || !sawDone {
+		t.Fatalf("missing added=%v or done=%v in events", sawAdded, sawDone)
+	}
+	finalOut := finalStreamOutput(t, events)
+	if len(finalOut) != 1 || finalOut[0].(map[string]any)["type"] != "tool_search_call" {
+		t.Fatalf("final output = %#v", finalOut)
+	}
+
+	// tool_choice can target client tool_search, while server tool_search alone is dropped.
+	forcedChat, _ := mustTranslateReq(t, `{"model":"m","input":"hi","tools":[{"type":"tool_search","execution":"client","parameters":{"type":"object"}}],"tool_choice":{"type":"tool_search"}}`)
+	wantChoice := map[string]any{"type": "function", "function": map[string]any{"name": "tool_search"}}
+	if !reflect.DeepEqual(forcedChat["tool_choice"], wantChoice) {
+		t.Fatalf("tool_choice = %#v, want %#v", forcedChat["tool_choice"], wantChoice)
+	}
+	hostedOnly, _ := mustTranslateReq(t, `{"model":"m","input":"hi","tools":[{"type":"tool_search","execution":"server"}]}`)
+	if _, hasTools := hostedOnly["tools"]; hasTools {
+		t.Fatalf("server tool_search should not be sent to local chat server: %#v", hostedOnly["tools"])
+	}
+}
+
+func TestReplayedReasoningSentInBothFields(t *testing.T) {
+	chat, _ := mustTranslateReq(t, `{"model":"q","input":[
+		{"role":"user","content":"go"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"PLAN"}]},
+		{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":"ok"},
+		{"type":"reasoning","summary":[],"encrypted_content":"opaque"},
+		{"type":"message","role":"assistant","content":"done"}
+	]}`)
+	msgs := chat["messages"].([]any)
+	a0 := msgs[1].(map[string]any)
+	if a0["reasoning"] != "PLAN" || a0["reasoning_content"] != "PLAN" {
+		t.Fatalf("assistant with reasoning = %#v, want both reasoning and reasoning_content", a0)
+	}
+	a1 := msgs[3].(map[string]any)
+	if _, hasR := a1["reasoning"]; hasR {
+		t.Fatalf("encrypted-only reasoning leaked into reasoning field: %#v", a1)
+	}
+	if _, hasRC := a1["reasoning_content"]; hasRC {
+		t.Fatalf("encrypted-only reasoning leaked into reasoning_content field: %#v", a1)
+	}
+}
+
+func TestStreamFailedContextOverflowCode(t *testing.T) {
+	cases := []struct {
+		name     string
+		errChunk string
+		wantCode string
+	}{
+		{
+			name:     "context length message",
+			errChunk: `data: {"error":{"message":"The number of tokens to keep from the initial prompt is greater than the context length."}}`,
+			wantCode: "context_length_exceeded",
+		},
+		{
+			name:     "explicit code in error object",
+			errChunk: `data: {"error":{"code":"context_length_exceeded","message":"request too large"}}`,
+			wantCode: "context_length_exceeded",
+		},
+		{
+			name:     "generic server error",
+			errChunk: `data: {"error":{"message":"backend out of memory"}}`,
+			wantCode: "server_error",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := TranslateStream(strings.NewReader(tc.errChunk+"\n\n"), &buf, "m", nil); err == nil {
+				t.Fatal("expected stream error, got nil")
+			}
+			events := parseResponsesSSE(t, buf.String())
+			last := events[len(events)-1]
+			if last.Event != "response.failed" {
+				t.Fatalf("last event = %q, want response.failed", last.Event)
+			}
+			errObj := last.Data["response"].(map[string]any)["error"].(map[string]any)
+			if errObj["code"] != tc.wantCode {
+				t.Fatalf("error.code = %q, want %q (error=%#v)", errObj["code"], tc.wantCode, errObj)
+			}
+		})
+	}
+}
+
+func TestNativeStateCheck(t *testing.T) {
+	if check := NativeStateCheck([]byte(`{"model":"q","input":"hi"}`)); check != nil {
+		t.Fatal("stateless request should not require a native state check")
+	}
+
+	prevCheck := NativeStateCheck([]byte(`{"model":"q","previous_response_id":"resp_1","input":"hi"}`))
+	if prevCheck == nil {
+		t.Fatal("expected check for previous_response_id")
+	}
+	if err := prevCheck([]byte(`{"id":"resp_2","previous_response_id":"resp_1"}`)); err != nil {
+		t.Fatalf("matching JSON failed: %v", err)
+	}
+	if err := prevCheck([]byte(`{"type":"response.created","response":{"id":"resp_2","previous_response_id":"resp_1"}}`)); err != nil {
+		t.Fatalf("matching response.created failed: %v", err)
+	}
+	for _, bad := range []string{
+		`{"id":"resp_2","previous_response_id":null}`,
+		`{"id":"resp_2"}`,
+		`{"type":"response.created","response":{"id":"resp_2","previous_response_id":null}}`,
+		``,
+	} {
+		err := prevCheck([]byte(bad))
+		var re *Error
+		if !errors.As(err, &re) || re.HTTPStatus() != 400 || !strings.Contains(re.Error(), "previous_response_id") {
+			t.Fatalf("input %q: got %T %v, want 400 mentioning previous_response_id", bad, err, err)
+		}
+	}
+
+	convCheck := NativeStateCheck([]byte(`{"model":"q","conversation":"conv_1","input":"hi"}`))
+	if convCheck == nil {
+		t.Fatal("expected check for conversation")
+	}
+	if err := convCheck([]byte(`{"id":"resp_2","conversation":{"id":"conv_1"}}`)); err != nil {
+		t.Fatalf("matching object conversation failed: %v", err)
+	}
+	if err := convCheck([]byte(`{"type":"response.created","response":{"id":"resp_2","conversation":"conv_1"}}`)); err != nil {
+		t.Fatalf("matching string conversation failed: %v", err)
+	}
+	err := convCheck([]byte(`{"id":"resp_2","conversation":null}`))
+	var re *Error
+	if !errors.As(err, &re) || re.HTTPStatus() != 400 || !strings.Contains(re.Error(), "conversation") {
+		t.Fatalf("missing conversation: got %T %v, want 400 mentioning conversation", err, err)
+	}
+}

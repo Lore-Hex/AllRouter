@@ -1347,10 +1347,9 @@ func connectionHeaderTokens(header http.Header) map[string]struct{} {
 	return out
 }
 
+const maxStreamSniffBytes = 64 << 10
+
 type localFirstByteAttempt struct {
-	mu   sync.Mutex
-	resp *http.Response
-	body io.ReadCloser
 	done chan localFirstByteResult
 }
 
@@ -1362,47 +1361,46 @@ type localFirstByteResult struct {
 	errAfterResponse bool
 }
 
+type afterResponseError struct{ err error }
+
+func (e *afterResponseError) Error() string { return e.err.Error() }
+func (e *afterResponseError) Unwrap() error { return e.err }
+
+type inspectedStreamBody struct{ io.ReadCloser }
+
 func startLocalFirstByteAttempt(ctx context.Context, post func(context.Context) (*http.Response, func() usageCapture, error)) *localFirstByteAttempt {
 	attempt := &localFirstByteAttempt{
 		done: make(chan localFirstByteResult, 1),
 	}
 	go func() {
-		attempt.done <- attempt.localResponseWithFirstByte(ctx, post)
+		attempt.done <- runLocalAttempt(ctx, post)
 	}()
 	return attempt
 }
 
-func (a *localFirstByteAttempt) localResponseWithFirstByte(ctx context.Context, post func(context.Context) (*http.Response, func() usageCapture, error)) localFirstByteResult {
+func runLocalAttempt(ctx context.Context, post func(context.Context) (*http.Response, func() usageCapture, error)) localFirstByteResult {
 	resp, serverUsage, err := post(ctx)
 	if err != nil {
+		var bodyErr *afterResponseError
+		if errors.As(err, &bodyErr) {
+			return localFirstByteResult{err: bodyErr.err, errAfterResponse: true}
+		}
 		return localFirstByteResult{err: err}
 	}
-	a.setResp(resp)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return localFirstByteResult{resp: resp}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !isEventStream(resp.Header) {
+		return localFirstByteResult{resp: resp, serverUsage: serverUsage}
 	}
-	bodyWithFirstByte, err := readFirstBodyByte(resp.Body)
-	if err != nil {
+	if serverUsage != nil {
+		// Translated streams were already inspected before translation.
+		return localFirstByteResult{resp: resp, serverUsage: serverUsage}
+	}
+	if _, ok := resp.Body.(inspectedStreamBody); ok {
+		return localFirstByteResult{resp: resp, serverUsage: serverUsage}
+	}
+	if err := inspectEventStream(ctx, resp, nil); err != nil {
 		return localFirstByteResult{resp: resp, err: err, errAfterResponse: true}
 	}
-	resp.Body = bodyWithFirstByte
 	return localFirstByteResult{resp: resp, serverUsage: serverUsage}
-}
-
-func (a *localFirstByteAttempt) setResp(resp *http.Response) {
-	a.mu.Lock()
-	a.resp = resp
-	a.body = resp.Body
-	a.mu.Unlock()
-}
-
-func (a *localFirstByteAttempt) closeActiveBody() {
-	a.mu.Lock()
-	body := a.body
-	a.mu.Unlock()
-	if body != nil {
-		_ = body.Close()
-	}
 }
 
 func (a *localFirstByteAttempt) waitWithin(timeout time.Duration) localFirstByteResult {
@@ -1432,110 +1430,291 @@ func (a *localFirstByteAttempt) closeWhenDone() {
 	}()
 }
 
-type firstBodyByteRace struct {
-	body io.ReadCloser
-	done chan firstBodyByteRead
-}
+type sseVerdict int
 
-type firstBodyByteRead struct {
-	buf [1]byte
-	n   int
-	err error
-}
+const (
+	sseIgnore sseVerdict = iota
+	sseContent
+	sseError
+)
 
-func startFirstBodyByteRace(body io.ReadCloser) *firstBodyByteRace {
-	race := &firstBodyByteRace{
-		body: body,
-		done: make(chan firstBodyByteRead, 1),
-	}
-	go func() {
-		var buf [1]byte
-		n, err := body.Read(buf[:])
-		race.done <- firstBodyByteRead{buf: buf, n: n, err: err}
-	}()
-	return race
-}
-
-func readFirstBodyByte(body io.ReadCloser) (io.ReadCloser, error) {
-	var buf [1]byte
-	n, err := body.Read(buf[:])
-	return bodyAfterFirstRead(body, firstBodyByteRead{buf: buf, n: n, err: err})
-}
-
-func (r *firstBodyByteRace) waitWithin(timeout time.Duration) (io.ReadCloser, bool, error) {
-	if timeout <= 0 {
-		return r.body, false, nil
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case result := <-r.done:
-		body, err := r.bodyAfter(result)
-		return body, false, err
-	case <-timer.C:
-		return r.body, true, nil
-	}
-}
-
-func (r *firstBodyByteRace) bodyAfter(result firstBodyByteRead) (io.ReadCloser, error) {
-	return bodyAfterFirstRead(r.body, result)
-}
-
-func bodyAfterFirstRead(body io.ReadCloser, result firstBodyByteRead) (io.ReadCloser, error) {
-	if result.n > 0 {
-		return readCloser{
-			Reader: io.MultiReader(bytes.NewReader(result.buf[:result.n]), body),
-			Closer: body,
-		}, nil
-	}
-	if result.err != nil && !errors.Is(result.err, io.EOF) {
-		return body, result.err
-	}
-	return body, nil
-}
-
-type firstByteLogReadCloser struct {
-	io.ReadCloser
-	done  chan struct{}
-	once  sync.Once
-	timer *time.Timer
-}
-
-func logSlowFirstByteReadCloser(body io.ReadCloser, timeout time.Duration, model string) io.ReadCloser {
-	wrapped := &firstByteLogReadCloser{
-		ReadCloser: body,
-		done:       make(chan struct{}),
-	}
-	wrapped.timer = time.AfterFunc(timeout, func() {
-		select {
-		case <-wrapped.done:
-		default:
-			logf("local: forced local first byte exceeded %s for model=%s; waiting for local", timeout, model)
-		}
+// inspectEventStream holds back leading no-op SSE events (comments, ping,
+// message_start, response.created, response.in_progress, and role-only chat
+// chunks) up to 64 KiB until an event says something or fails. If an error
+// arrives first, resp is rewritten in place to an HTTP 400 (context overflow)
+// or 502 JSON error response so existing failover and error formatting run.
+func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(eventType string, data []byte, verdict sseVerdict) bool) error {
+	orig := resp.Body
+	stop := context.AfterFunc(ctx, func() {
+		_ = orig.Close()
 	})
-	return wrapped
-}
+	defer stop()
 
-func (r *firstByteLogReadCloser) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	if n > 0 || err != nil {
-		r.markDone()
-	}
-	return n, err
-}
-
-func (r *firstByteLogReadCloser) Close() error {
-	r.markDone()
-	return r.ReadCloser.Close()
-}
-
-func (r *firstByteLogReadCloser) markDone() {
-	r.once.Do(func() {
-		close(r.done)
-		if r.timer != nil {
-			r.timer.Stop()
+	restore := func(held []byte) {
+		if len(held) > 0 {
+			resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(held), orig), Closer: orig}
 		}
+	}
+	cancelErr := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+
+	var held []byte
+	buf := make([]byte, 4096)
+	offset := 0
+	for len(held) < maxStreamSniffBytes {
+		chunk := buf
+		if rem := maxStreamSniffBytes - len(held); len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		n, readErr := orig.Read(chunk)
+		if n > 0 {
+			held = append(held, chunk[:n]...)
+		}
+		for {
+			block, rest, ok := nextSSEBlock(held[offset:])
+			if !ok {
+				break
+			}
+			offset = len(held) - len(rest)
+			verdict, eventType, data := classifySSEEvent(block)
+			if verdict == sseError {
+				stop()
+				_ = orig.Close()
+				rewriteStreamError(resp, data)
+				return nil
+			}
+			if onEvent != nil && !onEvent(eventType, data, verdict) {
+				stop()
+				restore(held)
+				return nil
+			}
+			if verdict == sseContent {
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					return readErr
+				}
+				if !stop() {
+					return cancelErr()
+				}
+				restore(held)
+				return nil
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if offset < len(held) {
+					verdict, eventType, data := classifySSEEvent(held[offset:])
+					if verdict == sseError {
+						stop()
+						_ = orig.Close()
+						rewriteStreamError(resp, data)
+						return nil
+					}
+					if onEvent != nil {
+						onEvent(eventType, data, verdict)
+					}
+				}
+				if !stop() {
+					return cancelErr()
+				}
+				restore(held)
+				return nil
+			}
+			return readErr
+		}
+	}
+	if !stop() {
+		return cancelErr()
+	}
+	restore(held)
+	return nil
+}
+
+// nextSSEBlock splits off one SSE event terminated by an empty line.
+func nextSSEBlock(buf []byte) (block, rest []byte, ok bool) {
+	lineStart := 0
+	for i := 0; i < len(buf); i++ {
+		if buf[i] != '\n' {
+			continue
+		}
+		line := buf[lineStart:i]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
+			return buf[:i+1], buf[i+1:], true
+		}
+		lineStart = i + 1
+	}
+	return nil, buf, false
+}
+
+func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
+	var (
+		eventType string
+		dataLines [][]byte
+		hasField  bool
+	)
+	for _, rawLine := range bytes.Split(block, []byte("\n")) {
+		line := bytes.TrimSuffix(rawLine, []byte("\r"))
+		if len(line) == 0 || line[0] == ':' {
+			continue
+		}
+		hasField = true
+		field, val, hasColon := bytes.Cut(line, []byte(":"))
+		if !hasColon {
+			val = nil
+		} else if len(val) > 0 && val[0] == ' ' {
+			val = val[1:]
+		}
+		switch string(field) {
+		case "event":
+			eventType = strings.TrimSpace(string(val))
+		case "data":
+			dataLines = append(dataLines, val)
+		}
+	}
+	if !hasField {
+		return sseIgnore, "", nil
+	}
+	data := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+	if eventType == "error" || eventType == "response.failed" {
+		return sseError, eventType, data
+	}
+	if len(data) == 0 {
+		return sseIgnore, eventType, nil
+	}
+	if data[0] != '{' {
+		return sseContent, eventType, data
+	}
+	var payload struct {
+		Type    string            `json:"type"`
+		Error   json.RawMessage   `json:"error"`
+		Choices []json.RawMessage `json:"choices"`
+	}
+	if json.Unmarshal(data, &payload) != nil {
+		return sseContent, eventType, data
+	}
+	if eventType == "" {
+		eventType = payload.Type
+	}
+	if payload.Type == "error" || payload.Type == "response.failed" || hasStreamErrorValue(payload.Error) {
+		return sseError, eventType, data
+	}
+	switch eventType {
+	case "ping", "message_start", "response.created", "response.in_progress":
+		return sseIgnore, eventType, data
+	}
+	if len(payload.Choices) > 0 && isRoleOnlyChatChunk(payload.Choices) {
+		return sseIgnore, eventType, data
+	}
+	return sseContent, eventType, data
+}
+
+func hasStreamErrorValue(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) > 0 && !bytes.Equal(t, []byte("null")) && !bytes.Equal(t, []byte("false")) && !bytes.Equal(t, []byte(`""`))
+}
+
+func isRoleOnlyChatChunk(choices []json.RawMessage) bool {
+	for _, raw := range choices {
+		var choice struct {
+			Delta        map[string]any `json:"delta"`
+			FinishReason *string        `json:"finish_reason"`
+		}
+		if json.Unmarshal(raw, &choice) != nil || choice.Delta == nil {
+			return false
+		}
+		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			return false
+		}
+		for k, v := range choice.Delta {
+			if k == "role" {
+				continue
+			}
+			if !isEmptyDeltaValue(v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isEmptyDeltaValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return x == ""
+	case []any:
+		return len(x) == 0
+	default:
+		return false
+	}
+}
+
+func rewriteStreamError(resp *http.Response, data []byte) {
+	status := http.StatusBadGateway
+	errType := "api_error"
+	var errCode any
+	msg, upstreamCode := extractStreamError(data)
+	if mentionsContextOverflow(data) {
+		status = http.StatusBadRequest
+		errType = "invalid_request_error"
+		errCode = "context_length_exceeded"
+	} else if upstreamCode != "" {
+		errCode = upstreamCode
+	}
+	if msg == "" {
+		msg = extractUpstreamErrorMessage(data, status)
+	}
+	resp.StatusCode = status
+	resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    errType,
+			"code":    errCode,
+		},
 	})
+	setBody(resp, body)
+}
+
+func extractStreamError(data []byte) (msg, code string) {
+	var p struct {
+		Message  string          `json:"message"`
+		Code     string          `json:"code"`
+		Error    json.RawMessage `json:"error"`
+		Response struct {
+			Error struct {
+				Message string `json:"message"`
+				Code    string `json:"code"`
+			} `json:"error"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(data, &p) != nil {
+		return "", ""
+	}
+	if len(p.Error) > 0 {
+		var nested struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		}
+		if json.Unmarshal(p.Error, &nested) == nil && (nested.Message != "" || nested.Code != "") {
+			return strings.TrimSpace(nested.Message), strings.TrimSpace(nested.Code)
+		}
+		var s string
+		if json.Unmarshal(p.Error, &s) == nil && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s), strings.TrimSpace(p.Code)
+		}
+	}
+	if p.Response.Error.Message != "" || p.Response.Error.Code != "" {
+		return strings.TrimSpace(p.Response.Error.Message), strings.TrimSpace(p.Response.Error.Code)
+	}
+	return strings.TrimSpace(p.Message), strings.TrimSpace(p.Code)
 }
 
 type readCloser struct {

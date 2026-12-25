@@ -109,8 +109,8 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string, state *State
 		if err := decodeUseNumber([]byte(payload), &chunk); err != nil {
 			continue // Skip malformed chunks rather than aborting the stream.
 		}
-		if msg, hasErr := chunkErrorMessage(chunk.Error); hasErr {
-			return sw.fail(msg)
+		if code, msg, hasErr := chunkErrorMessage(chunk.Error); hasErr {
+			return sw.failWithCode(code, msg)
 		}
 		if len(chunk.Choices) == 0 && chunk.Usage == nil && chunk.ID == "" {
 			continue
@@ -138,7 +138,11 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string, state *State
 }
 
 func (s *streamWriter) fail(msg string) error {
-	s.emitResponse("response.failed", responseParams{status: "failed", output: s.output, errMsg: msg})
+	return s.failWithCode("", msg)
+}
+
+func (s *streamWriter) failWithCode(code, msg string) error {
+	s.emitResponse("response.failed", responseParams{status: "failed", output: s.output, errCode: code, errMsg: msg})
 	return errors.New(msg)
 }
 
@@ -390,16 +394,19 @@ func (s *streamWriter) finish() error {
 	return s.err
 }
 
-func chunkErrorMessage(raw json.RawMessage) (string, bool) {
+func chunkErrorMessage(raw json.RawMessage) (code, msg string, hasErr bool) {
 	if decodeArgumentsRaw(raw) == "" {
-		return "", false
+		return "", "", false
+	}
+	if isContextOverflow(string(raw)) {
+		code = "context_length_exceeded"
 	}
 	var obj struct{ Message string }
 	if json.Unmarshal(raw, &obj) == nil && obj.Message != "" {
-		return obj.Message, true
+		return code, obj.Message, true
 	}
 	if s, ok := rawJSONString(raw); ok && s != "" {
-		return s, true
+		return code, s, true
 	}
-	return "upstream stream error", true
+	return code, "upstream stream error", true
 }

@@ -210,14 +210,20 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		attempt = startLocalFirstByteAttempt(ctx, post)
 		result = attempt.waitWithin(after)
 	} else {
-		// Without a deadline, headers go to the client as soon as they arrive
-		// instead of waiting for the first token.
-		result.resp, result.serverUsage, result.err = post(ctx)
+		var slowLog *time.Timer
+		if forced && decision.View.Stream && s.cfg.LocalSlowAfter > 0 {
+			slowLog = time.AfterFunc(s.cfg.LocalSlowAfter, func() {
+				logf("local: forced local first byte exceeded %s for model=%s; waiting for local", s.cfg.LocalSlowAfter, decision.View.Model)
+			})
+		}
+		result = runLocalAttempt(ctx, post)
+		if slowLog != nil {
+			slowLog.Stop()
+		}
 	}
 	if result.slow {
 		abandon := func() {
 			cancel()
-			attempt.closeActiveBody()
 			attempt.closeWhenDone()
 			release()
 		}
@@ -251,9 +257,6 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 	}
 	if reason != "" {
 		return fail(reason, resp, fmt.Sprintf("local upstream returned status %d", resp.StatusCode))
-	}
-	if forced && decision.View.Stream && s.cfg.LocalSlowAfter > 0 {
-		resp.Body = logSlowFirstByteReadCloser(resp.Body, s.cfg.LocalSlowAfter, decision.View.Model)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	ep.respond(w, r, resp, decision, result.serverUsage)

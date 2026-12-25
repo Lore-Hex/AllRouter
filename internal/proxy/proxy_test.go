@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
@@ -1275,36 +1276,54 @@ func TestBurstOnError(t *testing.T) {
 	})
 }
 
-func TestFirstBodyByteRace(t *testing.T) {
-	t.Run("slow first byte signals slow", func(t *testing.T) {
-		reader, writer := io.Pipe()
-		race := startFirstBodyByteRace(reader)
-		body, slow, err := race.waitWithin(10 * time.Millisecond)
-		if err != nil {
-			t.Fatalf("waitWithin() error = %v", err)
-		}
-		if !slow {
-			t.Fatal("waitWithin() slow = false, want true")
-		}
-		_ = body.Close()
-		_ = writer.Close()
+func TestLocalFirstByteAttempt(t *testing.T) {
+	t.Run("slow first meaningful event signals slow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reader, writer := io.Pipe()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			attempt := startLocalFirstByteAttempt(ctx, func(context.Context) (*http.Response, func() usageCapture, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       reader,
+				}, nil, nil
+			})
+			result := attempt.waitWithin(10 * time.Millisecond)
+			if result.err != nil {
+				t.Fatalf("waitWithin() error = %v", result.err)
+			}
+			if !result.slow {
+				t.Fatal("waitWithin() slow = false, want true")
+			}
+			cancel()
+			_ = writer.Close()
+			attempt.wait()
+		})
 	})
 
-	t.Run("fast first byte is preserved", func(t *testing.T) {
-		race := startFirstBodyByteRace(io.NopCloser(strings.NewReader("abc")))
-		body, slow, err := race.waitWithin(time.Second)
-		if err != nil {
-			t.Fatalf("waitWithin() error = %v", err)
+	t.Run("fast event stream is preserved", func(t *testing.T) {
+		attempt := startLocalFirstByteAttempt(context.Background(), func(context.Context) (*http.Response, func() usageCapture, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: abc\n\n")),
+			}, nil, nil
+		})
+		result := attempt.waitWithin(time.Second)
+		if result.err != nil {
+			t.Fatalf("waitWithin() error = %v", result.err)
 		}
-		if slow {
+		if result.slow {
 			t.Fatal("waitWithin() slow = true, want false")
 		}
-		data, err := io.ReadAll(body)
+		defer result.resp.Body.Close()
+		data, err := io.ReadAll(result.resp.Body)
 		if err != nil {
 			t.Fatalf("ReadAll() error = %v", err)
 		}
-		if string(data) != "abc" {
-			t.Fatalf("body = %q, want abc", data)
+		if string(data) != "data: abc\n\n" {
+			t.Fatalf("body = %q, want data: abc\\n\\n", data)
 		}
 	})
 }
@@ -1674,39 +1693,75 @@ func TestZeroBytesSentGuardDoesNotRetryAfterStreamingStarts(t *testing.T) {
 }
 
 func TestStreamingHeadersFlushBeforeFirstBodyRead(t *testing.T) {
-	releaseBody := make(chan struct{})
-	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-releaseBody
-		_, _ = w.Write([]byte("data: ready\n\n"))
-		w.(http.Flusher).Flush()
+	t.Run("cloud stream flushes headers before first body chunk", func(t *testing.T) {
+		releaseBody := make(chan struct{})
+		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-releaseBody
+			_, _ = w.Write([]byte("data: ready\n\n"))
+			w.(http.Flusher).Flush()
+		})
+		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+
+		type opened struct {
+			resp *http.Response
+			done func()
+		}
+		openedCh := make(chan opened, 1)
+		go func() {
+			resp, done := openChat(t, proxy, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+			openedCh <- opened{resp: resp, done: done}
+		}()
+
+		got := <-openedCh
+		defer got.done()
+		close(releaseBody)
+		reader := bufio.NewReader(got.resp.Body)
+		if event := readSSEEvent(t, reader); event != "data: ready\n\n" {
+			t.Fatalf("event = %q", event)
+		}
 	})
-	proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
 
-	type opened struct {
-		resp *http.Response
-		done func()
-	}
-	openedCh := make(chan opened, 1)
-	go func() {
-		resp, done := openChat(t, proxy, `{"model":"llama3","stream":true,"messages":[]}`, "")
-		openedCh <- opened{resp: resp, done: done}
-	}()
+	t.Run("local stream holds headers until first meaningful event", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			releaseBody := make(chan struct{})
+			local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-releaseBody
+				_, _ = w.Write([]byte("data: ready\n\n"))
+				w.(http.Flusher).Flush()
+			})
+			proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
 
-	var got opened
-	select {
-	case got = <-openedCh:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("stream headers were not forwarded before the first body chunk")
-	}
-	defer got.done()
-	close(releaseBody)
-	reader := bufio.NewReader(got.resp.Body)
-	if event := readSSEEvent(t, reader); event != "data: ready\n\n" {
-		t.Fatalf("event = %q", event)
-	}
+			type opened struct {
+				resp *http.Response
+				done func()
+			}
+			openedCh := make(chan opened, 1)
+			go func() {
+				resp, done := openChat(t, proxy, `{"model":"llama3","stream":true,"messages":[]}`, "")
+				openedCh <- opened{resp: resp, done: done}
+			}()
+
+			synctest.Wait()
+			select {
+			case <-openedCh:
+				t.Fatal("local stream headers were sent before the first meaningful event")
+			default:
+			}
+			close(releaseBody)
+			got := <-openedCh
+			defer got.done()
+			reader := bufio.NewReader(got.resp.Body)
+			if event := readSSEEvent(t, reader); event != "data: ready\n\n" {
+				t.Fatalf("event = %q", event)
+			}
+		})
+	})
 }
 
 func TestStreamingPassthrough(t *testing.T) {

@@ -23,6 +23,10 @@ func (e *Error) HTTPStatus() int { return e.Status }
 func badRequest(msg string) *Error { return &Error{Status: http.StatusBadRequest, Message: msg} }
 func badGateway(msg string) *Error { return &Error{Status: http.StatusBadGateway, Message: msg} }
 
+func unsupportedStateRefError(field string) *Error {
+	return badRequest(field + " cannot be resolved on the local chat path; send the full conversation history in input or route this request to the cloud")
+}
+
 // State carries per-request tool mappings and the pre-populated response
 // template from TranslateRequest to TranslateResponse or TranslateStream.
 type State struct {
@@ -34,6 +38,7 @@ type chatMessage struct {
 	Role             string         `json:"role"`
 	Content          any            `json:"content"`
 	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	Reasoning        string         `json:"reasoning,omitempty"`
 	ToolCalls        []chatToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string         `json:"tool_call_id,omitempty"`
 }
@@ -65,7 +70,7 @@ func TranslateRequest(raw []byte) ([]byte, *State, error) {
 	}
 	for _, field := range []string{"previous_response_id", "conversation"} {
 		if nonEmptyRef(body[field]) {
-			return nil, nil, badRequest(field + " cannot be resolved on the local chat path; send the full conversation history in input or route this request to the cloud")
+			return nil, nil, unsupportedStateRefError(field)
 		}
 	}
 
@@ -289,18 +294,22 @@ func parseInputItem(item any, index int, reg *toolRegistry) (parsedEntry, bool, 
 		text := extractReasoningInputText(m)
 		return parsedEntry{kind: entryAssistant, reasoning: text}, text == "", nil
 
-	case "function_call", "custom_tool_call", "local_shell_call",
-		"function_call_output", "custom_tool_call_output", "local_shell_call_output":
+	case "function_call", "custom_tool_call", "local_shell_call", "tool_search_call",
+		"function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output":
 		callID := firstNonEmpty(stringVal(m["call_id"]), stringVal(m["id"]))
 		if callID == "" {
 			return parsedEntry{}, false, badRequest(fmt.Sprintf("input[%d]: %s requires call_id", index, typ))
+		}
+		if typ == "tool_search_output" {
+			text, err := formatToolSearchOutput(m, reg)
+			return parsedEntry{kind: entryToolOutput, call: callID, text: text}, false, err
 		}
 		if strings.HasSuffix(typ, "_output") {
 			text, images, err := parseToolOutputContent(m["output"])
 			return parsedEntry{kind: entryToolOutput, call: callID, text: text, parts: images}, false, err
 		}
 		name := trimStr(m["name"])
-		if typ != "local_shell_call" && name == "" {
+		if typ != "local_shell_call" && typ != "tool_search_call" && name == "" {
 			return parsedEntry{}, false, badRequest(fmt.Sprintf("input[%d]: %s requires name", index, typ))
 		}
 		var sent, args string
@@ -309,6 +318,9 @@ func parseInputItem(item any, index int, reg *toolRegistry) (parsedEntry, bool, 
 		case "local_shell_call":
 			sent = reg.replayTool(toolLocalShell, "", "local_shell")
 			args, err = marshalJSONString(localShellArgsFromItem(m))
+		case "tool_search_call":
+			sent = reg.replayTool(toolToolSearch, "", "tool_search")
+			args, err = callArgumentsString(m["arguments"])
 		case "custom_tool_call":
 			sent = reg.replayTool(toolCustom, "", name)
 			args, err = marshalJSONString(map[string]any{"input": m["input"]})
@@ -364,6 +376,51 @@ func parseToolOutputContent(raw any) (string, []any, error) {
 		s, err := marshalJSONString(v)
 		return s, nil, err
 	}
+}
+
+// formatToolSearchOutput turns a tool_search_output item into a compact tool
+// message listing the chat tool names added to the request's tools array.
+func formatToolSearchOutput(m map[string]any, reg *toolRegistry) (string, error) {
+	rawTools, ok := m["tools"].([]any)
+	if !ok && m["output"] != nil {
+		text, _, err := parseToolOutputContent(m["output"])
+		return text, err
+	}
+	names := make([]string, 0, len(rawTools))
+	for _, entry := range rawTools {
+		tm, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch stringVal(tm["type"]) {
+		case "namespace":
+			ns := trimStr(tm["name"])
+			inner, _ := tm["tools"].([]any)
+			for _, sub := range inner {
+				sm, ok := sub.(map[string]any)
+				if !ok {
+					continue
+				}
+				if subType := stringVal(sm["type"]); subType != "" && subType != "function" {
+					continue
+				}
+				if name := trimStr(functionSource(sm)["name"]); name != "" {
+					names = append(names, reg.replayTool(toolFunction, ns, name))
+				}
+			}
+		case "", "function":
+			if name := trimStr(functionSource(tm)["name"]); name != "" {
+				names = append(names, reg.replayTool(toolFunction, "", name))
+			}
+		case "custom":
+			if name := trimStr(tm["name"]); name != "" {
+				names = append(names, reg.replayTool(toolCustom, "", name))
+			}
+		case "local_shell":
+			names = append(names, reg.replayTool(toolLocalShell, "", "local_shell"))
+		}
+	}
+	return marshalJSONString(map[string]any{"tools": names})
 }
 
 func textPart(s string) map[string]any { return map[string]any{"type": "text", "text": s} }
@@ -545,10 +602,12 @@ func mergeAssistantRun(entries []parsedEntry, start int) (chatMessage, int) {
 			texts = append(texts, e.text)
 		}
 	}
+	reasoning := strings.Join(reasonings, "\n\n")
 	return chatMessage{
 		Role:             "assistant",
 		Content:          textOrParts(strings.Join(texts, "\n"), parts),
-		ReasoningContent: strings.Join(reasonings, "\n\n"),
+		ReasoningContent: reasoning,
+		Reasoning:        reasoning,
 		ToolCalls:        calls,
 	}, i
 }

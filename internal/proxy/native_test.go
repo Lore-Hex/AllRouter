@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
@@ -577,5 +578,281 @@ func TestTranslatedLocalAnswersCountServerUsageInSavings(t *testing.T) {
 		if p, c := readLocalTokens(t, proxy); p != 100 || c != 25 {
 			t.Fatalf("prompt=%d completion=%d, want 100/25", p, c)
 		}
+	})
+}
+
+func TestStreamOpeningErrorFailsOverAndFormatsPerAPI(t *testing.T) {
+	const overflowSSE = "event: error\ndata: {\"error\":{\"message\":\"The number of tokens to keep from the initial prompt is greater than the context length.\"}}\n\n"
+	const nonOverflowSSE = "data: {\"error\":{\"message\":\"model runner crashed\"}}\n\n"
+	const cloudOK = `{"id":"r","object":"response","status":"completed","model":"openai/gpt-5.5","output":[]}`
+	noAPI := answer(404, "text/plain", "404 page not found")
+
+	t.Run("context overflow as first event bursts to cloud across all APIs", func(t *testing.T) {
+		cases := map[string]struct {
+			path, body string
+			native     func(http.ResponseWriter)
+			chat       func(http.ResponseWriter)
+		}{
+			"chat": {
+				chatCompletionsPath,
+				`{"model":"openai/gpt-5.5","messages":[],"stream":true}`,
+				answer(200, "text/event-stream", ": keepalive\n\ndata: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"+overflowSSE),
+				nil,
+			},
+			"responses native": {
+				responsesPath,
+				`{"model":"openai/gpt-5.5","input":"hi","stream":true}`,
+				answer(200, "text/event-stream", "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r\"}}\n\n"+overflowSSE),
+				nil,
+			},
+			"responses translated": {
+				responsesPath,
+				`{"model":"openai/gpt-5.5","input":"hi","stream":true}`,
+				noAPI,
+				answer(200, "text/event-stream", overflowSSE),
+			},
+			"messages native": {
+				messagesPath,
+				`{"model":"claude-sonnet-5.6","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+				answer(200, "text/event-stream", "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"+overflowSSE),
+				nil,
+			},
+			"messages translated": {
+				messagesPath,
+				`{"model":"claude-sonnet-5.6","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+				noAPI,
+				answer(200, "text/event-stream", overflowSSE),
+			},
+		}
+		aliases := map[string]string{"openai/gpt-5.5": "qwen", "claude-*": "qwen"}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				var cloudCalls atomic.Int64
+				answers := map[string]func(http.ResponseWriter){tc.path: tc.native}
+				if tc.chat != nil {
+					answers[chatCompletionsPath] = tc.chat
+				}
+				server := &apiServer{answers: answers}
+				proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true, Aliases: aliases}, allEndpoints{server}, jsonHandler(200, cloudOK, &cloudCalls))
+				resp, body := postJSON(t, proxy, tc.path, tc.body, "")
+				if resp.StatusCode != http.StatusOK || cloudCalls.Load() != 1 || route(resp) != "trustedrouter/burst-context" {
+					t.Fatalf("status=%d route=%s cloud=%d body=%.300s", resp.StatusCode, route(resp), cloudCalls.Load(), body)
+				}
+			})
+		}
+	})
+
+	t.Run("non-overflow opening stream error bursts as 502 error and fails over to next local server", func(t *testing.T) {
+		var cloudCalls atomic.Int64
+		server := &apiServer{answers: map[string]func(http.ResponseWriter){
+			chatCompletionsPath: answer(200, "text/event-stream", nonOverflowSSE),
+		}}
+		proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true, Aliases: map[string]string{"openai/gpt-5.5": "qwen"}}, allEndpoints{server}, jsonHandler(200, cloudOK, &cloudCalls))
+		resp, body := postJSON(t, proxy, chatCompletionsPath, `{"model":"openai/gpt-5.5","messages":[],"stream":true}`, "")
+		if resp.StatusCode != http.StatusOK || cloudCalls.Load() != 1 || route(resp) != "trustedrouter/burst-error" {
+			t.Fatalf("status=%d route=%s cloud=%d body=%s", resp.StatusCode, route(resp), cloudCalls.Load(), body)
+		}
+
+		// Without cloud, a second local server takes the request.
+		failing := &apiServer{answers: map[string]func(http.ResponseWriter){
+			responsesPath: answer(200, "text/event-stream", "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"backend died\"}}}\n\n"),
+		}}
+		healthy := &apiServer{answers: map[string]func(http.ResponseWriter){
+			responsesPath: answer(200, "text/event-stream", "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"),
+		}}
+		localOnly := newProxyWithHandlers(t, config.Config{LocalURL: "http://a,http://b"}, allEndpoints{failing}, nil)
+		pool := withPool(t, localOnly, 2, handlerTransport{handler: allEndpoints{failing}}, handlerTransport{handler: allEndpoints{healthy}})
+		pool.setModels(0, "q")
+		pool.setModels(1, "q")
+		resp, body = postJSON(t, localOnly, responsesPath, `{"model":"q","input":"hi","stream":true}`, "")
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"delta":"ok"`) {
+			t.Fatalf("second local server did not take over: status=%d body=%s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("when nothing else can take the request each API gets an HTTP error in its own format", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			path, body string
+			native     func(http.ResponseWriter)
+			chat       func(http.ResponseWriter)
+			wantStatus int
+			wantSub    string
+		}{
+			{
+				name:       "responses translated context overflow",
+				path:       responsesPath,
+				body:       `{"model":"q","input":"hi","stream":true}`,
+				native:     noAPI,
+				chat:       answer(200, "text/event-stream", overflowSSE),
+				wantStatus: http.StatusBadRequest,
+				wantSub:    `"code":"context_length_exceeded"`,
+			},
+			{
+				name:       "responses native non-overflow error",
+				path:       responsesPath,
+				body:       `{"model":"q","input":"hi","stream":true}`,
+				native:     answer(200, "text/event-stream", nonOverflowSSE),
+				wantStatus: http.StatusBadGateway,
+				wantSub:    `"model runner crashed"`,
+			},
+			{
+				name:       "chat context overflow",
+				path:       chatCompletionsPath,
+				body:       `{"model":"q","messages":[],"stream":true}`,
+				native:     answer(200, "text/event-stream", overflowSSE),
+				wantStatus: http.StatusBadRequest,
+				wantSub:    `"code":"context_length_exceeded"`,
+			},
+			{
+				name:       "messages translated context overflow uses Anthropic error shape",
+				path:       messagesPath,
+				body:       `{"model":"local/q","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+				native:     noAPI,
+				chat:       answer(200, "text/event-stream", overflowSSE),
+				wantStatus: http.StatusBadRequest,
+				wantSub:    `"type":"error"`,
+			},
+			{
+				name:       "messages native non-overflow error uses Anthropic error shape",
+				path:       messagesPath,
+				body:       `{"model":"local/q","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+				native:     answer(200, "text/event-stream", nonOverflowSSE),
+				wantStatus: http.StatusBadGateway,
+				wantSub:    `"type":"error"`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				answers := map[string]func(http.ResponseWriter){tc.path: tc.native}
+				if tc.chat != nil {
+					answers[chatCompletionsPath] = tc.chat
+				}
+				server := &apiServer{answers: answers}
+				proxy := newProxyWithHandlers(t, config.Config{}, allEndpoints{server}, nil)
+				resp, body := postJSON(t, proxy, tc.path, tc.body, "")
+				if resp.StatusCode != tc.wantStatus || !isJSONResponse(resp.Header) || !strings.Contains(string(body), tc.wantSub) {
+					t.Fatalf("status=%d ct=%q body=%s (want status=%d containing %s)", resp.StatusCode, resp.Header.Get("Content-Type"), body, tc.wantStatus, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("stops holding back once buffered preamble reaches 64 KiB", func(t *testing.T) {
+		bigComment := ":" + strings.Repeat("x", maxStreamSniffBytes+256) + "\n\n"
+		sse := bigComment + overflowSSE
+		var cloudCalls atomic.Int64
+		server := &apiServer{answers: map[string]func(http.ResponseWriter){
+			chatCompletionsPath: answer(200, "text/event-stream", sse),
+		}}
+		proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true, Aliases: map[string]string{"openai/gpt-5.5": "q"}}, allEndpoints{server}, jsonHandler(200, cloudOK, &cloudCalls))
+		resp, body := postJSON(t, proxy, chatCompletionsPath, `{"model":"openai/gpt-5.5","messages":[],"stream":true}`, "")
+		if resp.StatusCode != http.StatusOK || cloudCalls.Load() != 0 || string(body) != sse {
+			t.Fatalf("status=%d cloud=%d len(body)=%d want=%d", resp.StatusCode, cloudCalls.Load(), len(body), len(sse))
+		}
+	})
+}
+
+type silentAfterReader struct {
+	io.Reader
+	done <-chan struct{}
+}
+
+func (b silentAfterReader) Read(p []byte) (int, error) {
+	if n, _ := b.Reader.Read(p); n > 0 {
+		return n, nil
+	}
+	<-b.done
+	return 0, context.Canceled
+}
+
+func (silentAfterReader) Close() error { return nil }
+
+func TestSlowAfterWaitsForFirstMeaningfulEvent(t *testing.T) {
+	const (
+		responsesCreated = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r\"}}\n\n"
+		messagesStart    = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n"
+		chatRoleOnly     = ": keepalive\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"
+		cloudOK          = `{"id":"r","object":"response","status":"completed","model":"openai/gpt-5.5","output":[]}`
+	)
+
+	cases := map[string]struct {
+		path, body string
+		first      string
+		translated bool
+	}{
+		"responses silent":        {responsesPath, `{"model":"openai/gpt-5.5","stream":true,"input":"hi"}`, "", false},
+		"responses created first": {responsesPath, `{"model":"openai/gpt-5.5","stream":true,"input":"hi"}`, responsesCreated, false},
+		"messages start first":    {messagesPath, `{"model":"claude-sonnet-5.6","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, messagesStart, false},
+		"chat role-only first":    {chatCompletionsPath, `{"model":"openai/gpt-5.5","stream":true,"messages":[]}`, chatRoleOnly, false},
+		"responses translated":    {responsesPath, `{"model":"openai/gpt-5.5","stream":true,"input":"hi"}`, chatRoleOnly, true},
+	}
+
+	aliases := map[string]string{"openai/gpt-5.5": "q", "claude-*": "q"}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var cloudCalls atomic.Int64
+				local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if tc.translated && r.URL.Path == responsesPath {
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     http.Header{"Content-Type": {"text/plain"}},
+							Body:       io.NopCloser(strings.NewReader("404 page not found")),
+							Request:    r,
+						}, nil
+					}
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{"Content-Type": {"text/event-stream"}},
+						Body:          silentAfterReader{strings.NewReader(tc.first), r.Context().Done()},
+						ContentLength: -1,
+						Request:       r,
+					}, nil
+				})
+				proxy := newProxyWithTransports(t, config.Config{
+					TRAPIKey:       "k",
+					LocalURL:       "http://local.test",
+					BurstOnError:   true,
+					LocalSlowAfter: 20 * time.Second,
+					Aliases:        aliases,
+				}, local, handlerTransport{handler: jsonHandler(200, cloudOK, &cloudCalls)})
+				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+				defer cancel()
+				w := httptest.NewRecorder()
+				proxy.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "http://allrouter.test"+tc.path, strings.NewReader(tc.body)).WithContext(ctx))
+				if cloudCalls.Load() != 1 || route(w.Result()) != "trustedrouter/burst-slow" {
+					t.Fatalf("did not burst slow stream: route=%s cloud=%d", route(w.Result()), cloudCalls.Load())
+				}
+			})
+		})
+	}
+
+	t.Run("meaningful event after preamble within deadline stays local with all events intact", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var cloudCalls atomic.Int64
+			full := responsesCreated + "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+			local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {"text/event-stream"}},
+					Body:          io.NopCloser(strings.NewReader(full)),
+					ContentLength: -1,
+					Request:       r,
+				}, nil
+			})
+			proxy := newProxyWithTransports(t, config.Config{
+				TRAPIKey:       "k",
+				LocalURL:       "http://local.test",
+				BurstOnError:   true,
+				LocalSlowAfter: 20 * time.Second,
+				Aliases:        aliases,
+			}, local, handlerTransport{handler: jsonHandler(200, cloudOK, &cloudCalls)})
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "http://allrouter.test"+responsesPath, strings.NewReader(`{"model":"openai/gpt-5.5","stream":true,"input":"hi"}`)))
+			if cloudCalls.Load() != 0 || route(w.Result()) != "local/policy" || w.Body.String() != full {
+				t.Fatalf("route=%s cloud=%d body=%q", route(w.Result()), cloudCalls.Load(), w.Body.String())
+			}
+		})
 	})
 }
