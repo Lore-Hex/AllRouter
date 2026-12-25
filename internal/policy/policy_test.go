@@ -318,7 +318,7 @@ func TestDecideNormalizationEdgeCases(t *testing.T) {
 	}
 }
 
-func TestDecideFoldsMaxTokensAliasesIntoLocalBody(t *testing.T) {
+func TestPrepareChatBodyFoldsMaxTokensAliases(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -380,7 +380,15 @@ func TestDecideFoldsMaxTokensAliasesIntoLocalBody(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Decide() error = %v", err)
 			}
-			assertJSONEqual(t, got.LocalBody, tt.localBody)
+			// Decide itself must not leak chat-only max_tokens into other APIs.
+			if bytes.Contains(got.LocalBody, []byte(`"max_tokens":256`)) || bytes.Contains(got.LocalBody, []byte(`"max_tokens":128`)) {
+				t.Fatalf("Decide() leaked max_tokens into generic LocalBody: %s", got.LocalBody)
+			}
+			chatBody, _, err := PrepareChatBody(got.LocalBody, got.View.Stream)
+			if err != nil {
+				t.Fatalf("PrepareChatBody() error = %v", err)
+			}
+			assertJSONEqual(t, chatBody, tt.localBody)
 		})
 	}
 }
@@ -443,7 +451,7 @@ func TestDecideAliasLookupCaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestDecideInjectsStreamUsageOnlyIntoLocalBody(t *testing.T) {
+func TestPrepareChatBodyInjectsStreamUsageAndPreservesOtherFields(t *testing.T) {
 	t.Parallel()
 
 	raw := []byte(`{"model":"gpt-4o","stream":true,"messages":[]}`)
@@ -451,9 +459,84 @@ func TestDecideInjectsStreamUsageOnlyIntoLocalBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decide() error = %v", err)
 	}
-	assertJSONEqual(t, got.LocalBody, []byte(`{"model":"llama3","stream":true,"messages":[],"stream_options":{"include_usage":true}}`))
+	assertJSONEqual(t, got.LocalBody, []byte(`{"model":"llama3","stream":true,"messages":[]}`))
 	if !bytes.Equal(got.TRBody, raw) {
 		t.Fatalf("TRBody = %s, want original %s", got.TRBody, raw)
+	}
+	chatBody, _, err := PrepareChatBody(got.LocalBody, got.View.Stream)
+	if err != nil {
+		t.Fatalf("PrepareChatBody() error = %v", err)
+	}
+	assertJSONEqual(t, chatBody, []byte(`{"model":"llama3","stream":true,"messages":[],"stream_options":{"include_usage":true}}`))
+
+	// An existing stream_options object keeps its other fields.
+	withOpts := []byte(`{"model":"llama3","stream":true,"stream_options":{"continuous_usage_stats":true,"include_usage":false,"extra":{"a":1}},"messages":[]}`)
+	merged, _, err := PrepareChatBody(withOpts, true)
+	if err != nil {
+		t.Fatalf("PrepareChatBody(existing stream_options) error = %v", err)
+	}
+	assertJSONEqual(t, merged, []byte(`{"model":"llama3","stream":true,"messages":[],"stream_options":{"continuous_usage_stats":true,"include_usage":true,"extra":{"a":1}}}`))
+}
+
+func TestDecideLocalMarksWinOverNonLocalProviders(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		raw       string
+		wantModel string
+	}{
+		{
+			name:      "local prefix with non-local order",
+			raw:       `{"model":"local/m","provider":{"order":["openai"]},"input":"hi"}`,
+			wantModel: "m",
+		},
+		{
+			name:      "local prefix with non-local only",
+			raw:       `{"model":"local/m","provider":{"only":["openai"]},"input":"hi"}`,
+			wantModel: "m",
+		},
+		{
+			name:      "local prefix with bare non-local provider",
+			raw:       `{"model":"Local/m","provider":"openai","input":"hi"}`,
+			wantModel: "m",
+		},
+		{
+			name:      "provider only local with non-local order",
+			raw:       `{"model":"m","provider":{"only":["local"],"order":["openai"]},"input":"hi"}`,
+			wantModel: "m",
+		},
+		{
+			name:      "provider only local comma string with non-local order",
+			raw:       `{"model":"m","provider":{"only":"local","order":"openai,anthropic"},"input":"hi"}`,
+			wantModel: "m",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, hasTR := range []bool{true, false} {
+				got, err := Decide([]byte(tc.raw), true, hasTR)
+				if err != nil {
+					t.Fatalf("Decide(hasTR=%v) error = %v", hasTR, err)
+				}
+				if got.Route != RouteLocal || got.Reason != ReasonForced {
+					t.Fatalf("hasTR=%v route/reason = %s/%s, want local/forced", hasTR, got.Route, got.Reason)
+				}
+				if got.LocalModel != tc.wantModel {
+					t.Fatalf("hasTR=%v LocalModel = %q, want %q", hasTR, got.LocalModel, tc.wantModel)
+				}
+				if got.BurstAllowed {
+					t.Fatalf("hasTR=%v BurstAllowed = true, want false", hasTR)
+				}
+			}
+			_, err := Decide([]byte(tc.raw), false, true)
+			var cfgErr *ConfigError
+			if !errors.As(err, &cfgErr) || cfgErr.Code != "no_local_upstream" {
+				t.Fatalf("without local: err = %v, want no_local_upstream", err)
+			}
+		})
 	}
 }
 
@@ -490,6 +573,30 @@ func TestDecideUnmappedLocalModelBurstPolicy(t *testing.T) {
 		}
 		assertJSONEqual(t, got.LocalBody, raw)
 		assertJSONEqual(t, got.TRBody, []byte(`{"model":"openai/gpt-4o-mini","messages":[]}`))
+		if got.TRModel != "openai/gpt-4o-mini" {
+			t.Fatalf("TRModel = %q, want openai/gpt-4o-mini", got.TRModel)
+		}
+	})
+
+	t.Run("fallback model adds model when missing or null", func(t *testing.T) {
+		t.Parallel()
+		for name, raw := range map[string][]byte{
+			"missing": []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			"null":    []byte(`{"model":null,"messages":[{"role":"user","content":"hi"}]}`),
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				got, err := Decide(raw, true, true, Options{BurstFallbackModel: "z-ai/glm-5.4"})
+				if err != nil {
+					t.Fatalf("Decide() error = %v", err)
+				}
+				if got.Route != RouteLocal || !got.BurstAllowed || got.TRModel != "z-ai/glm-5.4" {
+					t.Fatalf("got = %+v", got)
+				}
+				assertJSONEqual(t, got.LocalBody, raw)
+				assertJSONEqual(t, got.TRBody, []byte(`{"messages":[{"role":"user","content":"hi"}],"model":"z-ai/glm-5.4"}`))
+			})
+		}
 	})
 
 	t.Run("namespaced model can burst without fallback", func(t *testing.T) {
@@ -506,58 +613,6 @@ func TestDecideUnmappedLocalModelBurstPolicy(t *testing.T) {
 			t.Fatalf("TRBody = %s, want original %s", got.TRBody, raw)
 		}
 	})
-}
-
-func TestDecideTrustedRouterOnly(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name   string
-		raw    []byte
-		route  Route
-		reason Reason
-	}{
-		{
-			name:   "default trustedrouter",
-			raw:    []byte(`{"model":"x","messages":[]}`),
-			route:  RouteTrustedRouter,
-			reason: ReasonPolicy,
-		},
-		{
-			name:   "provider external forced",
-			raw:    []byte(`{"model":"x","provider":{"order":["anthropic"]},"messages":[]}`),
-			route:  RouteTrustedRouter,
-			reason: ReasonForced,
-		},
-		{
-			name:   "provider only local unsupported",
-			raw:    []byte(`{"model":"x","provider":{"only":["local"]},"messages":[]}`),
-			route:  RouteLocal,
-			reason: ReasonForced,
-		},
-		{
-			name:   "local model prefix unsupported",
-			raw:    []byte(`{"model":"local/x","messages":[]}`),
-			route:  RouteLocal,
-			reason: ReasonForced,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := DecideTrustedRouterOnly(tt.raw)
-			if err != nil {
-				t.Fatalf("DecideTrustedRouterOnly() error = %v", err)
-			}
-			if got.Route != tt.route || got.Reason != tt.reason {
-				t.Fatalf("route/reason = %s/%s, want %s/%s", got.Route, got.Reason, tt.route, tt.reason)
-			}
-			if !bytes.Equal(got.TRBody, tt.raw) {
-				t.Fatalf("TRBody = %s, want verbatim %s", got.TRBody, tt.raw)
-			}
-		})
-	}
 }
 
 func TestDecideRejectsDuplicateTopLevelKeys(t *testing.T) {

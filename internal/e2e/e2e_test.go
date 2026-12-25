@@ -53,10 +53,6 @@ func TestMain(m *testing.M) {
 	}
 	cmd := exec.Command("go", "build", "-o", binary, "./cmd/allrouter")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(),
-		"GOCACHE="+filepath.Join(tmp, "gocache"),
-		"GOTMPDIR="+tmp,
-	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "go build ./cmd/allrouter: %v\n%s\n", err, out)
@@ -181,7 +177,6 @@ func TestBinaryBurstOnFull(t *testing.T) {
 	release := func() {
 		releaseOnce.Do(func() { close(releaseLocal) })
 	}
-	defer release()
 
 	localLog := &requestLog{}
 	local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +186,7 @@ func TestBinaryBurstOnFull(t *testing.T) {
 		writeJSON(w, http.StatusOK, map[string]any{"id": "local"})
 	}))
 	defer local.Close()
+	defer release()
 
 	trLog := &requestLog{}
 	tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -232,8 +228,8 @@ func TestBinaryBurstOnFull(t *testing.T) {
 	}
 	assertRoute(t, resp, "trustedrouter", "burst-full")
 	assertAllRouterBlock(t, body, "trustedrouter", "burst-full")
-	if trLog.countPath("/v1/chat/completions") != 1 {
-		t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.countPath("/v1/chat/completions"))
+	if trLog.count() != 1 {
+		t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.count())
 	}
 
 	release()
@@ -293,7 +289,6 @@ func TestBinaryAliasRoutingModelsAndBurst(t *testing.T) {
 		release := func() {
 			releaseOnce.Do(func() { close(releaseLocal) })
 		}
-		defer release()
 
 		localLog := &requestLog{}
 		local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -303,6 +298,7 @@ func TestBinaryAliasRoutingModelsAndBurst(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"id": "local"})
 		}))
 		defer local.Close()
+		defer release()
 
 		trLog := &requestLog{}
 		tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -508,7 +504,6 @@ func TestBinaryMessagesBurstOnFullRawBody(t *testing.T) {
 	release := func() {
 		releaseOnce.Do(func() { close(releaseLocal) })
 	}
-	defer release()
 
 	local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		enterOnce.Do(func() { close(enteredLocal) })
@@ -521,6 +516,7 @@ func TestBinaryMessagesBurstOnFullRawBody(t *testing.T) {
 		})
 	}))
 	defer local.Close()
+	defer release()
 
 	trLog := &requestLog{}
 	tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -623,7 +619,7 @@ func TestBinaryBackupRouterClaudeCodeRequestAddsOrderedFallbacks(t *testing.T) {
 	if forwarded.Model != "anthropic/claude-sonnet-5" {
 		t.Fatalf("primary model = %q", forwarded.Model)
 	}
-	if got, want := strings.Join(forwarded.Models, ","), "moonshotai/kimi-k3,z-ai/glm-5.2"; got != want {
+	if got, want := strings.Join(forwarded.Models, ","), "moonshotai/kimi-k3.1-pro,z-ai/glm-5.4,trustedrouter/auto"; got != want {
 		t.Fatalf("fallback models = %q, want %q", got, want)
 	}
 }
@@ -637,7 +633,6 @@ func TestBinaryUnmappedLocalModelSuppressionAndFallback(t *testing.T) {
 		release := func() {
 			releaseOnce.Do(func() { close(releaseLocal) })
 		}
-		defer release()
 
 		local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			enterOnce.Do(func() { close(enteredLocal) })
@@ -645,6 +640,7 @@ func TestBinaryUnmappedLocalModelSuppressionAndFallback(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"id": "local"})
 		}))
 		defer local.Close()
+		defer release()
 
 		trLog := &requestLog{}
 		tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -685,8 +681,8 @@ func TestBinaryUnmappedLocalModelSuppressionAndFallback(t *testing.T) {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
 		assertRoute(t, resp, "local", "burst-full")
-		if trLog.countPath("/v1/chat/completions") != 0 {
-			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 0 {
+			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.count())
 		}
 
 		release()
@@ -703,7 +699,6 @@ func TestBinaryUnmappedLocalModelSuppressionAndFallback(t *testing.T) {
 		release := func() {
 			releaseOnce.Do(func() { close(releaseLocal) })
 		}
-		defer release()
 
 		local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			enterOnce.Do(func() { close(enteredLocal) })
@@ -711,6 +706,7 @@ func TestBinaryUnmappedLocalModelSuppressionAndFallback(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"id": "local"})
 		}))
 		defer local.Close()
+		defer release()
 
 		trLog := &requestLog{}
 		tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -788,8 +784,8 @@ func TestBinaryBurstOnError(t *testing.T) {
 		}
 		assertRoute(t, resp, "trustedrouter", "burst-error")
 		assertAllRouterBlock(t, body, "trustedrouter", "burst-error")
-		if trLog.countPath("/v1/chat/completions") != 1 {
-			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 1 {
+			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.count())
 		}
 	})
 
@@ -815,8 +811,8 @@ func TestBinaryBurstOnError(t *testing.T) {
 		}
 		assertRoute(t, resp, "trustedrouter", "burst-error")
 		assertAllRouterBlock(t, body, "trustedrouter", "burst-error")
-		if trLog.countPath("/v1/chat/completions") != 1 {
-			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 1 {
+			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.count())
 		}
 	})
 }
@@ -870,8 +866,8 @@ func TestBinarySlowLocalFirstByte(t *testing.T) {
 		if bytes.Contains(body, []byte("local")) {
 			t.Fatalf("client received local bytes after hedge: %q", body)
 		}
-		if trLog.countPath("/v1/chat/completions") != 1 {
-			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 1 {
+			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.count())
 		}
 		select {
 		case <-localDone:
@@ -924,8 +920,8 @@ func TestBinarySlowLocalFirstByte(t *testing.T) {
 		if bytes.Contains(body, []byte("local")) {
 			t.Fatalf("client received local bytes after hedge: %q", body)
 		}
-		if trLog.countPath("/v1/chat/completions") != 1 {
-			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 1 {
+			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.count())
 		}
 		statsResp, statsBody := get(t, proc, "/stats", nil)
 		if statsResp.StatusCode != http.StatusOK {
@@ -972,8 +968,8 @@ func TestBinarySlowLocalFirstByte(t *testing.T) {
 		if !bytes.Equal(body, []byte("data: local\n\n")) {
 			t.Fatalf("body = %q, want local stream", body)
 		}
-		if trLog.countPath("/v1/chat/completions") != 0 {
-			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 0 {
+			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.count())
 		}
 	})
 
@@ -1008,8 +1004,8 @@ func TestBinarySlowLocalFirstByte(t *testing.T) {
 		}
 		assertRoute(t, resp, "local", "forced")
 		assertAllRouterBlock(t, body, "local", "forced")
-		if trLog.countPath("/v1/chat/completions") != 0 {
-			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 0 {
+			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.count())
 		}
 	})
 }
@@ -1053,9 +1049,6 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 	releaseFirst := func() { firstOnce.Do(func() { close(allowFirst) }) }
 	releaseSecond := func() { secondOnce.Do(func() { close(allowSecond) }) }
 	releaseDone := func() { doneOnce.Do(func() { close(allowDone) }) }
-	defer releaseFirst()
-	defer releaseSecond()
-	defer releaseDone()
 
 	local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1077,6 +1070,9 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 		w.(http.Flusher).Flush()
 	}))
 	defer local.Close()
+	defer releaseFirst()
+	defer releaseSecond()
+	defer releaseDone()
 
 	proc := startAllRouter(t, allRouterConfig{localURL: local.URL})
 	respCh := make(chan *http.Response, 1)
@@ -1090,13 +1086,16 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 		respCh <- resp
 	}()
 
+	// Headers wait for the first event that says something: until then the
+	// request could still move to another server.
+	releaseFirst()
 	var resp *http.Response
 	select {
 	case resp = <-respCh:
 	case err := <-errCh:
 		t.Fatalf("open stream: %v", err)
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("stream headers were not forwarded before the first chunk")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first chunk did not reach the client while the stream was open")
 	}
 	defer resp.Body.Close()
 	assertRoute(t, resp, "local", "policy")
@@ -1105,7 +1104,6 @@ func TestBinaryStreamingFlushesIncrementally(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(resp.Body)
-	releaseFirst()
 	first := readSSEEventWithin(t, reader, time.Second)
 	if !strings.Contains(first, `"content":"one"`) {
 		t.Fatalf("first SSE event = %q", first)
@@ -1131,6 +1129,7 @@ func TestBinaryStreamingSavingsAndLocalBodySplice(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
@@ -1181,7 +1180,7 @@ func TestBinaryStreamingSavingsAndLocalBodySplice(t *testing.T) {
 	}
 }
 
-func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
+func TestBinaryStreamOptionsRequestedOnCloudBurstAndHiddenFromClient(t *testing.T) {
 	enteredLocal := make(chan struct{})
 	releaseLocal := make(chan struct{})
 	var enterOnce sync.Once
@@ -1189,7 +1188,6 @@ func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
 	release := func() {
 		releaseOnce.Do(func() { close(releaseLocal) })
 	}
-	defer release()
 
 	localLog := &requestLog{}
 	local := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1197,14 +1195,18 @@ func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
 		enterOnce.Do(func() { close(enteredLocal) })
 		<-releaseLocal
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
 	defer local.Close()
+	defer release()
 
 	trLog := &requestLog{}
 	tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		trLog.add(r)
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.0005}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
 	defer tr.Close()
@@ -1234,8 +1236,9 @@ func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
 		t.Fatalf("burst status = %d body=%s", resp.StatusCode, body)
 	}
 	assertRoute(t, resp, "trustedrouter", "burst-full")
-	if bytes.Contains(trLog.last(t).Body, []byte("stream_options")) {
-		t.Fatalf("trustedrouter body contains local stream_options: %s", trLog.last(t).Body)
+	assertTopLevelBool(t, trLog.last(t).Body, "stream_options", "include_usage", true)
+	if bytes.Contains(body, []byte(`"usage"`)) {
+		t.Fatalf("client saw injected empty-choices usage event: %s", body)
 	}
 
 	release()
@@ -1286,8 +1289,8 @@ func TestBinaryCloudControlsAndBudget(t *testing.T) {
 		if resp.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("blocked burst status = %d body=%s", resp.StatusCode, body)
 		}
-		if trLog.countPath("/v1/chat/completions") != 0 {
-			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 0 {
+			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.count())
 		}
 		close(releaseLocal)
 		if err := <-firstDone; err != nil {
@@ -1298,8 +1301,8 @@ func TestBinaryCloudControlsAndBudget(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("explicit status = %d body=%s", resp.StatusCode, body)
 		}
-		if trLog.countPath("/v1/chat/completions") != 1 {
-			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 1 {
+			t.Fatalf("trustedrouter chat calls = %d, want 1", trLog.count())
 		}
 	})
 
@@ -1322,14 +1325,14 @@ func TestBinaryCloudControlsAndBudget(t *testing.T) {
 			cloud:        "off",
 		})
 		resp, body := postChat(t, proc, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"messages":[]}`, nil)
-		if resp.StatusCode != http.StatusServiceUnavailable {
+		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
 		if !bytes.Contains(body, []byte("cloud disabled by -cloud=off")) {
 			t.Fatalf("body = %s", body)
 		}
-		if trLog.countPath("/v1/chat/completions") != 0 {
-			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.countPath("/v1/chat/completions"))
+		if trLog.count() != 0 {
+			t.Fatalf("trustedrouter chat calls = %d, want 0", trLog.count())
 		}
 	})
 
@@ -1573,8 +1576,14 @@ func TestBinaryTrustedRouterOnlyUpstream404MapsTo501(t *testing.T) {
 			t.Fatalf("%s status = %d body=%s", tt.path, resp.StatusCode, body)
 		}
 		assertRoute(t, resp, "trustedrouter", "policy")
-		assertErrorEnvelope(t, body)
-		if !bytes.Contains(body, []byte("endpoint_not_supported")) {
+		if tt.path == "/v1/messages" {
+			if !bytes.Contains(body, []byte(`"type":"error"`)) {
+				t.Fatalf("not an Anthropic error: %s", body)
+			}
+		} else {
+			assertErrorEnvelope(t, body)
+		}
+		if !bytes.Contains(body, []byte("is not supported by the configured burst upstream")) {
 			t.Fatalf("%s body = %s", tt.path, body)
 		}
 	}
@@ -1725,6 +1734,7 @@ func startAllRouter(t *testing.T, cfg allRouterConfig) *allRouterProcess {
 	}
 	cmd := exec.Command(allRouterBinary, args...)
 	cmd.Dir = repoRoot
+	cmd.SysProcAttr = canInterrupt
 	stderr := &bytes.Buffer{}
 	cmd.Stderr = stderr
 	exited := make(chan error, 1)
@@ -1776,7 +1786,7 @@ func (p *allRouterProcess) stop(t *testing.T) {
 	t.Helper()
 	p.stopOnce.Do(func() {
 		if p.cmd.Process != nil {
-			_ = p.cmd.Process.Signal(os.Interrupt)
+			_ = interrupt(p.cmd.Process)
 		}
 		select {
 		case <-p.exited:
@@ -2276,7 +2286,12 @@ type requestLog struct {
 	requests []recordedRequest
 }
 
+// add records a request from a client. The program's own look at the model
+// list, which can come at any time, is left out.
 func (l *requestLog) add(r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -2292,21 +2307,6 @@ func (l *requestLog) count() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.requests)
-}
-
-// countPath counts recorded requests for one path, so burst assertions are not
-// disturbed by metadata traffic (e.g. the startup pricing-catalog warm fetching
-// /v1/models from the fake TrustedRouter).
-func (l *requestLog) countPath(path string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	n := 0
-	for _, r := range l.requests {
-		if r.Path == path {
-			n++
-		}
-	}
-	return n
 }
 
 func (l *requestLog) last(t *testing.T) recordedRequest {

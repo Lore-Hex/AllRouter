@@ -301,7 +301,7 @@ func recommendedRouteProfiles(available []string) []routeProfile {
 			Description:  "Adaptive quality with a fast small-task model and broad recovery.",
 			PrimaryModel: "trustedrouter/auto",
 			SmallModel:   "trustedrouter/fast",
-			BackupModels: []string{"moonshotai/kimi-k3", "z-ai/glm-5.2"},
+			BackupModels: []string{"moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4", "moonshotai/kimi-k3", "z-ai/glm-5.2"},
 		},
 		{
 			ID:           "fast",
@@ -309,7 +309,7 @@ func recommendedRouteProfiles(available []string) []routeProfile {
 			Description:  "Minimize waiting for interactive coding and background work.",
 			PrimaryModel: "trustedrouter/fast",
 			SmallModel:   "trustedrouter/fast",
-			BackupModels: []string{"trustedrouter/auto", "deepseek/deepseek-v4-flash"},
+			BackupModels: []string{"deepseek/deepseek-v4.1-flash-1214", "trustedrouter/auto"},
 		},
 		{
 			ID:           "economy",
@@ -317,7 +317,7 @@ func recommendedRouteProfiles(available []string) []routeProfile {
 			Description:  "Use low-cost managed pools before escalating to larger models.",
 			PrimaryModel: "trustedrouter/cheap",
 			SmallModel:   "trustedrouter/cheap",
-			BackupModels: []string{"openai/gpt-oss-120b", "deepseek/deepseek-v4-flash"},
+			BackupModels: []string{"z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash-1214"},
 		},
 		{
 			ID:           "zdr",
@@ -333,7 +333,7 @@ func recommendedRouteProfiles(available []string) []routeProfile {
 			Description:  "Keep model compute inside confidential-compute routes.",
 			PrimaryModel: "trustedrouter/e2e",
 			SmallModel:   "trustedrouter/e2e",
-			BackupModels: []string{"trustedrouter/confidential"},
+			BackupModels: []string{"trustedrouter/trusted"},
 		},
 	}
 	profiles := make([]routeProfile, 0, len(specs))

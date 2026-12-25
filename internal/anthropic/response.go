@@ -4,65 +4,71 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strings"
 )
 
+const maxToolArgsBytes = 8 << 20
+
 type openAIChatResponse struct {
-	Model   string           `json:"model"`
-	Choices []openAIChoice   `json:"choices"`
-	Usage   *openAIUsageBody `json:"usage"`
+	Choices      []openAIChoice   `json:"choices"`
+	StoppingWord json.RawMessage  `json:"stopping_word"`
+	Usage        *openAIUsageBody `json:"usage"`
+	Error        json.RawMessage  `json:"error"`
 }
 
-type openAIChoice struct {
-	Message      openAIChoiceMessage `json:"message"`
-	FinishReason string              `json:"finish_reason"`
+type openAIStopFields struct {
+	StopReason   json.RawMessage `json:"stop_reason"`
+	StopSequence json.RawMessage `json:"stop_sequence"`
+	StopWord     json.RawMessage `json:"stop_word"`
+	StoppingWord json.RawMessage `json:"stopping_word"`
 }
 
-type openAIChoiceMessage struct {
-	Content          json.RawMessage          `json:"content"`
-	ReasoningContent json.RawMessage          `json:"reasoning_content"`
-	Reasoning        json.RawMessage          `json:"reasoning"`
-	ToolCalls        []openAIResponseToolCall `json:"tool_calls"`
+type openAIMessageContent struct {
+	Content          json.RawMessage `json:"content"`
+	Refusal          json.RawMessage `json:"refusal"`
+	ReasoningContent json.RawMessage `json:"reasoning_content"`
+	Reasoning        json.RawMessage `json:"reasoning"`
 }
 
-// reasoningText returns the chain-of-thought a reasoning model attached to a
-// non-streaming response, preferring the reasoning_content spelling used by
-// DeepSeek/Kimi over the plain reasoning field. The fields are decoded as raw
-// JSON and only surfaced when they are strings, so a non-string shape (e.g.
-// OpenAI's reasoning object) is ignored rather than failing the whole decode.
-func (m openAIChoiceMessage) reasoningText() string {
+func (m openAIMessageContent) text() string {
+	return responseContentText(m.Content) + responseContentText(m.Refusal)
+}
+
+// reasoningText prefers DeepSeek/Kimi's reasoning_content spelling over plain
+// reasoning and ignores non-string shapes.
+func (m openAIMessageContent) reasoningText() string {
 	if s := rawString(m.ReasoningContent); s != "" {
 		return s
 	}
 	return rawString(m.Reasoning)
 }
 
+type openAIChoice struct {
+	Message struct {
+		openAIMessageContent
+		ToolCalls []openAIResponseToolCall `json:"tool_calls"`
+	} `json:"message"`
+	FinishReason string `json:"finish_reason"`
+	openAIStopFields
+}
+
 type openAIResponseToolCall struct {
 	ID       string `json:"id"`
-	Type     string `json:"type"`
 	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
 	} `json:"function"`
 }
 
 type openAIUsageBody struct {
-	PromptTokens            int64                   `json:"prompt_tokens"`
-	CompletionTokens        int64                   `json:"completion_tokens"`
-	TotalTokens             int64                   `json:"total_tokens"`
-	PromptTokensDetails     *promptTokenDetails     `json:"prompt_tokens_details"`
-	CachedTokensTop         int64                   `json:"cached_tokens"`
-	PromptCacheHitTokens    int64                   `json:"prompt_cache_hit_tokens"`
-	CompletionTokensDetails *completionTokenDetails `json:"completion_tokens_details"`
-}
-
-type promptTokenDetails struct {
-	CachedTokens int64 `json:"cached_tokens"`
-}
-
-type completionTokenDetails struct {
-	ReasoningTokens int64 `json:"reasoning_tokens"`
+	PromptTokens        int64 `json:"prompt_tokens"`
+	CompletionTokens    int64 `json:"completion_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CachedTokensTop      int64 `json:"cached_tokens"`
+	PromptCacheHitTokens int64 `json:"prompt_cache_hit_tokens"`
+	CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
 }
 
 func (u *openAIUsageBody) cachedTokens() int64 {
@@ -72,21 +78,38 @@ func (u *openAIUsageBody) cachedTokens() int64 {
 	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
 		return u.PromptTokensDetails.CachedTokens
 	}
-	if u.CachedTokensTop > 0 {
-		return u.CachedTokensTop
+	for _, n := range []int64{u.CachedTokensTop, u.PromptCacheHitTokens, u.CacheReadInputTokens} {
+		if n > 0 {
+			return n
+		}
 	}
-	return u.PromptCacheHitTokens
+	return 0
+}
+
+// toResponseUsage converts internal accounting to Anthropic's usage shape,
+// subtracting cached prompt tokens from input_tokens because OpenAI's
+// prompt_tokens includes them while Anthropic reports them separately.
+func (u Usage) toResponseUsage() responseUsage {
+	input := u.PromptTokens
+	if u.CachedTokens > 0 {
+		input = max(u.PromptTokens-u.CachedTokens, 0)
+	}
+	return responseUsage{
+		InputTokens:          input,
+		OutputTokens:         u.CompletionTokens,
+		CacheReadInputTokens: u.CachedTokens,
+	}
 }
 
 type messageResponse struct {
-	ID           string          `json:"id"`
-	Type         string          `json:"type"`
-	Role         string          `json:"role"`
-	Model        string          `json:"model"`
-	Content      []responseBlock `json:"content"`
-	StopReason   string          `json:"stop_reason"`
-	StopSequence *string         `json:"stop_sequence"`
-	Usage        responseUsage   `json:"usage"`
+	ID           string        `json:"id"`
+	Type         string        `json:"type"`
+	Role         string        `json:"role"`
+	Model        string        `json:"model"`
+	Content      any           `json:"content"`
+	StopReason   any           `json:"stop_reason"`
+	StopSequence *string       `json:"stop_sequence"`
+	Usage        responseUsage `json:"usage"`
 }
 
 type responseUsage struct {
@@ -111,32 +134,38 @@ func TranslateResponse(raw []byte, visibleModel string) ([]byte, Usage, error) {
 	if err := decodeUseNumber(raw, &in); err != nil {
 		return nil, Usage{}, apiError(502, fmt.Sprintf("decode local response: %v", err))
 	}
-	var choice openAIChoice
-	if len(in.Choices) > 0 {
-		choice = in.Choices[0]
+	if msg := upstreamErrorMessage(in.Error, "local response contained an error"); msg != "" {
+		return nil, Usage{}, apiError(502, msg)
 	}
+	if len(in.Choices) == 0 {
+		return nil, Usage{}, apiError(502, "local response contained no choices")
+	}
+	choice := in.Choices[0]
 
 	blocks := make([]responseBlock, 0, 2+len(choice.Message.ToolCalls))
 	if reasoning := choice.Message.reasoningText(); reasoning != "" {
 		blocks = append(blocks, responseBlock{Type: "thinking", Thinking: reasoning})
 	}
-	if text := responseContentText(choice.Message.Content); text != "" {
+	if text := choice.Message.text(); text != "" {
 		blocks = append(blocks, responseBlock{Type: "text", Text: text})
 	}
 	for _, call := range choice.Message.ToolCalls {
-		input := parseToolInput(call.Function.Arguments)
+		if len(call.Function.Arguments) > maxToolArgsBytes {
+			return nil, Usage{}, apiError(502, "local tool call arguments exceeded 8 MiB limit")
+		}
+		id := strings.TrimSpace(call.ID)
+		if id == "" {
+			id = makeToolCallID()
+		}
 		blocks = append(blocks, responseBlock{
 			Type:  "tool_use",
-			ID:    call.ID,
+			ID:    id,
 			Name:  call.Function.Name,
-			Input: input,
+			Input: parseToolInput(call.Function.Arguments),
 		})
 	}
-	if blocks == nil {
-		blocks = []responseBlock{}
-	}
 
-	usage := Usage{}
+	var usage Usage
 	if in.Usage != nil {
 		usage = Usage{
 			PromptTokens:     in.Usage.PromptTokens,
@@ -146,61 +175,90 @@ func TranslateResponse(raw []byte, visibleModel string) ([]byte, Usage, error) {
 		}
 	}
 	stopReason := mapOpenAIFinishReason(choice.FinishReason)
-	if len(choice.Message.ToolCalls) > 0 {
-		stopReason = "tool_use"
+	var stopSeq *string
+	if stopReason != "max_tokens" {
+		stopSeq = matchedStopSequence(choice.FinishReason, choice.openAIStopFields, in.StoppingWord)
+		if stopSeq != nil {
+			stopReason = "stop_sequence"
+		}
+		if len(choice.Message.ToolCalls) > 0 {
+			stopReason = "tool_use"
+			stopSeq = nil
+		}
 	}
 	out := messageResponse{
-		ID:         makeMessageID(),
-		Type:       "message",
-		Role:       "assistant",
-		Model:      visibleModel,
-		Content:    blocks,
-		StopReason: stopReason,
-		Usage: responseUsage{
-			InputTokens:          usage.PromptTokens,
-			OutputTokens:         usage.CompletionTokens,
-			CacheReadInputTokens: usage.CachedTokens,
-		},
+		ID:           makeMessageID(),
+		Type:         "message",
+		Role:         "assistant",
+		Model:        visibleModel,
+		Content:      blocks,
+		StopReason:   stopReason,
+		StopSequence: stopSeq,
+		Usage:        usage.toResponseUsage(),
 	}
-	body, err := json.Marshal(out)
+	body, err := marshalJSON(out)
 	if err != nil {
 		return nil, Usage{}, err
 	}
 	return body, usage, nil
 }
 
+// matchedStopSequence extracts the matched stop sequence reported by servers
+// such as vLLM (choice.stop_reason as a string) or llama.cpp (stopping_word /
+// stop_word / stop_sequence).
+func matchedStopSequence(finishReason string, stop openAIStopFields, topStoppingWord json.RawMessage) *string {
+	for _, candidate := range []json.RawMessage{stop.StopSequence, stop.StopWord, stop.StoppingWord, topStoppingWord} {
+		if s := rawString(candidate); s != "" {
+			return &s
+		}
+	}
+	if finishReason == "stop" || finishReason == "stop_sequence" {
+		if s := rawString(stop.StopReason); s != "" {
+			return &s
+		}
+	}
+	return nil
+}
+
 func responseContentText(raw json.RawMessage) string {
-	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	trimmed := trimJSON(raw)
+	if len(trimmed) == 0 {
 		return ""
 	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
-		return text
+	if trimmed[0] == '"' {
+		return rawString(trimmed)
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
 	}
-	if err := json.Unmarshal(raw, &parts); err == nil {
+	if err := json.Unmarshal(trimmed, &parts); err == nil {
 		var out strings.Builder
 		for _, part := range parts {
-			if part.Text != "" {
-				out.WriteString(part.Text)
-			}
+			out.WriteString(part.Text)
+			out.WriteString(part.Refusal)
 		}
 		return out.String()
 	}
 	return ""
 }
 
-func parseToolInput(arguments string) any {
-	arguments = strings.TrimSpace(arguments)
-	if arguments == "" {
+// parseToolInput accepts arguments either as a JSON-encoded string (OpenAI
+// standard) or as an inline JSON object (some Ollama/local builds), decoding
+// numbers with UseNumber so large integers survive round-trips.
+func parseToolInput(raw json.RawMessage) any {
+	trimmed := trimJSON(raw)
+	if len(trimmed) == 0 {
 		return map[string]any{}
 	}
-	var input any
-	if err := decodeUseNumber([]byte(arguments), &input); err != nil {
-		log.Printf("allrouter anthropic: local tool_call arguments were not valid JSON: %v", err)
+	if trimmed[0] == '"' {
+		trimmed = bytes.TrimSpace([]byte(rawString(trimmed)))
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return map[string]any{}
+	}
+	var input map[string]any
+	if err := decodeUseNumber(trimmed, &input); err != nil || input == nil {
 		return map[string]any{}
 	}
 	return input
@@ -210,13 +268,15 @@ func mapOpenAIFinishReason(reason string) string {
 	switch reason {
 	case "stop":
 		return "end_turn"
+	case "stop_sequence":
+		return "stop_sequence"
 	case "length":
 		return "max_tokens"
-	case "tool_calls":
+	case "tool_calls", "function_call":
 		return "tool_use"
 	case "content_filter":
 		// "refusal" is the Anthropic-valid stop_reason for a filtered/blocked
-		// turn (matches the enclave); mapping to end_turn would hide the stop.
+		// turn; mapping to end_turn would hide the stop.
 		return "refusal"
 	default:
 		return "end_turn"

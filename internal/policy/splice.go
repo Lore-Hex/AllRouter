@@ -42,30 +42,41 @@ func RemoveTopLevelKey(raw []byte, key string) ([]byte, error) {
 		return nil, err
 	}
 	for _, member := range scan.members {
-		if member.key != key {
-			continue
+		if member.key == key {
+			return removeObjectMember(raw, member), nil
 		}
-		start := member.memberStart
-		end := member.memberEnd
-		if member.commaAfter >= 0 {
-			end = member.commaAfter + 1
-			for end < len(raw) && isWhitespace(raw[end]) {
-				end++
-			}
-		} else {
-			for start > 0 && isWhitespace(raw[start-1]) {
-				start--
-			}
-			if start > 0 && raw[start-1] == ',' {
-				start--
-			}
-		}
-		out := make([]byte, 0, len(raw)-(end-start))
-		out = append(out, raw[:start]...)
-		out = append(out, raw[end:]...)
-		return out, nil
 	}
 	return append([]byte(nil), raw...), nil
+}
+
+func removeObjectMember(raw []byte, member objectMember) []byte {
+	start := member.memberStart
+	end := member.memberEnd
+	if member.commaAfter >= 0 {
+		end = member.commaAfter + 1
+		for end < len(raw) && isWhitespace(raw[end]) {
+			end++
+		}
+	} else {
+		for start > 0 && isWhitespace(raw[start-1]) {
+			start--
+		}
+		if start > 0 && raw[start-1] == ',' {
+			start--
+		}
+	}
+	out := make([]byte, 0, len(raw)-(end-start))
+	out = append(out, raw[:start]...)
+	out = append(out, raw[end:]...)
+	return out
+}
+
+func replaceSpan(raw []byte, start, end int, replacement []byte) []byte {
+	out := make([]byte, 0, len(raw)-(end-start)+len(replacement))
+	out = append(out, raw[:start]...)
+	out = append(out, replacement...)
+	out = append(out, raw[end:]...)
+	return out
 }
 
 // ReplaceTopLevelString replaces one top-level string value by splicing in the
@@ -86,11 +97,7 @@ func ReplaceTopLevelString(raw []byte, key, value string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := make([]byte, 0, len(raw)-(member.valueEnd-member.valueStart)+len(encoded))
-		out = append(out, raw[:member.valueStart]...)
-		out = append(out, encoded...)
-		out = append(out, raw[member.valueEnd:]...)
-		return out, nil
+		return replaceSpan(raw, member.valueStart, member.valueEnd, encoded), nil
 	}
 	return nil, fmt.Errorf("top-level key %q not found", key)
 }
@@ -193,6 +200,10 @@ func topLevelRawValue(raw []byte, key string) ([]byte, bool, error) {
 }
 
 func scanTopLevelObject(raw []byte) (objectScan, error) {
+	return scanObject(raw, true)
+}
+
+func scanObject(raw []byte, checkUniqueRewritten bool) (objectScan, error) {
 	i := skipWhitespace(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
 		return objectScan{}, errors.New("JSON value is not an object")
@@ -232,14 +243,16 @@ func scanTopLevelObject(raw []byte) (objectScan, error) {
 		// duplicate key would let the routing decision and the body rewrite
 		// disagree and corrupt the forwarded request. Such malformed input is
 		// refused rather than mishandled.
-		if lower := strings.ToLower(key); isRewrittenKey(lower) {
-			if key != lower {
-				return objectScan{}, fmt.Errorf("non-canonical top-level key %q (use %q)", key, lower)
+		if checkUniqueRewritten {
+			if lower := strings.ToLower(key); isRewrittenKey(lower) {
+				if key != lower {
+					return objectScan{}, fmt.Errorf("non-canonical top-level key %q (use %q)", key, lower)
+				}
+				if _, ok := seenUniqueKeys[lower]; ok {
+					return objectScan{}, fmt.Errorf("duplicate top-level key %q", key)
+				}
+				seenUniqueKeys[lower] = struct{}{}
 			}
-			if _, ok := seenUniqueKeys[lower]; ok {
-				return objectScan{}, fmt.Errorf("duplicate top-level key %q", key)
-			}
-			seenUniqueKeys[lower] = struct{}{}
 		}
 		i = skipWhitespace(raw, keyEnd)
 		if i >= len(raw) || raw[i] != ':' {

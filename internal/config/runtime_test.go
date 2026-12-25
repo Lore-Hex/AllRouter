@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -28,10 +29,10 @@ func TestRuntimeConfigRoundTripAndPrivatePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat runtime config: %v", err)
 	}
-	if gotMode := info.Mode().Perm(); gotMode != 0o600 {
+	if gotMode := info.Mode().Perm(); runtime.GOOS != "windows" && gotMode != 0o600 {
 		t.Fatalf("runtime config mode = %o, want 600", gotMode)
 	}
-	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(file), ".config-*.tmp")); err != nil || len(matches) != 0 {
+	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(file), ".*.tmp")); err != nil || len(matches) != 0 {
 		t.Fatalf("runtime config temp files = %v, glob error = %v", matches, err)
 	}
 }
@@ -115,5 +116,52 @@ func TestParseBackupRouterRuntimeConfigPrecedence(t *testing.T) {
 	}
 	if got := strings.Join(fromFlag.BackupModels, ","); got != "flag/model" {
 		t.Fatalf("flag override models = %q", got)
+	}
+}
+
+func TestParseLoadsSavedBackupModelsWithoutPreset(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "config.json")
+	if err := SaveRuntimeConfig(file, []string{"saved/first", "saved/second"}); err != nil {
+		t.Fatalf("SaveRuntimeConfig() error = %v", err)
+	}
+
+	// Without -preset=backuprouter, saved backup models still load at restart.
+	loaded, err := Parse(
+		[]string{"-config-file", file},
+		envLookup(map[string]string{envTRAPIKey: "tr-key"}),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse(no preset) error = %v", err)
+	}
+	if got, want := strings.Join(loaded.BackupModels, ","), "saved/first,saved/second"; got != want {
+		t.Fatalf("loaded models = %q, want %q", got, want)
+	}
+
+	// Env var and flag still override the saved file without a preset.
+	fromEnv, err := Parse(
+		[]string{"-config-file", file},
+		envLookup(map[string]string{envTRAPIKey: "tr-key", envBackupModels: "env/model"}),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse(env) error = %v", err)
+	}
+	if got := strings.Join(fromEnv.BackupModels, ","); got != "env/model" {
+		t.Fatalf("env models = %q, want env/model", got)
+	}
+
+	fromFlag, err := Parse(
+		[]string{"-config-file", file, "-backup-model", "flag/model"},
+		envLookup(map[string]string{envTRAPIKey: "tr-key"}),
+		&bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("Parse(flag) error = %v", err)
+	}
+	if got := strings.Join(fromFlag.BackupModels, ","); got != "flag/model" {
+		t.Fatalf("flag models = %q, want flag/model", got)
 	}
 }

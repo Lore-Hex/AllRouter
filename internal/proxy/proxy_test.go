@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
@@ -238,6 +239,10 @@ func TestEmbeddingsDirectiveMatrix(t *testing.T) {
 				writeTestJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
 			})
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != "/v1/embeddings" {
 					t.Errorf("tr path = %s", r.URL.Path)
 				}
@@ -306,6 +311,10 @@ func TestTrustedRouterOnlyDirectiveMatrix(t *testing.T) {
 			seenBody := make(chan []byte, 1)
 			var calls atomic.Int64
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != endpoint {
 					t.Fatalf("tr path = %s, want %s", r.URL.Path, endpoint)
 				}
@@ -354,20 +363,14 @@ func TestTrustedRouterOnlyDirectiveMatrix(t *testing.T) {
 			`{"model":"x","provider":{"only":["local"]},"messages":[]}`,
 			`{"model":"local/x","messages":[]}`,
 		} {
-			t.Run(endpoint+" local forced rejects "+body, func(t *testing.T) {
+			t.Run(endpoint+" pinned to local never reaches the cloud "+body, func(t *testing.T) {
 				t.Parallel()
 				tr, trCalls := fakeTR(t)
 				proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
 
 				resp, got := postJSON(t, proxy, endpoint, body, "")
-				if resp.StatusCode != http.StatusBadRequest {
-					t.Fatalf("status = %d body=%s", resp.StatusCode, got)
-				}
-				if resp.Header.Get("X-AllRouter-Route") != "local" || resp.Header.Get("X-AllRouter-Reason") != "forced" {
-					t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
-				}
-				if !bytes.Contains(got, []byte("endpoint_not_supported")) {
-					t.Fatalf("body = %s", got)
+				if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-AllRouter-Route") != "local" {
+					t.Fatalf("status = %d route = %s body=%s", resp.StatusCode, route(resp), got)
 				}
 				if trCalls.Load() != 0 {
 					t.Fatalf("tr calls = %d, want 0", trCalls.Load())
@@ -420,7 +423,7 @@ func TestMessagesLocalTranslationAndCloudPassthrough(t *testing.T) {
 		}
 	})
 
-	t.Run("inline system message is normalized for TrustedRouter", func(t *testing.T) {
+	t.Run("inline system message is sent unchanged to TrustedRouter", func(t *testing.T) {
 		t.Parallel()
 		seenBody := make(chan []byte, 1)
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -443,32 +446,20 @@ func TestMessagesLocalTranslationAndCloudPassthrough(t *testing.T) {
 		})
 		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
 
-		resp, body := postJSON(t, proxy, messagesPath, `{
+		raw := `{
 			"model":"anthropic/claude-sonnet-5",
 			"max_tokens":16,
 			"messages":[
 				{"role":"system","content":"desktop instructions"},
 				{"role":"user","content":"ping"}
 			]
-		}`, "")
+		}`
+		resp, body := postJSON(t, proxy, messagesPath, raw, "")
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
-
-		var forwarded struct {
-			System   string `json:"system"`
-			Messages []struct {
-				Role string `json:"role"`
-			} `json:"messages"`
-		}
-		if err := json.Unmarshal(<-seenBody, &forwarded); err != nil {
-			t.Fatal(err)
-		}
-		if forwarded.System != "desktop instructions" {
-			t.Fatalf("system = %q", forwarded.System)
-		}
-		if len(forwarded.Messages) != 1 || forwarded.Messages[0].Role != "user" {
-			t.Fatalf("messages = %#v", forwarded.Messages)
+		if got := <-seenBody; !bytes.Equal(got, []byte(raw)) {
+			t.Fatalf("trustedrouter body = %s, want byte-identical %s", got, raw)
 		}
 	})
 
@@ -667,20 +658,25 @@ func TestForwardedHeadersSanitizedEndToEnd(t *testing.T) {
 	headers := http.Header{
 		"Authorization":             {"Bearer inbound"},
 		"Cookie":                    {"session=secret"},
+		"Origin":                    {"https://app.example"},
+		"Referer":                   {"https://app.example/chat"},
+		"Sec-Fetch-Dest":            {"empty"},
+		"Sec-Fetch-Mode":            {"cors"},
+		"Sec-Fetch-Site":            {"cross-site"},
 		"X-Api-Key":                 {"secret"},
 		"X-TrustedRouter-Workspace": {"smuggled"},
 	}
 
 	t.Run("local", func(t *testing.T) {
 		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			for _, key := range []string{"Authorization", "Cookie", "X-Api-Key", "X-TrustedRouter-Workspace"} {
+			for _, key := range []string{"Authorization", "Cookie", "Origin", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "X-Api-Key", "X-TrustedRouter-Workspace"} {
 				if got := r.Header.Get(key); got != "" {
-					t.Fatalf("%s reached local: %q", key, got)
+					t.Errorf("%s reached local: %q", key, got)
 				}
 			}
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "local"})
 		})
-		proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
+		proxy := newProxyWithHandlers(t, config.Config{Token: "inbound", BurstOnError: true}, local, nil)
 		resp, body := postChatWithHeaders(t, proxy, `{"model":"llama3","messages":[]}`, headers)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
@@ -690,16 +686,16 @@ func TestForwardedHeadersSanitizedEndToEnd(t *testing.T) {
 	t.Run("trustedrouter", func(t *testing.T) {
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if got := r.Header.Get("Authorization"); got != "Bearer tr-key" {
-				t.Fatalf("Authorization = %q, want SDK bearer", got)
+				t.Errorf("Authorization = %q, want SDK bearer", got)
 			}
-			for _, key := range []string{"Cookie", "X-Api-Key", "X-TrustedRouter-Workspace"} {
+			for _, key := range []string{"Cookie", "Origin", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "X-Api-Key", "X-TrustedRouter-Workspace"} {
 				if got := r.Header.Get(key); got != "" {
-					t.Fatalf("%s reached trustedrouter: %q", key, got)
+					t.Errorf("%s reached trustedrouter: %q", key, got)
 				}
 			}
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 		})
-		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true}, nil, tr)
+		proxy := newProxyWithHandlers(t, config.Config{Token: "inbound", TRAPIKey: "tr-key", BurstOnError: true}, nil, tr)
 		resp, body := postChatWithHeaders(t, proxy, `{"model":"trustedrouter/auto","provider":{"order":["anthropic"]},"messages":[]}`, headers)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
@@ -768,6 +764,10 @@ func TestDefaultLocalStripsProviderAndBurstsUseOriginalBody(t *testing.T) {
 		})
 		trBody := make(chan []byte, 1)
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			trBody <- body
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
@@ -880,6 +880,10 @@ func TestAliasRoutingAndBurstBodies(t *testing.T) {
 		})
 		trBody := make(chan []byte, 1)
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			trBody <- body
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
@@ -1058,6 +1062,10 @@ func TestBurstOnFullReleasesSemaphore(t *testing.T) {
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "local"})
 	})
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		trCalls.Add(1)
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 	})
@@ -1117,6 +1125,10 @@ func TestAllLocalOnlyDoesNotBurstButOrderLocalCanBurstWhenFull(t *testing.T) {
 	})
 	var trCalls atomic.Int64
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		trCalls.Add(1)
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 	})
@@ -1293,36 +1305,54 @@ func TestBurstOnError(t *testing.T) {
 	})
 }
 
-func TestFirstBodyByteRace(t *testing.T) {
-	t.Run("slow first byte signals slow", func(t *testing.T) {
-		reader, writer := io.Pipe()
-		race := startFirstBodyByteRace(reader)
-		body, slow, err := race.waitWithin(10 * time.Millisecond)
-		if err != nil {
-			t.Fatalf("waitWithin() error = %v", err)
-		}
-		if !slow {
-			t.Fatal("waitWithin() slow = false, want true")
-		}
-		_ = body.Close()
-		_ = writer.Close()
+func TestLocalFirstByteAttempt(t *testing.T) {
+	t.Run("slow first meaningful event signals slow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reader, writer := io.Pipe()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			attempt := startLocalFirstByteAttempt(ctx, func(context.Context) (*http.Response, func() usageCapture, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       reader,
+				}, nil, nil
+			})
+			result := attempt.waitWithin(10 * time.Millisecond)
+			if result.err != nil {
+				t.Fatalf("waitWithin() error = %v", result.err)
+			}
+			if !result.slow {
+				t.Fatal("waitWithin() slow = false, want true")
+			}
+			cancel()
+			_ = writer.Close()
+			attempt.wait()
+		})
 	})
 
-	t.Run("fast first byte is preserved", func(t *testing.T) {
-		race := startFirstBodyByteRace(io.NopCloser(strings.NewReader("abc")))
-		body, slow, err := race.waitWithin(time.Second)
-		if err != nil {
-			t.Fatalf("waitWithin() error = %v", err)
+	t.Run("fast event stream is preserved", func(t *testing.T) {
+		attempt := startLocalFirstByteAttempt(context.Background(), func(context.Context) (*http.Response, func() usageCapture, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: abc\n\n")),
+			}, nil, nil
+		})
+		result := attempt.waitWithin(time.Second)
+		if result.err != nil {
+			t.Fatalf("waitWithin() error = %v", result.err)
 		}
-		if slow {
+		if result.slow {
 			t.Fatal("waitWithin() slow = true, want false")
 		}
-		data, err := io.ReadAll(body)
+		defer result.resp.Body.Close()
+		data, err := io.ReadAll(result.resp.Body)
 		if err != nil {
 			t.Fatalf("ReadAll() error = %v", err)
 		}
-		if string(data) != "abc" {
-			t.Fatalf("body = %q, want abc", data)
+		if string(data) != "data: abc\n\n" {
+			t.Fatalf("body = %q, want data: abc\\n\\n", data)
 		}
 	})
 }
@@ -1330,72 +1360,16 @@ func TestFirstBodyByteRace(t *testing.T) {
 func TestSlowLocalFirstByte(t *testing.T) {
 	t.Run("slow headers eligible local bursts", func(t *testing.T) {
 		localDone := make(chan struct{})
-		var localBytes atomic.Int64
 		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer close(localDone)
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-r.Context().Done():
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			n, _ := w.Write([]byte("data: local\n\n"))
-			localBytes.Add(int64(n))
-		})
-		var trCalls atomic.Int64
-		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			trCalls.Add(1)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("data: tr\n\n"))
-		})
-		proxy := newProxyWithHandlers(t, config.Config{
-			TRAPIKey:       "tr-key",
-			LocalSlowAfter: 10 * time.Millisecond,
-		}, local, tr)
-
-		resp, body := postChat(t, proxy, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
-		}
-		if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "burst-slow" {
-			t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
-		}
-		if !bytes.Equal(body, []byte("data: tr\n\n")) {
-			t.Fatalf("body = %q, want TrustedRouter stream only", body)
-		}
-		if trCalls.Load() != 1 {
-			t.Fatalf("tr calls = %d, want 1", trCalls.Load())
-		}
-		if got := proxy.stats.burstsSlow.Value(); got != 1 {
-			t.Fatalf("bursts_slow = %d, want 1", got)
-		}
-		select {
-		case <-localDone:
-		case <-time.After(time.Second):
-			t.Fatal("local handler did not finish after hedge cancellation")
-		}
-		if got := localBytes.Load(); got != 0 {
-			t.Fatalf("local bytes written after hedge = %d, want 0", got)
-		}
-	})
-
-	t.Run("slow eligible local bursts", func(t *testing.T) {
-		localDone := make(chan struct{})
-		var localBytes atomic.Int64
-		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-r.Context().Done():
-			}
-			n, _ := w.Write([]byte("data: local\n\n"))
-			localBytes.Add(int64(n))
+			<-r.Context().Done() // answers nothing until it is given up on
 			close(localDone)
 		})
 		var trCalls atomic.Int64
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			trCalls.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: tr\n\n"))
@@ -1421,14 +1395,50 @@ func TestSlowLocalFirstByte(t *testing.T) {
 		if got := proxy.stats.burstsSlow.Value(); got != 1 {
 			t.Fatalf("bursts_slow = %d, want 1", got)
 		}
-		select {
-		case <-localDone:
-		case <-time.After(time.Second):
-			t.Fatal("local handler did not finish after hedge cancellation")
+		<-localDone // the local request was canceled
+	})
+
+	t.Run("slow eligible local bursts", func(t *testing.T) {
+		localDone := make(chan struct{})
+		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done() // sends no byte until it is given up on
+			close(localDone)
+		})
+		var trCalls atomic.Int64
+		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
+			trCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: tr\n\n"))
+		})
+		proxy := newProxyWithHandlers(t, config.Config{
+			TRAPIKey:       "tr-key",
+			LocalSlowAfter: 10 * time.Millisecond,
+		}, local, tr)
+
+		resp, body := postChat(t, proxy, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
-		if got := localBytes.Load(); got != 0 {
-			t.Fatalf("local bytes written after hedge = %d, want 0", got)
+		if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "burst-slow" {
+			t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
 		}
+		if !bytes.Equal(body, []byte("data: tr\n\n")) {
+			t.Fatalf("body = %q, want TrustedRouter stream only", body)
+		}
+		if trCalls.Load() != 1 {
+			t.Fatalf("tr calls = %d, want 1", trCalls.Load())
+		}
+		if got := proxy.stats.burstsSlow.Value(); got != 1 {
+			t.Fatalf("bursts_slow = %d, want 1", got)
+		}
+		<-localDone // the local request was canceled
 	})
 
 	t.Run("headers and first byte within deadline stay local", func(t *testing.T) {
@@ -1720,39 +1730,75 @@ func TestZeroBytesSentGuardDoesNotRetryAfterStreamingStarts(t *testing.T) {
 }
 
 func TestStreamingHeadersFlushBeforeFirstBodyRead(t *testing.T) {
-	releaseBody := make(chan struct{})
-	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-releaseBody
-		_, _ = w.Write([]byte("data: ready\n\n"))
-		w.(http.Flusher).Flush()
+	t.Run("cloud stream flushes headers before first body chunk", func(t *testing.T) {
+		releaseBody := make(chan struct{})
+		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-releaseBody
+			_, _ = w.Write([]byte("data: ready\n\n"))
+			w.(http.Flusher).Flush()
+		})
+		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+
+		type opened struct {
+			resp *http.Response
+			done func()
+		}
+		openedCh := make(chan opened, 1)
+		go func() {
+			resp, done := openChat(t, proxy, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+			openedCh <- opened{resp: resp, done: done}
+		}()
+
+		got := <-openedCh
+		defer got.done()
+		close(releaseBody)
+		reader := bufio.NewReader(got.resp.Body)
+		if event := readSSEEvent(t, reader); event != "data: ready\n\n" {
+			t.Fatalf("event = %q", event)
+		}
 	})
-	proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
 
-	type opened struct {
-		resp *http.Response
-		done func()
-	}
-	openedCh := make(chan opened, 1)
-	go func() {
-		resp, done := openChat(t, proxy, `{"model":"llama3","stream":true,"messages":[]}`, "")
-		openedCh <- opened{resp: resp, done: done}
-	}()
+	t.Run("local stream holds headers until first meaningful event", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			releaseBody := make(chan struct{})
+			local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-releaseBody
+				_, _ = w.Write([]byte("data: ready\n\n"))
+				w.(http.Flusher).Flush()
+			})
+			proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
 
-	var got opened
-	select {
-	case got = <-openedCh:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("stream headers were not forwarded before the first body chunk")
-	}
-	defer got.done()
-	close(releaseBody)
-	reader := bufio.NewReader(got.resp.Body)
-	if event := readSSEEvent(t, reader); event != "data: ready\n\n" {
-		t.Fatalf("event = %q", event)
-	}
+			type opened struct {
+				resp *http.Response
+				done func()
+			}
+			openedCh := make(chan opened, 1)
+			go func() {
+				resp, done := openChat(t, proxy, `{"model":"llama3","stream":true,"messages":[]}`, "")
+				openedCh <- opened{resp: resp, done: done}
+			}()
+
+			synctest.Wait()
+			select {
+			case <-openedCh:
+				t.Fatal("local stream headers were sent before the first meaningful event")
+			default:
+			}
+			close(releaseBody)
+			got := <-openedCh
+			defer got.done()
+			reader := bufio.NewReader(got.resp.Body)
+			if event := readSSEEvent(t, reader); event != "data: ready\n\n" {
+				t.Fatalf("event = %q", event)
+			}
+		})
+	})
 }
 
 func TestStreamingPassthrough(t *testing.T) {
@@ -1825,6 +1871,10 @@ func TestTrustedRouterOnlyStreamingPassthrough(t *testing.T) {
 			firstFlushed := make(chan struct{})
 			allowSecond := make(chan struct{})
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != endpoint {
 					t.Fatalf("tr path = %s, want %s", r.URL.Path, endpoint)
 				}
@@ -1887,6 +1937,10 @@ func TestBackupModelsReachTrustedRouterOnlyForGenerationEndpoints(t *testing.T) 
 			t.Parallel()
 			var forwarded map[string]any
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if err := json.NewDecoder(r.Body).Decode(&forwarded); err != nil {
 					t.Fatalf("decode TrustedRouter body: %v", err)
 				}
@@ -1920,6 +1974,10 @@ func TestBackupModelsRespectExplicitModelsAndSkipEmbeddings(t *testing.T) {
 	var forwarded []map[string]any
 	var mu sync.Mutex
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode TrustedRouter body: %v", err)
@@ -1981,24 +2039,16 @@ func TestBareClaudeModelUsesCloudPassthroughWhenLocalExists(t *testing.T) {
 	}
 }
 
-func TestTrustedRouterOnlyFailClosed(t *testing.T) {
-	local, localCalls := fakeLocal(t)
+func TestResponsesStaysLocalWithoutACloud(t *testing.T) {
+	var asked atomic.Value
+	local := allEndpoints{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Store(r.URL.Path)
+		writeTestJSON(w, http.StatusOK, map[string]any{"id": "resp_1", "object": "response"})
+	})}
 	proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
-
-	for _, endpoint := range []string{responsesPath} {
-		resp, body := postJSON(t, proxy, endpoint, `{"model":"x","messages":[]}`, "")
-		if resp.StatusCode != http.StatusNotImplemented {
-			t.Fatalf("%s status = %d body=%s", endpoint, resp.StatusCode, body)
-		}
-		if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "policy" {
-			t.Fatalf("%s route headers = %s/%s", endpoint, resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
-		}
-		if !bytes.Contains(body, []byte("endpoint_not_supported")) || !bytes.Contains(body, []byte("local-only mode")) {
-			t.Fatalf("%s body = %s", endpoint, body)
-		}
-	}
-	if localCalls.Load() != 0 {
-		t.Fatalf("local calls = %d, want 0", localCalls.Load())
+	resp, body := postJSON(t, proxy, responsesPath, `{"model":"x","input":"hi"}`, "")
+	if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || asked.Load() != responsesPath {
+		t.Fatalf("status=%d route=%s asked=%v body=%s", resp.StatusCode, route(resp), asked.Load(), body)
 	}
 }
 
@@ -2006,6 +2056,10 @@ func TestTrustedRouterOnlyUpstream404MapsTo501(t *testing.T) {
 	for _, endpoint := range []string{messagesPath, responsesPath} {
 		t.Run(endpoint, func(t *testing.T) {
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != endpoint {
 					t.Fatalf("tr path = %s, want %s", r.URL.Path, endpoint)
 				}
@@ -2020,10 +2074,27 @@ func TestTrustedRouterOnlyUpstream404MapsTo501(t *testing.T) {
 			if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "policy" {
 				t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
 			}
-			if !bytes.Contains(body, []byte("endpoint_not_supported")) || !bytes.Contains(body, []byte("configured burst upstream")) {
+			wantShape := `"code":"endpoint_not_supported"`
+			if endpoint == messagesPath {
+				wantShape = `"type":"error"`
+			}
+			if !bytes.Contains(body, []byte(wantShape)) || !bytes.Contains(body, []byte("configured burst upstream")) {
 				t.Fatalf("body = %s", body)
 			}
 		})
+	}
+}
+
+func TestUnknownCloudModelIsReportedAsSuch(t *testing.T) {
+	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"message": "model anthropic/claude-nope does not exist"}})
+	})
+	for _, endpoint := range []string{messagesPath, responsesPath} {
+		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+		resp, body := postJSON(t, proxy, endpoint, `{"model":"anthropic/claude-nope","messages":[]}`, "")
+		if resp.StatusCode != http.StatusNotFound || !bytes.Contains(body, []byte("claude-nope does not exist")) {
+			t.Fatalf("%s status = %d body = %s", endpoint, resp.StatusCode, body)
+		}
 	}
 }
 
@@ -2047,6 +2118,10 @@ func TestEmbeddingsBurstOnFull(t *testing.T) {
 	})
 	var trCalls atomic.Int64
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path != "/v1/embeddings" {
 			t.Fatalf("tr path = %s", r.URL.Path)
 		}
@@ -2469,7 +2544,7 @@ func TestStatsEndpointRouteCounters(t *testing.T) {
 	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/chat/completions":
-			writeTestJSON(w, http.StatusOK, map[string]any{"id": "chat-local"})
+			writeTestJSON(w, http.StatusOK, map[string]any{"id": "chat-local", "choices": []map[string]any{{"message": map[string]any{"content": "ok"}, "finish_reason": "stop"}}})
 		case "/v1/embeddings":
 			writeTestJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
 		default:
@@ -2510,14 +2585,14 @@ func TestStatsEndpointRouteCounters(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatalf("stats JSON: %v\n%s", err, body)
 	}
-	if payload.Routes["local"] != 2 || payload.Routes["trustedrouter"] != 2 {
-		t.Fatalf("routes = %#v, want local=2 trustedrouter=2", payload.Routes)
+	if payload.Routes["local"] != 3 || payload.Routes["trustedrouter"] != 1 {
+		t.Fatalf("routes = %#v, want local=3 trustedrouter=1", payload.Routes)
 	}
 	want := map[string]map[string]int64{
 		"chat_completions": {"local": 1, "trustedrouter": 0},
 		"embeddings":       {"local": 1, "trustedrouter": 0},
 		"messages":         {"local": 0, "trustedrouter": 1},
-		"responses":        {"local": 0, "trustedrouter": 1},
+		"responses":        {"local": 1, "trustedrouter": 0},
 	}
 	for endpoint, routes := range want {
 		for route, count := range routes {
@@ -2740,11 +2815,11 @@ func TestRecommendedRouteProfilesUseOnlyAvailableChatModels(t *testing.T) {
 		"trustedrouter/cheap",
 		"trustedrouter/zdr",
 		"trustedrouter/e2e",
-		"trustedrouter/confidential",
-		"moonshotai/kimi-k3",
-		"z-ai/glm-5.2",
-		"openai/gpt-oss-120b",
-		"deepseek/deepseek-v4-flash",
+		"trustedrouter/trusted",
+		"moonshotai/kimi-k3.1-pro",
+		"z-ai/glm-5.4",
+		"z-ai/glm-5.3-flash",
+		"deepseek/deepseek-v4.1-flash-1214",
 	}
 	profiles := recommendedRouteProfiles(available)
 	if len(profiles) != 5 {
@@ -2758,14 +2833,20 @@ func TestRecommendedRouteProfilesUseOnlyAvailableChatModels(t *testing.T) {
 		if !known[profile.PrimaryModel] || !known[profile.SmallModel] {
 			t.Fatalf("profile references unavailable role model: %#v", profile)
 		}
+		if len(profile.BackupModels) == 0 {
+			t.Fatalf("profile has no backup: %#v", profile)
+		}
 		for _, backup := range profile.BackupModels {
 			if !known[backup] {
 				t.Fatalf("profile references unavailable backup %q: %#v", backup, profile)
 			}
 		}
 	}
+	// The backup must be a different pool that is at least as private.
+	// "trustedrouter/confidential" is another name for "trustedrouter/e2e", and
+	// "trustedrouter/trusted" is the stricter confidential-compute pool.
 	e2e := profiles[len(profiles)-1]
-	if e2e.ID != "e2e" || !reflect.DeepEqual(e2e.BackupModels, []string{"trustedrouter/confidential"}) {
+	if e2e.ID != "e2e" || !reflect.DeepEqual(e2e.BackupModels, []string{"trustedrouter/trusted"}) {
 		t.Fatalf("e2e profile = %#v", e2e)
 	}
 
@@ -3152,7 +3233,7 @@ func TestSavingsStateRoundTripCorruptRecoveryAndAtomicWrite(t *testing.T) {
 	}
 }
 
-func TestBudgetArithmeticRetryAfterAndModeSIGHUP(t *testing.T) {
+func TestBudgetArithmeticRetryAfterAndModeToggle(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 7, 5, 23, 59, 59, 500_000_000, time.UTC)
@@ -3173,10 +3254,10 @@ func TestBudgetArithmeticRetryAfterAndModeSIGHUP(t *testing.T) {
 	if got := control.EffectiveMode(); got != config.CloudExplicit {
 		t.Fatalf("initial mode = %s", got)
 	}
-	if got := control.HandleSIGHUP(); got != config.CloudOff {
+	if got := control.ToggleCloud(); got != config.CloudOff {
 		t.Fatalf("after disable mode = %s", got)
 	}
-	if got := control.HandleSIGHUP(); got != config.CloudExplicit {
+	if got := control.ToggleCloud(); got != config.CloudExplicit {
 		t.Fatalf("after restore mode = %s", got)
 	}
 }
@@ -3197,6 +3278,7 @@ func TestStreamingLocalUsageSavingsAndStreamOptions(t *testing.T) {
 			t.Fatalf("stream_options.include_usage missing in %s", localBody)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	})
@@ -3334,6 +3416,7 @@ func TestFirstRequestAfterStartupIsPriced(t *testing.T) {
 	// catalog cache (no /v1/models warm-up call), must still be priced.
 	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"model\":\"llama3\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	})
@@ -3355,6 +3438,7 @@ func TestFirstRequestAfterStartupIsPriced(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 	}
+	proxy.pricer.wait()
 	statsResp, statsBody := get(t, proxy, "/stats", "")
 	if statsResp.StatusCode != http.StatusOK {
 		t.Fatalf("stats status = %d body=%s", statsResp.StatusCode, statsBody)
@@ -3462,7 +3546,7 @@ func TestCloudModesExplicitAndOff(t *testing.T) {
 			Cloud:        config.CloudOff,
 		}, local, tr)
 		resp, body := postChat(t, proxy, `{"model":"openai/gpt-4o","provider":{"order":["openai"]},"messages":[]}`, "")
-		if resp.StatusCode != http.StatusServiceUnavailable {
+		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
 		if !bytes.Contains(body, []byte("cloud disabled by -cloud=off")) {
@@ -3500,7 +3584,7 @@ func TestCloudBudgetBlocksSecondSend(t *testing.T) {
 	if resp.Header.Get("Retry-After") == "" {
 		t.Fatal("missing Retry-After")
 	}
-	if !bytes.Contains(body, []byte("cloud_budget_exhausted")) {
+	if !bytes.Contains(body, []byte("cloud_budget_exhausted")) || !bytes.Contains(body, []byte("raise it with -max-cloud-spend")) {
 		t.Fatalf("body = %s", body)
 	}
 	if got := proxy.stats.cloudBlockedBudget.Value(); got != 1 {
@@ -3677,15 +3761,36 @@ func fakeTR(t *testing.T) (http.Handler, *atomic.Int64) {
 	t.Helper()
 	var calls atomic.Int64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		calls.Add(1)
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 	}), &calls
+}
+
+// allEndpoints marks a fake local server that has the Responses and Messages
+// APIs. Every other fake answers 404 there, like a chat-only server.
+type allEndpoints struct{ http.Handler }
+
+func chatOnly(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == messagesPath || r.URL.Path == responsesPath {
+			http.NotFound(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
 }
 
 func newProxyWithHandlers(t *testing.T, cfg config.Config, localHandler, trHandler http.Handler) *Server {
 	t.Helper()
 	var localTransport http.RoundTripper
 	if localHandler != nil {
+		if _, ok := localHandler.(allEndpoints); !ok {
+			localHandler = chatOnly(localHandler)
+		}
 		localTransport = handlerTransport{handler: localHandler}
 	}
 	var trTransport http.RoundTripper
@@ -3719,17 +3824,25 @@ func newProxyWithTransports(t *testing.T, cfg config.Config, localTransport, trT
 		cfg.Cloud = config.CloudAuto
 	}
 
-	server := &Server{cfg: cfg, stats: newStats(), savings: newSavingsMeter(""), cloud: newCloudControl(cfg.Cloud)}
+	server := &Server{
+		cfg:     cfg,
+		stats:   newStats(),
+		savings: newSavingsMeter(cfg.StateFile),
+		cloud:   newCloudControl(cfg.Cloud),
+		catalog: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("test catalog disabled")
+		})},
+	}
+	t.Cleanup(server.pricer.wait)
 	if cfg.LocalURL != "" {
 		local, err := upstream.NewLocalWithHTTPClient(cfg.LocalURL, &http.Client{Transport: localTransport})
 		if err != nil {
 			t.Fatalf("NewLocalWithHTTPClient() error = %v", err)
 		}
-		server.local = local
-		server.localSlots = make(chan struct{}, cfg.LocalMaxConcurrency)
+		server.pool = newLocalPool(cfg.LocalMaxConcurrency, local)
 	}
 	if cfg.TRAPIKey != "" {
-		tr, err := upstream.NewTrustedRouterWithHTTPClient(cfg.TRAPIKey, cfg.TRBaseURL, &http.Client{Transport: trTransport})
+		tr, err := upstream.NewTrustedRouterWithHTTPClient(cfg.TRAPIKey, cfg.TRBaseURL, cfg.TRBaseURL, &http.Client{Transport: trTransport})
 		if err != nil {
 			t.Fatalf("NewTrustedRouterWithHTTPClient() error = %v", err)
 		}
@@ -4135,11 +4248,23 @@ func openHandlerResponseForRequest(req *http.Request, handler http.Handler) (*ht
 }
 
 func openHandlerResponseWithDone(req *http.Request, handler http.Handler) (*http.Response, func(), error) {
+	if req.Body == nil {
+		req.Body = http.NoBody // as net/http's server does
+	}
 	reader, writer := io.Pipe()
 	rw := newPipeResponseWriter(writer)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					rw.finish(io.ErrUnexpectedEOF)
+					return
+				}
+				panic(v)
+			}
+		}()
 		handler.ServeHTTP(rw, req)
 		rw.finish(nil)
 	}()

@@ -1,0 +1,534 @@
+{
+ "model": "openai/gpt-oss-120b",
+ "stream": true,
+ "input": [
+  {
+   "type": "message",
+   "id": "redacted",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "text text"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "redacted",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "text text"
+    },
+    {
+     "type": "input_text",
+     "text": "text text"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "redacted",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "text text"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "redacted",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "text text"
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "name": "exec_command",
+   "description": "description text",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "cmd": {
+      "type": "string",
+      "description": "description text"
+     },
+     "justification": {
+      "type": "string",
+      "description": "description text"
+     },
+     "login": {
+      "type": "boolean",
+      "description": "description text"
+     },
+     "max_output_tokens": {
+      "type": "number",
+      "description": "description text"
+     },
+     "prefix_rule": {
+      "type": "array",
+      "description": "description text",
+      "items": {
+       "type": "string"
+      }
+     },
+     "sandbox_permissions": {
+      "type": "string",
+      "description": "description text",
+      "enum": [
+       "use_default",
+       "require_escalated"
+      ]
+     },
+     "shell": {
+      "type": "string",
+      "description": "description text"
+     },
+     "tty": {
+      "type": "boolean",
+      "description": "description text"
+     },
+     "workdir": {
+      "type": "string",
+      "description": "description text"
+     },
+     "yield_time_ms": {
+      "type": "number",
+      "description": "description text"
+     }
+    },
+    "required": [
+     "cmd"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "type": "function",
+   "name": "write_stdin",
+   "description": "description text",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "chars": {
+      "type": "string",
+      "description": "description text"
+     },
+     "max_output_tokens": {
+      "type": "number",
+      "description": "description text"
+     },
+     "session_id": {
+      "type": "number",
+      "description": "description text"
+     },
+     "yield_time_ms": {
+      "type": "number",
+      "description": "description text"
+     }
+    },
+    "required": [
+     "redacted"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "type": "namespace",
+   "name": "message_user",
+   "description": "description text",
+   "tools": [
+    {
+     "type": "function",
+     "name": "request_user_input",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "questions": {
+        "type": "array",
+        "description": "description text",
+        "items": {
+         "type": "object",
+         "properties": {
+          "header": {
+           "type": "string",
+           "description": "description text"
+          },
+          "id": {
+           "type": "string",
+           "description": "description text"
+          },
+          "options": {
+           "type": "array",
+           "description": "description text",
+           "items": {
+            "type": "object",
+            "properties": {
+             "description": {
+              "type": "string",
+              "description": "description text"
+             },
+             "label": {
+              "type": "string",
+              "description": "description text"
+             }
+            },
+            "required": [
+             "label",
+             "description"
+            ],
+            "additionalProperties": false
+           }
+          },
+          "question": {
+           "type": "string",
+           "description": "description text"
+          }
+         },
+         "required": [
+          "id",
+          "header",
+          "question",
+          "options"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      "required": [
+       "questions"
+      ],
+      "additionalProperties": false
+     }
+    }
+   ]
+  },
+  {
+   "type": "function",
+   "name": "view_image",
+   "description": "description text",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "description text"
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "type": "function",
+   "name": "list_agent_models",
+   "description": "description text",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   }
+  },
+  {
+   "type": "namespace",
+   "name": "multi_agent_v1",
+   "description": "description text",
+   "tools": [
+    {
+     "type": "function",
+     "name": "close_agent",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "target": {
+        "type": "string",
+        "description": "description text"
+       }
+      },
+      "required": [
+       "target"
+      ],
+      "additionalProperties": false
+     }
+    },
+    {
+     "type": "function",
+     "name": "resume_agent",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string",
+        "description": "description text"
+       }
+      },
+      "required": [
+       "id"
+      ],
+      "additionalProperties": false
+     }
+    },
+    {
+     "type": "function",
+     "name": "send_input",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "interrupt": {
+        "type": "boolean",
+        "description": "description text"
+       },
+       "items": {
+        "type": "array",
+        "description": "description text",
+        "items": {
+         "type": "object",
+         "properties": {
+          "audio_url": {
+           "type": "string",
+           "description": "description text"
+          },
+          "image_url": {
+           "type": "string",
+           "description": "description text"
+          },
+          "name": {
+           "type": "string",
+           "description": "description text"
+          },
+          "path": {
+           "type": "string",
+           "description": "description text"
+          },
+          "text": {
+           "type": "string",
+           "description": "description text"
+          },
+          "type": {
+           "type": "string",
+           "description": "description text"
+          }
+         },
+         "additionalProperties": false
+        }
+       },
+       "message": {
+        "type": "string",
+        "description": "description text"
+       },
+       "target": {
+        "type": "string",
+        "description": "description text"
+       }
+      },
+      "required": [
+       "target"
+      ],
+      "additionalProperties": false
+     }
+    },
+    {
+     "type": "function",
+     "name": "spawn_agent",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "fork_context": {
+        "type": "boolean",
+        "description": "description text"
+       },
+       "items": {
+        "type": "array",
+        "description": "description text",
+        "items": {
+         "type": "object",
+         "properties": {
+          "audio_url": {
+           "type": "string",
+           "description": "description text"
+          },
+          "image_url": {
+           "type": "string",
+           "description": "description text"
+          },
+          "name": {
+           "type": "string",
+           "description": "description text"
+          },
+          "path": {
+           "type": "string",
+           "description": "description text"
+          },
+          "text": {
+           "type": "string",
+           "description": "description text"
+          },
+          "type": {
+           "type": "string",
+           "description": "description text"
+          }
+         },
+         "additionalProperties": false
+        }
+       },
+       "message": {
+        "type": "string",
+        "description": "description text"
+       },
+       "model": {
+        "type": "string",
+        "description": "description text"
+       },
+       "reasoning_effort": {
+        "type": "string",
+        "description": "description text"
+       }
+      },
+      "additionalProperties": false
+     }
+    },
+    {
+     "type": "function",
+     "name": "wait_agent",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "targets": {
+        "type": "array",
+        "description": "description text",
+        "items": {
+         "type": "string"
+        }
+       },
+       "timeout_ms": {
+        "type": "number",
+        "description": "description text"
+       }
+      },
+      "required": [
+       "targets"
+      ],
+      "additionalProperties": false
+     }
+    }
+   ]
+  },
+  {
+   "type": "namespace",
+   "name": "goals",
+   "description": "description text",
+   "tools": [
+    {
+     "type": "function",
+     "name": "create_goal",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "objective": {
+        "type": "string",
+        "description": "description text"
+       },
+       "token_budget": {
+        "type": "integer",
+        "description": "description text"
+       }
+      },
+      "required": [
+       "objective"
+      ],
+      "additionalProperties": false
+     }
+    },
+    {
+     "type": "function",
+     "name": "get_goal",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+     }
+    },
+    {
+     "type": "function",
+     "name": "update_goal",
+     "description": "description text",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "status": {
+        "type": "string",
+        "description": "description text",
+        "enum": [
+         "complete",
+         "blocked",
+         "paused"
+        ]
+       }
+      },
+      "required": [
+       "status"
+      ],
+      "additionalProperties": false
+     }
+    }
+   ]
+  },
+  {
+   "type": "web_search",
+   "external_web_access": false
+  }
+ ],
+ "tool_choice": "auto",
+ "parallel_tool_calls": true,
+ "reasoning": {
+  "summary": "auto"
+ },
+ "store": false,
+ "include": [
+  "reasoning.encrypted_content"
+ ],
+ "prompt_cache_key": "redacted",
+ "client_metadata": {
+  "thread_id": "redacted",
+  "x-codex-installation-id": "redacted",
+  "x-codex-window-id": "redacted",
+  "turn_id": "redacted",
+  "root_turn_id": "redacted",
+  "x-codex-turn-metadata": "redacted",
+  "session_id": "redacted"
+ }
+}

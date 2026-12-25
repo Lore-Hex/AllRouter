@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -18,30 +17,57 @@ import (
 const (
 	savingsFlushInterval = 30 * time.Second
 	savingsDayRetention  = 7
+	stateLockTimeout     = time.Second
+	stateLockMaxAttempts = 120
 )
 
 type tokenUsage struct {
 	PromptTokens     int64
+	CacheReadTokens  int64
 	CompletionTokens int64
+	// ChargedMicro is the exact charge reported by the cloud, if Charged.
+	ChargedMicro int64
+	Charged      bool
+}
+
+func (u *tokenUsage) merge(other tokenUsage) {
+	u.PromptTokens = max(u.PromptTokens, other.PromptTokens)
+	u.CacheReadTokens = min(max(u.CacheReadTokens, other.CacheReadTokens), u.PromptTokens)
+	u.CompletionTokens = max(u.CompletionTokens, other.CompletionTokens)
+	if other.Charged {
+		u.ChargedMicro, u.Charged = max(u.ChargedMicro, other.ChargedMicro), true
+	}
 }
 
 type priceQuote struct {
 	Reference               string
 	PromptMicroPerToken     float64
+	CacheReadMicroPerToken  float64
+	HasCacheReadPrice       bool
 	CompletionMicroPerToken float64
 	Priced                  bool
 }
 
-func (q priceQuote) costMicro(usage tokenUsage) int64 {
+func (q priceQuote) costMicro(u tokenUsage) int64 {
 	if !q.Priced {
 		return 0
 	}
-	cost := float64(usage.PromptTokens)*q.PromptMicroPerToken + float64(usage.CompletionTokens)*q.CompletionMicroPerToken
-	return int64(math.Round(cost))
+	prompt := max(0, u.PromptTokens)
+	cached := min(max(0, u.CacheReadTokens), prompt)
+	cacheRate := q.PromptMicroPerToken
+	if q.HasCacheReadPrice {
+		cacheRate = q.CacheReadMicroPerToken
+	}
+	return int64(math.Round(
+		float64(prompt-cached)*q.PromptMicroPerToken +
+			float64(cached)*cacheRate +
+			float64(max(0, u.CompletionTokens))*q.CompletionMicroPerToken,
+	))
 }
 
 type savingsRecord struct {
 	CostMicro int64
+	Exact     bool
 	Priced    bool
 	Reference string
 }
@@ -55,106 +81,117 @@ type persistedSavingsState struct {
 	CloudPromptTokens          int64            `json:"cloud_prompt_tokens"`
 	CloudCompletionTokens      int64            `json:"cloud_completion_tokens"`
 	CloudSpendUSDMicroByUTCDay map[string]int64 `json:"cloud_spend_usd_micro_by_utc_day"`
+	SavedUSDMicroByUTCDay      map[string]int64 `json:"saved_usd_micro_by_utc_day,omitempty"`
+}
+
+func (s persistedSavingsState) isZero() bool {
+	return s.SavedUSDMicro == 0 && s.LocalPromptTokens == 0 && s.LocalCompletionTokens == 0 &&
+		s.CloudSpendUSDMicro == 0 && s.CloudPromptTokens == 0 && s.CloudCompletionTokens == 0 &&
+		len(s.CloudSpendUSDMicroByUTCDay) == 0 && len(s.SavedUSDMicroByUTCDay) == 0
+}
+
+func (s persistedSavingsState) clone() persistedSavingsState {
+	s.CloudSpendUSDMicroByUTCDay = maps.Clone(s.CloudSpendUSDMicroByUTCDay)
+	s.SavedUSDMicroByUTCDay = maps.Clone(s.SavedUSDMicroByUTCDay)
+	return s
+}
+
+func (s *persistedSavingsState) apply(d persistedSavingsState, sign int64) {
+	if sign > 0 && (s.Since.IsZero() || (!d.Since.IsZero() && d.Since.Before(s.Since))) {
+		s.Since = d.Since
+	}
+	s.SavedUSDMicro += sign * d.SavedUSDMicro
+	s.LocalPromptTokens += sign * d.LocalPromptTokens
+	s.LocalCompletionTokens += sign * d.LocalCompletionTokens
+	s.CloudSpendUSDMicro += sign * d.CloudSpendUSDMicro
+	s.CloudPromptTokens += sign * d.CloudPromptTokens
+	s.CloudCompletionTokens += sign * d.CloudCompletionTokens
+	applyDays(&s.CloudSpendUSDMicroByUTCDay, d.CloudSpendUSDMicroByUTCDay, sign)
+	applyDays(&s.SavedUSDMicroByUTCDay, d.SavedUSDMicroByUTCDay, sign)
+}
+
+func (s *persistedSavingsState) prune(now time.Time) {
+	pruneDays(s.CloudSpendUSDMicroByUTCDay, now)
+	pruneDays(s.SavedUSDMicroByUTCDay, now)
 }
 
 type savingsMeter struct {
 	mu                 sync.Mutex
+	flushMu            sync.Mutex
 	file               string
 	now                func() time.Time
+	lockWait           func(time.Duration)
 	state              persistedSavingsState
-	dirty              bool
-	generation         uint64
+	pending            persistedSavingsState
 	usageUnknownTotal  int64
 	references         map[string]int64
 	cloudUnpricedUsage tokenUsage
 	currentSavedMicro  atomic.Int64
-	loopStarted        bool
 	stopOnce           sync.Once
-	stop               chan struct{}
-	done               chan struct{}
+	stop, done         chan struct{}
 }
 
 func newSavingsMeter(file string) *savingsMeter {
-	m := &savingsMeter{
-		file:       file,
-		now:        time.Now,
-		references: map[string]int64{},
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
-	}
-	m.load()
+	m := newSavingsMeterForTest(file, time.Now)
 	if file != "" {
-		m.loopStarted = true
+		m.stop, m.done = make(chan struct{}), make(chan struct{})
 		go m.flushLoop()
 	}
 	return m
 }
 
 func newSavingsMeterForTest(file string, now func() time.Time) *savingsMeter {
+	nowUTC := now().UTC()
 	m := &savingsMeter{
 		file:       file,
 		now:        now,
+		state:      persistedSavingsState{Since: nowUTC},
 		references: map[string]int64{},
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
 	}
-	m.load()
+	if file != "" {
+		if loaded, err := readSavingsState(file, nowUTC); err == nil {
+			m.state = loaded
+		} else if errors.Is(err, os.ErrNotExist) {
+			logf("savings: state file %s missing; starting fresh", file)
+		} else {
+			logf("savings: read state file %s failed: %v; starting fresh", file, err)
+		}
+	}
+	m.currentSavedMicro.Store(m.state.SavedUSDMicro)
 	return m
 }
 
-func (m *savingsMeter) load() {
-	fresh := persistedSavingsState{
-		Since:                      m.now().UTC(),
-		CloudSpendUSDMicroByUTCDay: map[string]int64{},
-	}
-	if m.file == "" {
-		m.state = fresh
-		m.currentSavedMicro.Store(0)
-		return
-	}
-	data, err := os.ReadFile(m.file)
+func readSavingsState(file string, now time.Time) (persistedSavingsState, error) {
+	data, err := os.ReadFile(file)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			log.Printf("allrouter savings: state file %s missing; starting fresh", m.file)
-		} else {
-			log.Printf("allrouter savings: read state file %s failed: %v; starting fresh", m.file, err)
-		}
-		m.state = fresh
-		m.currentSavedMicro.Store(0)
-		return
+		return persistedSavingsState{}, err
 	}
 	var loaded persistedSavingsState
 	if err := json.Unmarshal(data, &loaded); err != nil {
-		log.Printf("allrouter savings: state file %s is corrupt: %v; starting fresh", m.file, err)
-		m.state = fresh
-		m.currentSavedMicro.Store(0)
-		return
+		return persistedSavingsState{}, err
 	}
 	if loaded.Since.IsZero() {
-		loaded.Since = fresh.Since
+		loaded.Since = now.UTC()
 	}
-	if loaded.CloudSpendUSDMicroByUTCDay == nil {
-		loaded.CloudSpendUSDMicroByUTCDay = map[string]int64{}
-	}
-	pruneCloudSpendDays(loaded.CloudSpendUSDMicroByUTCDay, m.now().UTC())
-	m.state = loaded
-	m.currentSavedMicro.Store(loaded.SavedUSDMicro)
+	loaded.prune(now)
+	return loaded, nil
 }
 
 func (m *savingsMeter) flushLoop() {
 	ticker := time.NewTicker(savingsFlushInterval)
 	defer ticker.Stop()
 	defer close(m.done)
+	flush := func() {
+		if err := m.FlushIfDirty(); err != nil {
+			logf("savings: write state file %s failed: %v", m.file, err)
+		}
+	}
 	for {
 		select {
 		case <-ticker.C:
-			if err := m.FlushIfDirty(); err != nil {
-				log.Printf("allrouter savings: write state file %s failed: %v", m.file, err)
-			}
+			flush()
 		case <-m.stop:
-			if err := m.FlushIfDirty(); err != nil {
-				log.Printf("allrouter savings: write state file %s failed: %v", m.file, err)
-			}
+			flush()
 			return
 		}
 	}
@@ -162,13 +199,12 @@ func (m *savingsMeter) flushLoop() {
 
 func (m *savingsMeter) Close() {
 	m.stopOnce.Do(func() {
-		if m.loopStarted {
+		if m.stop != nil {
 			close(m.stop)
 			<-m.done
 			return
 		}
 		_ = m.FlushIfDirty()
-		close(m.done)
 	})
 }
 
@@ -181,47 +217,48 @@ func (m *savingsMeter) RecordUnknownUsage() {
 func (m *savingsMeter) RecordLocalUsage(usage tokenUsage, quote priceQuote) savingsRecord {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.state.LocalPromptTokens += usage.PromptTokens
-	m.state.LocalCompletionTokens += usage.CompletionTokens
+	now := m.now().UTC()
+	delta := persistedSavingsState{LocalPromptTokens: usage.PromptTokens, LocalCompletionTokens: usage.CompletionTokens}
 	record := savingsRecord{Priced: quote.Priced, Reference: quote.Reference}
 	if quote.Priced {
 		record.CostMicro = quote.costMicro(usage)
-		m.state.SavedUSDMicro += record.CostMicro
-		m.currentSavedMicro.Store(m.state.SavedUSDMicro)
+		delta.SavedUSDMicro = record.CostMicro
+		delta.SavedUSDMicroByUTCDay = singleDay(now, record.CostMicro)
 		m.references[quote.Reference]++
 	}
-	m.dirty = true
-	m.generation++
+	m.recordDeltaLocked(delta, now)
 	return record
 }
 
 func (m *savingsMeter) RecordCloudUsage(usage tokenUsage, quote priceQuote) savingsRecord {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.state.CloudPromptTokens += usage.PromptTokens
-	m.state.CloudCompletionTokens += usage.CompletionTokens
-	record := savingsRecord{Priced: quote.Priced, Reference: quote.Reference}
-	if quote.Priced {
-		record.CostMicro = quote.costMicro(usage)
-		m.state.CloudSpendUSDMicro += record.CostMicro
-		day := utcDay(m.now().UTC())
-		if m.state.CloudSpendUSDMicroByUTCDay == nil {
-			m.state.CloudSpendUSDMicroByUTCDay = map[string]int64{}
+	now := m.now().UTC()
+	delta := persistedSavingsState{CloudPromptTokens: usage.PromptTokens, CloudCompletionTokens: usage.CompletionTokens}
+	record := savingsRecord{Priced: quote.Priced || usage.Charged, Reference: quote.Reference, Exact: usage.Charged}
+	if record.Priced {
+		record.CostMicro = usage.ChargedMicro
+		if !usage.Charged {
+			record.CostMicro = quote.costMicro(usage)
 		}
-		m.state.CloudSpendUSDMicroByUTCDay[day] += record.CostMicro
-		pruneCloudSpendDays(m.state.CloudSpendUSDMicroByUTCDay, m.now().UTC())
+		delta.CloudSpendUSDMicro = record.CostMicro
+		delta.CloudSpendUSDMicroByUTCDay = singleDay(now, record.CostMicro)
 	} else {
 		m.cloudUnpricedUsage.PromptTokens += usage.PromptTokens
 		m.cloudUnpricedUsage.CompletionTokens += usage.CompletionTokens
 	}
-	m.dirty = true
-	m.generation++
+	m.recordDeltaLocked(delta, now)
 	return record
 }
 
-func (m *savingsMeter) SavedUSDHeader() string {
-	return formatUSDMicro(m.currentSavedMicro.Load())
+func (m *savingsMeter) recordDeltaLocked(delta persistedSavingsState, now time.Time) {
+	m.state.apply(delta, 1)
+	m.pending.apply(delta, 1)
+	m.state.prune(now)
+	m.currentSavedMicro.Store(m.state.SavedUSDMicro)
 }
+
+func (m *savingsMeter) SavedUSDHeader() string { return formatUSDMicro(m.currentSavedMicro.Load()) }
 
 func (m *savingsMeter) TodayCloudSpendMicro(now time.Time) int64 {
 	m.mu.Lock()
@@ -236,19 +273,18 @@ func (m *savingsMeter) BudgetExhausted(capMicro int64, now time.Time) bool {
 func (m *savingsMeter) Snapshot(localShare float64) map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	refs := make(map[string]int64, len(m.references))
-	for key, value := range m.references {
-		refs[key] = value
-	}
+	day := utcDay(m.now().UTC())
 	return map[string]any{
 		"saved_usd":               microToUSD(m.state.SavedUSDMicro),
+		"today_saved_usd":         microToUSD(m.state.SavedUSDMicroByUTCDay[day]),
 		"local_tokens_prompt":     m.state.LocalPromptTokens,
 		"local_tokens_completion": m.state.LocalCompletionTokens,
 		"cloud_spend_usd":         microToUSD(m.state.CloudSpendUSDMicro),
+		"today_cloud_spend_usd":   microToUSD(m.state.CloudSpendUSDMicroByUTCDay[day]),
 		"cloud_prompt_tokens":     m.state.CloudPromptTokens,
 		"cloud_completion_tokens": m.state.CloudCompletionTokens,
 		"usage_unknown_total":     m.usageUnknownTotal,
-		"references":              refs,
+		"references":              maps.Clone(m.references),
 		"since":                   m.state.Since.UTC().Format(time.RFC3339),
 		"local_share":             localShare,
 		"cloud_usage_unpriced": map[string]int64{
@@ -258,7 +294,7 @@ func (m *savingsMeter) Snapshot(localShare float64) map[string]any {
 	}
 }
 
-func (m *savingsMeter) Totals() (savedMicro int64, cloudSpendMicro int64, topReference string) {
+func (m *savingsMeter) Totals() (savedMicro, cloudSpendMicro int64, topReference string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.state.SavedUSDMicro, m.state.CloudSpendUSDMicro, topReferenceLocked(m.references)
@@ -267,42 +303,92 @@ func (m *savingsMeter) Totals() (savedMicro int64, cloudSpendMicro int64, topRef
 func (m *savingsMeter) HasHistory() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.state.SavedUSDMicro != 0 ||
-		m.state.LocalPromptTokens != 0 ||
-		m.state.LocalCompletionTokens != 0 ||
-		m.state.CloudSpendUSDMicro != 0 ||
-		m.state.CloudPromptTokens != 0 ||
-		m.state.CloudCompletionTokens != 0 ||
-		len(m.state.CloudSpendUSDMicroByUTCDay) != 0
+	return !m.state.isZero()
 }
 
+// FlushIfDirty re-reads the shared state file, adds only what this copy counted
+// since its last save, writes the sum atomically, and adopts the sum. Holding a
+// lock on the state directory (with no extra file) keeps simultaneous saves
+// from overwriting each other.
 func (m *savingsMeter) FlushIfDirty() error {
 	if m.file == "" {
 		return nil
 	}
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+
+	now := m.now().UTC()
 	m.mu.Lock()
-	if !m.dirty {
-		m.mu.Unlock()
-		return nil
-	}
-	state := m.state
-	generation := m.generation
-	state.CloudSpendUSDMicroByUTCDay = cloneDaySpend(state.CloudSpendUSDMicroByUTCDay)
-	pruneCloudSpendDays(state.CloudSpendUSDMicroByUTCDay, m.now().UTC())
+	delta, known := m.pending.clone(), m.state.clone()
 	m.mu.Unlock()
 
-	if err := writeSavingsStateAtomic(m.file, state); err != nil {
+	if delta.isZero() {
+		if disk, err := readSavingsState(m.file, now); err == nil {
+			m.adopt(disk, persistedSavingsState{}, now)
+		}
+		return nil
+	}
+
+	dir := filepath.Dir(m.file)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	if m.generation == generation {
-		m.dirty = false
+	unlock, err := lockStateDir(m.file, m.now, m.lockWait)
+	if err != nil {
+		return err
 	}
-	m.mu.Unlock()
+	defer unlock()
+
+	disk, err := readSavingsState(m.file, now)
+	if err == nil {
+		disk.apply(delta, 1)
+	} else {
+		// The file was deleted or damaged. Today's limit still holds.
+		disk = known
+	}
+	disk.prune(now)
+	if err := writeSavingsStateAtomic(m.file, disk); err != nil {
+		return err
+	}
+	m.adopt(disk, delta, now)
 	return nil
 }
 
-func writeSavingsStateAtomic(file string, state persistedSavingsState) error {
+func (m *savingsMeter) adopt(disk, flushed persistedSavingsState, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !flushed.isZero() {
+		m.pending.apply(flushed, -1)
+	}
+	merged := disk.clone()
+	merged.apply(m.pending, 1)
+	merged.prune(now)
+	m.state = merged
+	m.currentSavedMicro.Store(m.state.SavedUSDMicro)
+}
+
+func retryStateLock(now func() time.Time, wait func(time.Duration), try func() (bool, error)) error {
+	if now == nil {
+		now = time.Now
+	}
+	if wait == nil {
+		wait = time.Sleep
+	}
+	start := now()
+	for attempt := range stateLockMaxAttempts {
+		retry, err := try()
+		if err == nil || !retry {
+			return err
+		}
+		if now().Sub(start) >= stateLockTimeout || attempt == stateLockMaxAttempts-1 {
+			return err
+		}
+		wait(min(time.Duration(attempt+1)*time.Millisecond, 10*time.Millisecond))
+	}
+	return nil
+}
+
+func writeSavingsStateAtomic(file string, state persistedSavingsState) (err error) {
 	dir := filepath.Dir(file)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -312,97 +398,73 @@ func writeSavingsStateAtomic(file string, state persistedSavingsState) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	encoder := json.NewEncoder(tmp)
-	encoder.SetIndent("", "  ")
-	writeErr := encoder.Encode(state)
-	closeErr := tmp.Close()
-	if writeErr != nil {
-		_ = os.Remove(tmpName)
-		return writeErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpName)
-		return closeErr
-	}
-	if err := os.Rename(tmpName, file); err != nil {
-		_ = os.Remove(tmpName)
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	enc := json.NewEncoder(tmp)
+	enc.SetIndent("", "  ")
+	if err = errors.Join(enc.Encode(state), tmp.Close()); err != nil {
 		return err
 	}
-	return nil
+	return os.Rename(tmpName, file)
 }
 
-func cloneDaySpend(in map[string]int64) map[string]int64 {
-	out := make(map[string]int64, len(in))
-	for key, value := range in {
-		out[key] = value
+func singleDay(now time.Time, micro int64) map[string]int64 {
+	if micro == 0 {
+		return nil
 	}
-	return out
+	return map[string]int64{utcDay(now): micro}
 }
 
-func pruneCloudSpendDays(days map[string]int64, now time.Time) {
-	if len(days) == 0 {
+func applyDays(dst *map[string]int64, delta map[string]int64, sign int64) {
+	if len(delta) == 0 {
 		return
 	}
+	if *dst == nil {
+		*dst = map[string]int64{}
+	}
+	for day, v := range delta {
+		(*dst)[day] += sign * v
+		if (*dst)[day] == 0 {
+			delete(*dst, day)
+		}
+	}
+}
+
+func pruneDays(days map[string]int64, now time.Time) {
 	cutoff := now.UTC().AddDate(0, 0, -(savingsDayRetention - 1))
+	floor := time.Date(cutoff.Year(), cutoff.Month(), cutoff.Day(), 0, 0, 0, 0, time.UTC)
 	for day := range days {
-		parsed, err := time.Parse("2006-01-02", day)
-		if err != nil || parsed.Before(time.Date(cutoff.Year(), cutoff.Month(), cutoff.Day(), 0, 0, 0, 0, time.UTC)) {
+		if parsed, err := time.Parse("2006-01-02", day); err != nil || parsed.Before(floor) {
 			delete(days, day)
 		}
 	}
 }
 
-func utcDay(t time.Time) string {
-	return t.UTC().Format("2006-01-02")
-}
+func utcDay(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
 func retryAfterUTCMidnight(now time.Time) int64 {
 	now = now.UTC()
 	next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
-	d := next.Sub(now)
-	if d <= 0 {
-		return 1
-	}
-	seconds := int64(d / time.Second)
-	if d%time.Second != 0 {
-		seconds++
-	}
-	if seconds < 1 {
-		return 1
-	}
-	return seconds
+	return max(1, int64((next.Sub(now)+time.Second-1)/time.Second))
 }
 
 func topReferenceLocked(refs map[string]int64) string {
-	if len(refs) == 0 {
-		return "none"
-	}
-	keys := make([]string, 0, len(refs))
-	for key := range refs {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	best := keys[0]
-	for _, key := range keys[1:] {
-		if refs[key] > refs[best] {
-			best = key
+	best := ""
+	for k, v := range refs {
+		if best == "" || v > refs[best] || (v == refs[best] && k < best) {
+			best = k
 		}
+	}
+	if best == "" {
+		return "none"
 	}
 	return best
 }
 
-func microToUSD(value int64) float64 {
-	return float64(value) / 1_000_000
-}
-
-func formatUSDMicro(value int64) string {
-	return strconv.FormatFloat(float64(value)/1_000_000, 'f', 6, 64)
-}
-
-func formatUSDLog(value int64) string {
-	return fmt.Sprintf("%.2f", float64(value)/1_000_000)
-}
-
-func formatUSDBurst(value int64) string {
-	return fmt.Sprintf("%.4f", float64(value)/1_000_000)
-}
+func microToUSD(v int64) float64    { return float64(v) / 1_000_000 }
+func formatUSDMicro(v int64) string { return strconv.FormatFloat(float64(v)/1_000_000, 'f', 6, 64) }
+func formatUSDLog(v int64) string   { return fmt.Sprintf("%.2f", float64(v)/1_000_000) }
+func formatUSDBurst(v int64) string { return fmt.Sprintf("%.4f", float64(v)/1_000_000) }
