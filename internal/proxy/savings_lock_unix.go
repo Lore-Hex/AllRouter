@@ -5,46 +5,47 @@ package proxy
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 )
 
-const (
-	stateLockTimeout     = time.Second
-	stateLockMaxAttempts = 120
-)
-
 // lockStateDir holds an advisory lock on the state directory itself so no extra
-// lock file is left behind. It gives up after a bounded wait so a stuck lock
-// holder cannot block saving indefinitely.
-func lockStateDir(dir string, now func() time.Time, wait func(time.Duration)) func() {
-	f, err := os.Open(dir)
+// lock file is left behind. It fails if the lock cannot be had in time, except
+// when the file system does not support locks at all.
+func lockStateDir(file string, now func() time.Time, wait func(time.Duration)) (func(), error) {
+	f, err := os.Open(filepath.Dir(file))
 	if err != nil {
-		return func() {}
+		return nil, err
 	}
-	if now == nil {
-		now = time.Now
-	}
-	if wait == nil {
-		wait = time.Sleep
-	}
-	start := now()
-	for attempt := range stateLockMaxAttempts {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	return lockFileWith(f, syscall.Flock, now, wait)
+}
+
+func lockFileWith(f *os.File, flock func(int, int) error, now func() time.Time, wait func(time.Duration)) (func(), error) {
+	unsupported := false
+	err := retryStateLock(now, wait, func() (bool, error) {
+		err := flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			return func() {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				_ = f.Close()
-			}
+			return false, nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
-			break
+		if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) ||
+			errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOLCK) {
+			unsupported = true
+			return false, nil
 		}
-		if now().Sub(start) >= stateLockTimeout || attempt == stateLockMaxAttempts-1 {
-			break
-		}
-		wait(min(time.Duration(attempt+1)*time.Millisecond, 10*time.Millisecond))
+		retry := errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR)
+		return retry, err
+	})
+	if err != nil {
+		_ = f.Close()
+		return nil, err
 	}
-	_ = f.Close()
-	return func() {}
+	if unsupported {
+		_ = f.Close()
+		return func() {}, nil
+	}
+	return func() {
+		_ = flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }

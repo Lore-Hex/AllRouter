@@ -50,19 +50,21 @@ type translation struct {
 // server knows its own features best. It translates to chat completions when
 // the server does not have that API, refuses this request, or would ignore a
 // part of it.
-func nativeFirst(family endpointFamily, path string, t translation, decision policy.Decision) localPost {
+func (s *Server) nativeFirst(family endpointFamily, path string, t translation, decision policy.Decision) localPost {
 	model := localModelName(decision)
 	return func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
 		var refused *http.Response
 		if backend.speaks(family) && !t.needed(body) {
-			resp, err := backend.upstream.Post(ctx, path, body, header)
+			resp, err := s.postLocal(ctx, func(ctx context.Context) (*http.Response, error) {
+				return backend.upstream.Post(ctx, path, body, header)
+			})
 			if err != nil {
 				return nil, nil, err
 			}
 			verdict, err := judgeNative(resp, model)
 			if err != nil {
 				_ = resp.Body.Close()
-				return nil, nil, err
+				return nil, nil, &afterResponseError{err: err}
 			}
 			switch verdict {
 			case nativeServed:
@@ -80,7 +82,7 @@ func nativeFirst(family endpointFamily, path string, t translation, decision pol
 				refused = resp
 			}
 		}
-		resp, serverUsage, err := translated(ctx, backend, t, body, header, decision)
+		resp, serverUsage, err := s.translated(ctx, backend, t, body, header, decision)
 		if refused == nil {
 			return resp, serverUsage, err
 		}
@@ -97,7 +99,7 @@ func nativeFirst(family endpointFamily, path string, t translation, decision pol
 		if reason, classErr := classifyLocalResponse(resp, model); classErr != nil {
 			_ = refused.Body.Close()
 			_ = resp.Body.Close()
-			return nil, nil, classErr
+			return nil, nil, &afterResponseError{err: classErr}
 		} else if reason != "" {
 			_ = refused.Body.Close()
 			return resp, nil, nil
@@ -109,12 +111,14 @@ func nativeFirst(family endpointFamily, path string, t translation, decision pol
 	}
 }
 
-func translated(ctx context.Context, backend *localBackend, t translation, body []byte, header http.Header, decision policy.Decision) (*http.Response, func() usageCapture, error) {
+func (s *Server) translated(ctx context.Context, backend *localBackend, t translation, body []byte, header http.Header, decision policy.Decision) (*http.Response, func() usageCapture, error) {
 	chat, rep, err := t.request(body)
 	if err != nil {
 		return errorResponse(err), nil, nil
 	}
-	resp, err := backend.upstream.Chat(ctx, chat, header)
+	resp, err := s.postLocal(ctx, func(ctx context.Context) (*http.Response, error) {
+		return backend.upstream.Chat(ctx, chat, header)
+	})
 	if err != nil || resp.StatusCode >= 300 {
 		return resp, nil, err
 	}

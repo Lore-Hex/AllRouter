@@ -184,6 +184,44 @@ func TestCloudErrorStatusUsageIsCountedBeforeReplacement(t *testing.T) {
 	}
 }
 
+func TestLargeCloud404CountsCostBefore501Replacement(t *testing.T) {
+	t.Parallel()
+
+	padding := strings.Repeat("x", max404SniffBytes+8192)
+	for _, tc := range []struct {
+		name    string
+		path    string
+		reqBody string
+	}{
+		{"messages 404 >64KB", messagesPath, `{"model":"claude-sonnet-5","max_tokens":16,"messages":[]}`},
+		{"responses 404 >64KB", responsesPath, `{"model":"openai/gpt-5","input":"hi"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+			largeBody := `{"error":{"message":"missing route ` + padding + `"},"usage":{"input_tokens":50,"total_cost_microdollars":4500}}`
+			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, largeBody)
+			})
+			p := newProxyWithHandlers(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 4500}, nil, tr)
+			p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+
+			resp, body := postJSON(t, p, tc.path, tc.reqBody, "")
+			if resp.StatusCode != http.StatusNotImplemented {
+				t.Fatalf("status=%d, want 501; body=%s", resp.StatusCode, body)
+			}
+			if got := p.savings.TodayCloudSpendMicro(now); got != 4500 {
+				t.Fatalf("spend from >64KB 404 = %d, want 4500", got)
+			}
+			if resp2, _ := postJSON(t, p, tc.path, tc.reqBody, ""); resp2.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("next request status=%d, want 429 after budget reached", resp2.StatusCode)
+			}
+		})
+	}
+}
+
 // Defect 3: Streamed cloud chat asks for stream_options.include_usage:true,
 // preserves other stream_options and keeps the rest of the body byte-for-byte,
 // and hides the extra empty-choices usage event when the client did not ask for

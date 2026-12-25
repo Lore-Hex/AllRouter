@@ -17,6 +17,8 @@ import (
 const (
 	savingsFlushInterval = 30 * time.Second
 	savingsDayRetention  = 7
+	stateLockTimeout     = time.Second
+	stateLockMaxAttempts = 120
 )
 
 type tokenUsage struct {
@@ -331,7 +333,10 @@ func (m *savingsMeter) FlushIfDirty() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	unlock := lockStateDir(dir, m.now, m.lockWait)
+	unlock, err := lockStateDir(m.file, m.now, m.lockWait)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
 	disk, err := readSavingsState(m.file, now)
@@ -360,6 +365,27 @@ func (m *savingsMeter) adopt(disk, flushed persistedSavingsState, now time.Time)
 	merged.prune(now)
 	m.state = merged
 	m.currentSavedMicro.Store(m.state.SavedUSDMicro)
+}
+
+func retryStateLock(now func() time.Time, wait func(time.Duration), try func() (bool, error)) error {
+	if now == nil {
+		now = time.Now
+	}
+	if wait == nil {
+		wait = time.Sleep
+	}
+	start := now()
+	for attempt := range stateLockMaxAttempts {
+		retry, err := try()
+		if err == nil || !retry {
+			return err
+		}
+		if now().Sub(start) >= stateLockTimeout || attempt == stateLockMaxAttempts-1 {
+			return err
+		}
+		wait(min(time.Duration(attempt+1)*time.Millisecond, 10*time.Millisecond))
+	}
+	return nil
 }
 
 func writeSavingsStateAtomic(file string, state persistedSavingsState) (err error) {

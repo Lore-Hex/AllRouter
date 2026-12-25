@@ -97,7 +97,12 @@ type localPool struct {
 
 func newLocalPool(capacity int, upstreams ...*upstream.Local) *localPool {
 	pool := &localPool{changed: make(chan struct{}), now: time.Now}
+	seen := make(map[string]bool, len(upstreams))
 	for _, up := range upstreams {
+		if up == nil || seen[up.BaseURL()] {
+			continue
+		}
+		seen[up.BaseURL()] = true
 		pool.backends = append(pool.backends, &localBackend{upstream: up, capacity: capacity})
 	}
 	return pool

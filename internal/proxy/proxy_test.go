@@ -239,6 +239,10 @@ func TestEmbeddingsDirectiveMatrix(t *testing.T) {
 				writeTestJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
 			})
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != "/v1/embeddings" {
 					t.Errorf("tr path = %s", r.URL.Path)
 				}
@@ -307,6 +311,10 @@ func TestTrustedRouterOnlyDirectiveMatrix(t *testing.T) {
 			seenBody := make(chan []byte, 1)
 			var calls atomic.Int64
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != endpoint {
 					t.Fatalf("tr path = %s, want %s", r.URL.Path, endpoint)
 				}
@@ -756,6 +764,10 @@ func TestDefaultLocalStripsProviderAndBurstsUseOriginalBody(t *testing.T) {
 		})
 		trBody := make(chan []byte, 1)
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			trBody <- body
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
@@ -868,6 +880,10 @@ func TestAliasRoutingAndBurstBodies(t *testing.T) {
 		})
 		trBody := make(chan []byte, 1)
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			trBody <- body
 			writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
@@ -1046,6 +1062,10 @@ func TestBurstOnFullReleasesSemaphore(t *testing.T) {
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "local"})
 	})
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		trCalls.Add(1)
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 	})
@@ -1105,6 +1125,10 @@ func TestAllLocalOnlyDoesNotBurstButOrderLocalCanBurstWhenFull(t *testing.T) {
 	})
 	var trCalls atomic.Int64
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		trCalls.Add(1)
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 	})
@@ -1342,6 +1366,10 @@ func TestSlowLocalFirstByte(t *testing.T) {
 		})
 		var trCalls atomic.Int64
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			trCalls.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: tr\n\n"))
@@ -1381,6 +1409,10 @@ func TestSlowLocalFirstByte(t *testing.T) {
 		})
 		var trCalls atomic.Int64
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == modelsPath {
+				http.Error(w, "", http.StatusServiceUnavailable)
+				return
+			}
 			trCalls.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte("data: tr\n\n"))
@@ -1839,6 +1871,10 @@ func TestTrustedRouterOnlyStreamingPassthrough(t *testing.T) {
 			firstFlushed := make(chan struct{})
 			allowSecond := make(chan struct{})
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != endpoint {
 					t.Fatalf("tr path = %s, want %s", r.URL.Path, endpoint)
 				}
@@ -1901,6 +1937,10 @@ func TestBackupModelsReachTrustedRouterOnlyForGenerationEndpoints(t *testing.T) 
 			t.Parallel()
 			var forwarded map[string]any
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if err := json.NewDecoder(r.Body).Decode(&forwarded); err != nil {
 					t.Fatalf("decode TrustedRouter body: %v", err)
 				}
@@ -1934,6 +1974,10 @@ func TestBackupModelsRespectExplicitModelsAndSkipEmbeddings(t *testing.T) {
 	var forwarded []map[string]any
 	var mu sync.Mutex
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode TrustedRouter body: %v", err)
@@ -2012,6 +2056,10 @@ func TestTrustedRouterOnlyUpstream404MapsTo501(t *testing.T) {
 	for _, endpoint := range []string{messagesPath, responsesPath} {
 		t.Run(endpoint, func(t *testing.T) {
 			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					http.Error(w, "", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path != endpoint {
 					t.Fatalf("tr path = %s, want %s", r.URL.Path, endpoint)
 				}
@@ -2070,6 +2118,10 @@ func TestEmbeddingsBurstOnFull(t *testing.T) {
 	})
 	var trCalls atomic.Int64
 	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path != "/v1/embeddings" {
 			t.Fatalf("tr path = %s", r.URL.Path)
 		}
@@ -3707,6 +3759,10 @@ func fakeTR(t *testing.T) (http.Handler, *atomic.Int64) {
 	t.Helper()
 	var calls atomic.Int64
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		calls.Add(1)
 		writeTestJSON(w, http.StatusOK, map[string]any{"id": "tr"})
 	}), &calls
@@ -3766,7 +3822,15 @@ func newProxyWithTransports(t *testing.T, cfg config.Config, localTransport, trT
 		cfg.Cloud = config.CloudAuto
 	}
 
-	server := &Server{cfg: cfg, stats: newStats(), savings: newSavingsMeter(cfg.StateFile), cloud: newCloudControl(cfg.Cloud)}
+	server := &Server{
+		cfg:     cfg,
+		stats:   newStats(),
+		savings: newSavingsMeter(cfg.StateFile),
+		cloud:   newCloudControl(cfg.Cloud),
+		catalog: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("test catalog disabled")
+		})},
+	}
 	t.Cleanup(server.pricer.wait)
 	if cfg.LocalURL != "" {
 		local, err := upstream.NewLocalWithHTTPClient(cfg.LocalURL, &http.Client{Transport: localTransport})

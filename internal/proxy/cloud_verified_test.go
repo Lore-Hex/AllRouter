@@ -38,7 +38,15 @@ func newProxyWithVerifiedTR(t *testing.T, cfg config.Config, localTransport http
 	if cfg.Cloud == "" {
 		cfg.Cloud = config.CloudAuto
 	}
-	server := &Server{cfg: cfg, stats: newStats(), savings: newSavingsMeter(""), cloud: newCloudControl(cfg.Cloud)}
+	server := &Server{
+		cfg:     cfg,
+		stats:   newStats(),
+		savings: newSavingsMeter(""),
+		cloud:   newCloudControl(cfg.Cloud),
+		catalog: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("test catalog disabled")
+		})},
+	}
 	if cfg.LocalURL != "" && localTransport != nil {
 		local, err := upstream.NewLocalWithHTTPClient(cfg.LocalURL, &http.Client{Transport: localTransport})
 		if err != nil {
@@ -116,6 +124,10 @@ func TestProxyBareStringProviderNormalizedForCloud(t *testing.T) {
 
 	var received string
 	cloud := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == modelsPath {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		received = string(raw)
 		w.Header().Set("Content-Type", "application/json")
@@ -164,6 +176,14 @@ func TestProxyVerifiedCloudHeaderStatsAndBrand(t *testing.T) {
 		APIKey:  "tr-key",
 		BaseURL: trustedrouter.DefaultAPIBaseURL,
 		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == modelsPath {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
 			ordinaryHits.Add(1)
 			hdr := make(http.Header)
 			hdr.Set("Content-Type", "application/json")
@@ -236,8 +256,12 @@ func TestProxyVerifiedCloudHeaderStatsAndBrand(t *testing.T) {
 	}
 
 	// Under BurstyRouter, the verified header uses brand.Header.
+	p.pricer.wait()
 	brand.Use(brand.BurstyRouter)
-	t.Cleanup(func() { brand.Use(brand.AllRouter) })
+	t.Cleanup(func() {
+		p.pricer.wait()
+		brand.Use(brand.AllRouter)
+	})
 	resp, body = postChat(t, p, `{"model":"trustedrouter/verified","provider":"trustedrouter","messages":[]}`, "")
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Bursty-Cloud-Verified") != "true" || resp.Header.Get("X-AllRouter-Cloud-Verified") != "" {
 		t.Fatalf("BurstyRouter verified: status=%d hdr=%v body=%s", resp.StatusCode, resp.Header, body)

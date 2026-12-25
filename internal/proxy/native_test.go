@@ -580,7 +580,7 @@ func TestTranslatedLocalAnswersCountServerUsageInSavings(t *testing.T) {
 		proxy.serveLocal(rec, req, decision, []byte(`{"model":"m","stream":true}`), localEndpoint{
 			family:  endpointMessages,
 			trPath:  trMessagesPath,
-			post:    nativeFirst(endpointMessages, "/messages", custom, decision),
+			post:    proxy.nativeFirst(endpointMessages, "/messages", custom, decision),
 			respond: proxy.respondLocalMessages,
 		})
 		if rec.Code != http.StatusOK {
@@ -610,7 +610,7 @@ func TestTranslatedLocalAnswersCountServerUsageInSavings(t *testing.T) {
 			LocalModel: "m",
 			View:       policy.RequestView{Model: "local/m", Stream: true},
 		}
-		basePost := nativeFirst(endpointMessages, "/messages", messagesTranslation, decision)
+		basePost := proxy.nativeFirst(endpointMessages, "/messages", messagesTranslation, decision)
 		wrappedPost := func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
 			resp, usage, err := basePost(ctx, backend, body, header)
 			if resp != nil {
@@ -908,5 +908,120 @@ func TestSlowAfterWaitsForFirstMeaningfulEvent(t *testing.T) {
 				t.Fatalf("route=%s cloud=%d body=%q", route(w.Result()), cloudCalls.Load(), w.Body.String())
 			}
 		})
+	})
+}
+
+func TestEmptyOpeningSSEEventsHeldBackForFailover(t *testing.T) {
+	t.Parallel()
+
+	const (
+		messagesEmptyStart = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"q\",\"usage\":{\"input_tokens\":1}}}\n\n" +
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+		responsesEmptyAdded = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n" +
+			"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n" +
+			"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+	)
+
+	t.Run("error after empty opening event fails over to second local server", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			path    string
+			reqBody string
+			sse     string
+			okBody  string
+		}{
+			{
+				name:    "messages empty content_block_start then error",
+				path:    messagesPath,
+				reqBody: `{"model":"local/q","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+				sse:     messagesEmptyStart + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"backend crashed\"}}\n\n",
+				okBody:  okMessage,
+			},
+			{
+				name:    "responses empty output_item.added then response.failed",
+				path:    responsesPath,
+				reqBody: `{"model":"local/q","stream":true,"input":"hi"}`,
+				sse:     responsesEmptyAdded + "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"backend crashed\"}}}\n\n",
+				okBody:  `{"id":"r2","object":"response","status":"completed","output":[]}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var secondHits atomic.Int64
+				first := allEndpoints{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, tc.sse)
+				})}
+				second := allEndpoints{jsonHandler(200, tc.okBody, &secondHits)}
+				p := newProxyWithHandlers(t, config.Config{BurstOnError: true, LocalURL: "http://a,http://b"}, first, nil)
+				pool := withPool(t, p, 1, handlerTransport{handler: first}, handlerTransport{handler: second})
+				pool.setModels(0, "q")
+				pool.setModels(1, "q")
+
+				resp, body := postJSON(t, p, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusOK || secondHits.Load() != 1 {
+					t.Fatalf("status=%d secondHits=%d body=%s", resp.StatusCode, secondHits.Load(), body)
+				}
+			})
+		}
+	})
+
+	t.Run("normal content after empty opening events stays local with all events intact", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			path    string
+			reqBody string
+			sse     string
+		}{
+			{
+				name:    "messages",
+				path:    messagesPath,
+				reqBody: `{"model":"local/q","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+				sse:     messagesEmptyStart + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+			},
+			{
+				name:    "responses",
+				path:    responsesPath,
+				reqBody: `{"model":"local/q","stream":true,"input":"hi"}`,
+				sse:     responsesEmptyAdded + "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				local := allEndpoints{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, tc.sse)
+				})}
+				p := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
+				resp, body := postJSON(t, p, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusOK || string(body) != tc.sse {
+					t.Fatalf("status=%d body=%q, want %q", resp.StatusCode, body, tc.sse)
+				}
+			})
+		}
+	})
+
+	t.Run("non-empty content_block_start and output_item.added are treated as content", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			block string
+		}{
+			{"text with content", "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n"},
+			{"tool_use block", "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}}\n\n"},
+			{"message with content", "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}}\n\n"},
+			{"function_call item", "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"\"}}\n\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if verdict, _, _ := classifySSEEvent([]byte(tc.block)); verdict != sseContent {
+					t.Fatalf("verdict = %v, want sseContent", verdict)
+				}
+			})
+		}
 	})
 }

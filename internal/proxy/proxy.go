@@ -319,7 +319,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		family: endpointChatCompletions,
 		trPath: trChatPath,
 		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
-			resp, err := backend.upstream.Chat(ctx, body, header)
+			resp, err := s.postLocal(ctx, func(ctx context.Context) (*http.Response, error) {
+				return backend.upstream.Chat(ctx, body, header)
+			})
 			return resp, nil, err
 		},
 		respond: s.respondLocal(endpointChatCompletions, false),
@@ -339,7 +341,9 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		family: endpointEmbeddings,
 		trPath: trEmbeddingsPath,
 		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
-			resp, err := backend.upstream.Embeddings(ctx, body, header)
+			resp, err := s.postLocal(ctx, func(ctx context.Context) (*http.Response, error) {
+				return backend.upstream.Embeddings(ctx, body, header)
+			})
 			return resp, nil, err
 		},
 		respond: s.respondLocal(endpointEmbeddings, false),
@@ -415,7 +419,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.serveLocal(w, r, decision, nativeBody, localEndpoint{
 			family:  endpointMessages,
 			trPath:  trMessagesPath,
-			post:    bufferNonStreamedLocal(nativeFirst(endpointMessages, "/messages", t, decision), decision.View.Stream),
+			post:    bufferNonStreamedLocal(s.nativeFirst(endpointMessages, "/messages", t, decision), decision.View.Stream),
 			respond: s.respondLocalMessages,
 		})
 	case policy.RouteTrustedRouter:
@@ -467,7 +471,7 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 	switch decision.Route {
 	case policy.RouteLocal:
 		if endpoint.family == endpointResponses {
-			endpoint.post = nativeFirst(endpointResponses, "/responses", responsesTranslation, decision)
+			endpoint.post = s.nativeFirst(endpointResponses, "/responses", responsesTranslation, decision)
 		}
 		endpoint.post = bufferNonStreamedLocal(endpoint.post, decision.View.Stream)
 		s.serveLocal(w, r, decision, decision.LocalBody, endpoint)
@@ -494,24 +498,64 @@ type answerMeta struct {
 }
 
 func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision) {
-	s.tryTrustedRouter(w, r, path, body, requestStream, reason, endpoint, decision, false, nil)
+	s.tryTrustedRouter(w, r, path, body, requestStream, reason, endpoint, decision, false)
+}
+
+func (s *Server) prepareCloudBody(body []byte, requestStream bool, endpoint endpointFamily, decision policy.Decision) (cloudBody []byte, cloudModel string, stripUsageEvent bool, err error) {
+	cloudBody, err = policy.NormalizeCloudProvider(body)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if endpointSupportsModelFallback(endpoint) {
+		cloudBody, err = policy.AddFallbackModels(cloudBody, s.currentBackupModels())
+		if err != nil {
+			return nil, "", false, err
+		}
+	}
+	if endpoint == endpointChatCompletions && requestStream {
+		cloudBody, stripUsageEvent, err = policy.AskForStreamUsage(cloudBody)
+		if err != nil {
+			return nil, "", false, err
+		}
+	}
+	return cloudBody, requestModel(cloudBody, decision.View.Model), stripUsageEvent, nil
+}
+
+func (s *Server) serveCloudResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, reason policy.Reason, endpoint endpointFamily, decision policy.Decision, cloudBody []byte, cloudModel string, stripUsageEvent bool) {
+	defer resp.Body.Close()
+	writeErr := errorsFor(endpoint)
+	if endpointMayBeMissing(endpoint) && resp.StatusCode == http.StatusNotFound {
+		// A 404 about the model is the caller's to fix; any other 404 means the
+		// upstream has no such endpoint. Read with the normal JSON limit so a
+		// large 404 still yields any reported cloud cost before replacing it.
+		sniffed, err := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
+		if err != nil || !bodyMentionsModelNotFound(sniffed, cloudModel) {
+			if capture := extractUsageAndModel(sniffed); capture.HasUsage {
+				s.finishUsage(usageOutcome{
+					route:         policy.RouteTrustedRouter,
+					reason:        reason,
+					decision:      decision,
+					endpoint:      endpoint,
+					fallbackModel: cloudModel,
+					capture:       capture,
+				}, nil)
+			}
+			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
+			return
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(sniffed))
+	}
+	s.serveResponse(w, r, resp, policy.RouteTrustedRouter, reason, endpoint, decision, answerMeta{
+		cloudBody:       cloudBody,
+		cloudModel:      cloudModel,
+		stripUsageEvent: stripUsageEvent,
+	})
 }
 
 // tryTrustedRouter sends a request to the cloud. When bursting is true and the
 // cloud ends without an HTTP answer, it logs once, writes nothing, and returns
-// false so the caller keeps the local side's answer. abandon, if non-nil, gives
-// up an in-flight slow local attempt once the cloud has answered or the client
-// has gone away.
-func (s *Server) tryTrustedRouter(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision, bursting bool, abandon func()) (answered bool) {
-	if abandon == nil {
-		abandon = func() {}
-	}
-	abandon = sync.OnceFunc(abandon)
-	defer func() {
-		if answered {
-			abandon()
-		}
-	}()
+// false so the caller keeps the local side's answer.
+func (s *Server) tryTrustedRouter(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision, bursting bool) bool {
 	writeErr := errorsFor(endpoint)
 	if !bursting {
 		if s.writeCloudModeBlockIfNeeded(w, reason, writeErr) {
@@ -520,34 +564,20 @@ func (s *Server) tryTrustedRouter(w http.ResponseWriter, r *http.Request, path s
 		if s.writeCloudBudgetBlockIfNeeded(w, reason, writeErr) {
 			return true
 		}
+		if s.writeCloudModeBlockIfNeeded(w, reason, writeErr) {
+			return true
+		}
 		if s.tr == nil {
 			w.Header().Set("Retry-After", "1")
 			writeErr(w, policy.RouteLocal, reason, http.StatusTooManyRequests, "local_overloaded", "TrustedRouter is not configured", "rate_limit_error")
 			return true
 		}
 	}
-	cloudBody, err := policy.NormalizeCloudProvider(body)
+	cloudBody, cloudModel, stripUsageEvent, err := s.prepareCloudBody(body, requestStream, endpoint, decision)
 	if err != nil {
 		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 		return true
 	}
-	if endpointSupportsModelFallback(endpoint) {
-		cloudBody, err = policy.AddFallbackModels(cloudBody, s.currentBackupModels())
-		if err != nil {
-			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-			return true
-		}
-	}
-	stripUsageEvent := false
-	if endpoint == endpointChatCompletions && requestStream {
-		var err error
-		cloudBody, stripUsageEvent, err = policy.AskForStreamUsage(cloudBody)
-		if err != nil {
-			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-			return true
-		}
-	}
-	cloudModel := requestModel(cloudBody, decision.View.Model)
 	resp, err := s.tr.RawPost(r.Context(), path, cloudBody, r.Header)
 	if err != nil {
 		if r.Context().Err() != nil && !requestStream {
@@ -569,36 +599,10 @@ func (s *Server) tryTrustedRouter(w http.ResponseWriter, r *http.Request, path s
 		writeErr(w, policy.RouteTrustedRouter, reason, status, "trustedrouter_upstream_error", message, "api_error")
 		return true
 	}
-	abandon()
 	if bursting {
 		s.stats.countBurst(reason)
 	}
-	defer resp.Body.Close()
-	if endpointMayBeMissing(endpoint) && resp.StatusCode == http.StatusNotFound {
-		// A 404 about the model is the caller's to fix; any other 404 means the
-		// upstream has no such endpoint. Count any reported cloud usage before
-		// replacing the 404 with a 501.
-		sniffed, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		if err != nil || !bodyMentionsModelNotFound(sniffed, cloudModel) {
-			if capture := extractUsageAndModel(sniffed); capture.HasUsage {
-				s.finishUsage(usageOutcome{
-					route:         policy.RouteTrustedRouter,
-					reason:        reason,
-					decision:      decision,
-					fallbackModel: cloudModel,
-					capture:       capture,
-				}, nil)
-			}
-			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
-			return true
-		}
-		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(sniffed), resp.Body), Closer: resp.Body}
-	}
-	s.serveResponse(w, r, resp, policy.RouteTrustedRouter, reason, endpoint, decision, answerMeta{
-		cloudBody:       cloudBody,
-		cloudModel:      cloudModel,
-		stripUsageEvent: stripUsageEvent,
-	})
+	s.serveCloudResponse(w, r, resp, reason, endpoint, decision, cloudBody, cloudModel, stripUsageEvent)
 	return true
 }
 
@@ -925,14 +929,24 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			if meta.serverUsage != nil {
 				capture = meta.serverUsage()
 			}
-			s.finishUsage(usageOutcome{
+			out := usageOutcome{
 				route:         route,
 				reason:        reason,
 				decision:      decision,
 				endpoint:      endpoint,
 				fallbackModel: fallbackModel,
 				capture:       capture,
-			}, nil)
+			}
+			if route == policy.RouteTrustedRouter && resp.StatusCode >= 200 && resp.StatusCode < 300 && !capture.HasUsage {
+				estPrompt := estimateRequestTokens(endpoint, meta.cloudBody)
+				estCompletion := estimateResponseTokens(endpoint, body)
+				if estPrompt > 0 || estCompletion > 0 {
+					out.cutOffEstimate = true
+					out.estPrompt = estPrompt
+					out.estCompletion = estCompletion
+				}
+			}
+			s.finishUsage(out, nil)
 		}
 		if isMessagesErr {
 			body = anthropicErrorBody(resp.StatusCode, body)
@@ -965,7 +979,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			trackOutput: route == policy.RouteTrustedRouter && resp.StatusCode >= 200 && resp.StatusCode < 300,
 		}
 		if route == policy.RouteTrustedRouter && s.savings != nil {
-			liveRecorder = &cloudStreamRecorder{savings: s.savings}
+			liveRecorder = &cloudStreamRecorder{record: s.recordCloudUsage}
 			scanner.onCharged = liveRecorder.recordExact
 		}
 	}
@@ -1130,7 +1144,7 @@ func injectRouteBlock(body []byte, route policy.Route, reason policy.Reason) ([]
 // cloudStreamRecorder adds exact cloud charges as soon as a stream reports
 // them, before the event that ends the stream reaches the client.
 type cloudStreamRecorder struct {
-	savings          *savingsMeter
+	record           func(tokenUsage, priceQuote) savingsRecord
 	recordedExact    bool
 	recordedCost     int64
 	recordedPrompt   int64
@@ -1138,7 +1152,7 @@ type cloudStreamRecorder struct {
 }
 
 func (r *cloudStreamRecorder) recordExact(usage tokenUsage) {
-	if r == nil || r.savings == nil || !usage.Charged {
+	if r == nil || r.record == nil || !usage.Charged {
 		return
 	}
 	delta := tokenUsage{
@@ -1148,7 +1162,7 @@ func (r *cloudStreamRecorder) recordExact(usage tokenUsage) {
 		Charged:          true,
 	}
 	if !r.recordedExact || delta.PromptTokens > 0 || delta.CompletionTokens > 0 || delta.ChargedMicro > 0 {
-		r.savings.RecordCloudUsage(delta, priceQuote{})
+		r.record(delta, priceQuote{})
 	}
 	r.recordedExact = true
 	r.recordedCost = max(r.recordedCost, usage.ChargedMicro)
@@ -1195,6 +1209,18 @@ func (s *Server) finishEstimatedCloud(reason policy.Reason, endpoint endpointFam
 	}, nil)
 }
 
+// recordCloudUsage records cloud spend and, when a daily limit is set, writes
+// it to the shared state file immediately so other copies see it right away.
+func (s *Server) recordCloudUsage(usage tokenUsage, quote priceQuote) savingsRecord {
+	record := s.savings.RecordCloudUsage(usage, quote)
+	if s.cfg.MaxCloudSpendMicro > 0 && record.CostMicro > 0 {
+		if err := s.savings.FlushIfDirty(); err != nil {
+			logf("savings: write state file %s failed: %v", s.savings.file, err)
+		}
+	}
+	return record
+}
+
 // finishUsage is the single path that counts usage and logs cloud completions.
 // It never waits: when a price must be fetched, that happens in the background.
 func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder) {
@@ -1209,7 +1235,7 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 		return
 	}
 	if out.route == policy.RouteTrustedRouter && out.capture.HasUsage && out.capture.Usage.Charged {
-		record := s.savings.RecordCloudUsage(out.capture.Usage, priceQuote{})
+		record := s.recordCloudUsage(out.capture.Usage, priceQuote{})
 		s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, record)
 		return
 	}
@@ -1241,7 +1267,7 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 			}
 			var record savingsRecord
 			if capture.HasUsage {
-				record = s.savings.RecordCloudUsage(capture.Usage, quote)
+				record = s.recordCloudUsage(capture.Usage, quote)
 			} else if out.streaming {
 				s.savings.RecordUnknownUsage()
 			}
@@ -1254,12 +1280,79 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 		apply(quote)
 		return
 	}
-	if !s.pricer.enqueue(func() {
+	lookup := func() {
 		quote, _ := s.resolveQuote(context.Background(), models, true)
 		apply(quote)
-	}) {
-		apply(priceQuote{})
 	}
+	if !s.pricer.enqueue(lookup) {
+		lookup()
+	}
+}
+
+// estimateResponseTokens estimates output tokens from the text in a 2xx JSON
+// cloud response that omitted usage, mirroring streamUsageScanner's fallback.
+func estimateResponseTokens(endpoint endpointFamily, body []byte) int64 {
+	if len(body) == 0 {
+		return 0
+	}
+	var est tokenEstimator
+	switch endpoint {
+	case endpointChatCompletions:
+		var resp struct {
+			Choices []struct {
+				Message struct {
+					Content          json.RawMessage `json:"content"`
+					ReasoningContent string          `json:"reasoning_content"`
+					Reasoning        string          `json:"reasoning"`
+					Refusal          string          `json:"refusal"`
+					ToolCalls        []chatToolCall  `json:"tool_calls"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(body, &resp) != nil {
+			return 0
+		}
+		for _, ch := range resp.Choices {
+			est.addOpenAIItems(ch.Message.Content, false, false)
+			est.addTexts(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.Refusal)
+			est.addToolCalls(ch.Message.ToolCalls)
+		}
+	case endpointMessages:
+		var resp struct {
+			Content any `json:"content"`
+		}
+		if json.Unmarshal(body, &resp) != nil {
+			return 0
+		}
+		est.addContent(resp.Content)
+	case endpointResponses:
+		var resp struct {
+			OutputText string `json:"output_text"`
+			Output     []struct {
+				Name, Arguments, Text, Refusal string
+				Content                        []struct{ Text, Refusal string }
+				Summary                        []struct{ Text string }
+			} `json:"output"`
+		}
+		if json.Unmarshal(body, &resp) != nil {
+			return 0
+		}
+		for _, item := range resp.Output {
+			est.addTexts(item.Name, item.Arguments, item.Text, item.Refusal)
+			for _, part := range item.Content {
+				est.addTexts(part.Text, part.Refusal)
+			}
+			for _, s := range item.Summary {
+				est.addText(s.Text)
+			}
+		}
+		if est.total() == 0 {
+			est.addText(resp.OutputText)
+		}
+	default:
+		return 0
+	}
+	return est.total()
 }
 
 func (s *Server) logCloudCompletion(reason policy.Reason, fallbackModel string, capture usageCapture, record savingsRecord) {
@@ -1571,10 +1664,12 @@ const (
 )
 
 // inspectEventStream holds back leading no-op SSE events (comments, ping,
-// message_start, response.created, response.in_progress, and role-only chat
-// chunks) up to maxStreamSniffBytes until an event says something or fails. If an error
-// arrives first, resp is rewritten in place to an HTTP 400 (context overflow)
-// or 502 JSON error response so existing failover and error formatting run.
+// message_start, empty text content_block_start, response.created,
+// response.in_progress, empty message response.output_item.added, and
+// role-only chat chunks) up to maxStreamSniffBytes until an event says
+// something or fails. If an error arrives first, resp is rewritten in place to
+// an HTTP 400 (context overflow) or 502 JSON error response so existing
+// failover and error formatting run.
 func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(eventType string, data []byte, verdict sseVerdict) bool) error {
 	orig := resp.Body
 	stop := context.AfterFunc(ctx, func() {
@@ -1723,9 +1818,17 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		return sseContent, eventType, data
 	}
 	var payload struct {
-		Type    string            `json:"type"`
-		Error   json.RawMessage   `json:"error"`
-		Choices []json.RawMessage `json:"choices"`
+		Type         string            `json:"type"`
+		Error        json.RawMessage   `json:"error"`
+		Choices      []json.RawMessage `json:"choices"`
+		ContentBlock *struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content_block"`
+		Item *struct {
+			Type    string            `json:"type"`
+			Content []json.RawMessage `json:"content"`
+		} `json:"item"`
 	}
 	if json.Unmarshal(data, &payload) != nil {
 		return sseContent, eventType, data
@@ -1739,6 +1842,14 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 	switch eventType {
 	case "ping", "message_start", "response.created", "response.in_progress":
 		return sseIgnore, eventType, data
+	case "content_block_start":
+		if payload.ContentBlock != nil && payload.ContentBlock.Type == "text" && payload.ContentBlock.Text == "" {
+			return sseIgnore, eventType, data
+		}
+	case "response.output_item.added":
+		if payload.Item != nil && payload.Item.Type == "message" && len(payload.Item.Content) == 0 {
+			return sseIgnore, eventType, data
+		}
 	}
 	if len(payload.Choices) > 0 && isRoleOnlyChatChunk(payload.Choices) {
 		return sseIgnore, eventType, data

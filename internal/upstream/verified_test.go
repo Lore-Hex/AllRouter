@@ -202,6 +202,30 @@ func TestVerifyCloudAlwaysAndStartupErrors(t *testing.T) {
 	}
 }
 
+func TestVerifyCloudAlwaysDisablesTelemetry(t *testing.T) {
+	t.Setenv("TRUSTEDROUTER_TELEMETRY", "1")
+
+	tr, err := NewTrustedRouterWithOptions(TrustedRouterOptions{
+		APIKey:      "tr-key",
+		BaseURL:     trustedrouter.DefaultAPIBaseURL,
+		CatalogURL:  config.DefaultTRCatalogURL,
+		VerifyCloud: config.VerifyCloudAlways,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	if tr.telemetry {
+		t.Fatal("tr.telemetry = true under -verify-cloud=always, want false")
+	}
+	policy := trustedrouter.AttestationPolicy{ExpectedImageDigests: []string{"sha256:" + strings.Repeat("a", 64)}}
+	opts := tr.sdkOptions(&policy)
+	if opts.Telemetry == nil || *opts.Telemetry {
+		t.Fatalf("verified sdkOptions.Telemetry = %v, want false", opts.Telemetry)
+	}
+}
+
 func TestCloudImagePinsSkipReleasePageAndRejectMismatch(t *testing.T) {
 	t.Parallel()
 

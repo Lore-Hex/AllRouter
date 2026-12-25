@@ -198,6 +198,41 @@ func TestDetectSkipsOwnProxyHeaderButProbeServerAllowsIt(t *testing.T) {
 			t.Fatalf("BurstyRouter DetectAll() = %#v, want skipped", found)
 		}
 	})
+
+	t.Run("both products skip each other on autodetect but allow explicit ProbeServer", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			activeBrand brand.Brand
+			otherHeader string
+			otherSlug   string
+		}{
+			{"AllRouter skips BurstyRouter", brand.AllRouter, "X-Bursty-Proxy", "burstyrouter"},
+			{"BurstyRouter skips AllRouter", brand.BurstyRouter, "X-AllRouter-Proxy", "allrouter"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				brand.Use(tc.activeBrand)
+				t.Cleanup(func() { brand.Use(brand.AllRouter) })
+				client := probeClient(map[string]probeResponse{
+					"127.0.0.1:8080": {
+						status: http.StatusOK,
+						body:   `{"data":[{"id":"qwen3"}]}`,
+						header: http.Header{tc.otherHeader: {tc.otherSlug}},
+					},
+				})
+				probes := []Probe{{Name: "llama.cpp", URL: "127.0.0.1:8080"}}
+				if found := DetectAll(context.Background(), probes, 50*time.Millisecond, client); len(found) != 0 {
+					t.Fatalf("DetectAll() = %#v, want other product skipped", found)
+				}
+				if res, ok := Detect(context.Background(), probes, 50*time.Millisecond, client); ok {
+					t.Fatalf("Detect() = %#v, true; want other product skipped", res)
+				}
+				res, err := ProbeServer(context.Background(), Probe{URL: "127.0.0.1:8080"}, 50*time.Millisecond, client)
+				if err != nil || res.ModelCount != 1 {
+					t.Fatalf("ProbeServer() = %#v, %v; want explicit address accepted", res, err)
+				}
+			})
+		}
+	})
 }
 
 func TestDefaultProbesOllamaHostDefaultPort(t *testing.T) {

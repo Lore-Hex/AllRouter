@@ -78,6 +78,7 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return "", fmt.Errorf("local base URL must include scheme and host")
 	}
+	parsed.Host = strings.ToLower(parsed.Host)
 	parsed.RawQuery, parsed.Fragment = "", ""
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	if parsed.Path == "" {
@@ -187,7 +188,7 @@ func NewTrustedRouterWithOptions(opts TrustedRouterOptions) (*TrustedRouter, err
 
 	tr := &TrustedRouter{
 		opts:      opts,
-		telemetry: telemetryEnabled(os.Getenv, opts.BaseURL, opts.CatalogURL),
+		telemetry: opts.VerifyCloud != config.VerifyCloudAlways && telemetryEnabled(os.Getenv, opts.BaseURL, opts.CatalogURL),
 	}
 	client, err := trustedrouter.NewClient(tr.sdkOptions(nil))
 	if err != nil {

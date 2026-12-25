@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
@@ -1549,5 +1550,365 @@ func TestSimultaneousSavesKeepBothCopiesSpending(t *testing.T) {
 	}
 	if lost > 0 {
 		t.Fatalf("one copy's spending was lost in %d of %d simultaneous saves", lost, rounds)
+	}
+}
+
+func TestDailyLimitSavesCloudCostImmediately(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	t.Run("non-streamed cost reaches shared file immediately when limit is set", func(t *testing.T) {
+		t.Parallel()
+		file := filepath.Join(t.TempDir(), "state.json")
+		var calls atomic.Int64
+		tr := jsonHandler(200, `{"id":"c1","model":"openai/gpt-4o","usage":{"prompt_tokens":10,"completion_tokens":2,"total_cost_microdollars":5000}}`, &calls)
+
+		srvA := newProxyWithHandlers(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 5000}, nil, tr)
+		srvA.savings = newSavingsMeterForTest(file, clock)
+		srvB := newProxyWithHandlers(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 5000}, nil, tr)
+		srvB.savings = newSavingsMeterForTest(file, clock)
+
+		if resp, body := postChat(t, srvA, `{"model":"openai/gpt-4o","messages":[]}`, ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("srvA status=%d body=%s", resp.StatusCode, body)
+		}
+		// Without another request on srvA or a manual flush, srvB must see the spent limit.
+		if resp, body := postChat(t, srvB, `{"model":"openai/gpt-4o","messages":[]}`, ""); resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("srvB status=%d, want 429; body=%s", resp.StatusCode, body)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("cloud calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("mid-stream onCharged saves immediately while stream is still open", func(t *testing.T) {
+		t.Parallel()
+		file := filepath.Join(t.TempDir(), "state.json")
+		var calls atomic.Int64
+		release := make(chan struct{})
+		trA := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(pw, "data: {\"id\":\"c1\",\"model\":\"openai/gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+				_, _ = io.WriteString(pw, "data: {\"id\":\"c1\",\"model\":\"openai/gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_cost_microdollars\":5000}}\n\n")
+				<-release
+				_, _ = io.WriteString(pw, "data: [DONE]\n\n")
+				_ = pw.Close()
+			}()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       pr,
+				Request:    r,
+			}, nil
+		})
+		srvA := newProxyWithTransports(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 5000}, nil, trA)
+		srvA.savings = newSavingsMeterForTest(file, clock)
+		srvB := newProxyWithHandlers(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 5000}, nil, jsonHandler(200, okChat, &calls))
+		srvB.savings = newSavingsMeterForTest(file, clock)
+
+		req := httptest.NewRequest(http.MethodPost, "http://allrouter.test"+chatCompletionsPath,
+			strings.NewReader(`{"model":"openai/gpt-4o","stream":true,"stream_options":{"include_usage":true},"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, done, err := openHandlerResponseWithDone(req, srvA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Read through the usage chunk so onCharged has run while the stream stays open.
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				close(release)
+				t.Fatalf("read SSE: %v", err)
+			}
+			if strings.Contains(line, `"total_cost_microdollars":5000`) {
+				break
+			}
+		}
+
+		if respB, bodyB := postChat(t, srvB, `{"model":"openai/gpt-4o","messages":[]}`, ""); respB.StatusCode != http.StatusTooManyRequests {
+			close(release)
+			t.Fatalf("srvB while stream open: status=%d, want 429; body=%s", respB.StatusCode, bodyB)
+		}
+		close(release)
+		_, _ = io.Copy(io.Discard, reader)
+		_ = resp.Body.Close()
+		done()
+		if calls.Load() != 1 {
+			t.Fatalf("cloud calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("without a limit cloud cost stays buffered until periodic save", func(t *testing.T) {
+		t.Parallel()
+		file := filepath.Join(t.TempDir(), "state.json")
+		tr := jsonHandler(200, `{"id":"c1","model":"openai/gpt-4o","usage":{"prompt_tokens":10,"completion_tokens":2,"total_cost_microdollars":5000}}`, nil)
+		srv := newProxyWithHandlers(t, config.Config{TRAPIKey: "k"}, nil, tr)
+		srv.savings = newSavingsMeterForTest(file, clock)
+
+		if resp, body := postChat(t, srv, `{"model":"openai/gpt-4o","messages":[]}`, ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("state file written without a limit: stat err = %v", err)
+		}
+	})
+}
+
+func TestToggleCloudOffStopsRequestWaitingForPrice(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direct cloud request stops when cloud is turned off while waiting for price", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			var cloudCalls atomic.Int64
+			p := newProxyWithHandlers(t, config.Config{
+				TRAPIKey:           "k",
+				MaxCloudSpendMicro: 1_000_000,
+			}, nil, jsonHandler(200, okChat, &cloudCalls))
+
+			releasePrice := make(chan struct{})
+			p.pricer.enqueue(func() { <-releasePrice })
+
+			type res struct {
+				status int
+				body   string
+			}
+			done := make(chan res, 1)
+			go func() {
+				resp, body := postChat(t, p, `{"model":"openai/gpt-4o","messages":[]}`, "")
+				done <- res{resp.StatusCode, string(body)}
+			}()
+			synctest.Wait()
+			p.ToggleCloud()
+			close(releasePrice)
+
+			got := <-done
+			if got.status != http.StatusServiceUnavailable || !strings.Contains(got.body, "cloud_disabled") {
+				t.Fatalf("status=%d body=%s, want 503 cloud_disabled", got.status, got.body)
+			}
+			if cloudCalls.Load() != 0 {
+				t.Fatalf("cloudCalls = %d, want 0", cloudCalls.Load())
+			}
+		})
+	})
+
+	t.Run("burst request stops when cloud is turned off while waiting for price", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			var cloudCalls atomic.Int64
+			local := jsonHandler(http.StatusServiceUnavailable, `{"error":{"message":"local busy"}}`, nil)
+			p := newProxyWithHandlers(t, config.Config{
+				TRAPIKey:           "k",
+				BurstOnError:       true,
+				MaxCloudSpendMicro: 1_000_000,
+			}, local, jsonHandler(200, okChat, &cloudCalls))
+
+			releasePrice := make(chan struct{})
+			p.pricer.enqueue(func() { <-releasePrice })
+
+			type res struct {
+				status int
+				body   string
+			}
+			done := make(chan res, 1)
+			go func() {
+				resp, body := postChat(t, p, `{"model":"openai/gpt-4o","messages":[]}`, "")
+				done <- res{resp.StatusCode, string(body)}
+			}()
+			synctest.Wait()
+			p.ToggleCloud()
+			close(releasePrice)
+
+			got := <-done
+			if got.status != http.StatusServiceUnavailable || !strings.Contains(got.body, "local busy") {
+				t.Fatalf("status=%d body=%s, want local 503 preserved", got.status, got.body)
+			}
+			if cloudCalls.Load() != 0 {
+				t.Fatalf("cloudCalls = %d, want 0", cloudCalls.Load())
+			}
+		})
+	})
+}
+
+func TestCloudJSON200WithoutUsageEstimatesSpendAndRespectsNamedZero(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	promptText := strings.Repeat("prompt ", 200)
+	outputText := strings.Repeat("answer ", 200)
+
+	t.Run("200 JSON without usage estimates prompt and output tokens across APIs", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name         string
+			path         string
+			model        string
+			reqBody      string
+			respBody     string
+			expectOutput bool
+		}{
+			{
+				name:         "chat",
+				path:         chatCompletionsPath,
+				model:        "openai/gpt-4o",
+				reqBody:      `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"` + promptText + `"}]}`,
+				respBody:     `{"id":"c1","model":"openai/gpt-4o","choices":[{"message":{"role":"assistant","content":"` + outputText + `"}}]}`,
+				expectOutput: true,
+			},
+			{
+				name:         "messages",
+				path:         messagesPath,
+				model:        "openai/gpt-4o",
+				reqBody:      `{"model":"openai/gpt-4o","max_tokens":64,"messages":[{"role":"user","content":"` + promptText + `"}]}`,
+				respBody:     `{"id":"m1","type":"message","role":"assistant","model":"openai/gpt-4o","content":[{"type":"text","text":"` + outputText + `"}]}`,
+				expectOutput: true,
+			},
+			{
+				name:         "responses",
+				path:         responsesPath,
+				model:        "openai/gpt-4o",
+				reqBody:      `{"model":"openai/gpt-4o","input":"` + promptText + `"}`,
+				respBody:     `{"id":"r1","object":"response","model":"openai/gpt-4o","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + outputText + `"}]}]}`,
+				expectOutput: true,
+			},
+			{
+				name:         "embeddings",
+				path:         embeddingsPath,
+				model:        "openai/text-embedding-3-small",
+				reqBody:      `{"model":"openai/text-embedding-3-small","input":"` + strings.Repeat(promptText, 10) + `"}`,
+				respBody:     `{"object":"list","model":"openai/text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.1]}]}`,
+				expectOutput: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				p := newProxyWithHandlers(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 1}, nil, jsonHandler(200, tc.respBody, nil))
+				p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+				setCatalogModels(p,
+					pricedModel("openai/gpt-4o", "0.000002", "0.00001"),
+					pricedModel("openai/text-embedding-3-small", "0.000001", "0"),
+				)
+
+				resp, body := postJSON(t, p, tc.path, tc.reqBody, "")
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+				}
+				got := p.savings.TodayCloudSpendMicro(now)
+				if got <= 0 {
+					t.Fatalf("spend = %d, want > 0 estimated from request and response", got)
+				}
+				if tc.expectOutput {
+					promptOnly := estimateRequestTokens(endpointChatCompletions, []byte(`{"messages":[{"role":"user","content":"`+promptText+`"}]}`)) * 2
+					if got <= promptOnly {
+						t.Fatalf("spend = %d, want > prompt-only %d (output text must be counted)", got, promptOnly)
+					}
+				}
+				// Daily limit of 1 micro must now block the next request.
+				if resp2, _ := postJSON(t, p, tc.path, tc.reqBody, ""); resp2.StatusCode != http.StatusTooManyRequests {
+					t.Fatalf("second request status = %d, want 429", resp2.StatusCode)
+				}
+			})
+		}
+	})
+
+	t.Run("cloud-named cost of zero stays zero", func(t *testing.T) {
+		t.Parallel()
+		for name, usageJSON := range map[string]string{
+			"total_cost_microdollars zero with zero tokens": `{"prompt_tokens":0,"completion_tokens":0,"total_cost_microdollars":0,"cost_status":"final"}`,
+			"cost_microdollars zero with tokens":            `{"prompt_tokens":100,"completion_tokens":50,"cost_microdollars":0}`,
+			"cost zero dollars":                             `{"cost":0}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				ans := `{"id":"c1","model":"openai/gpt-4o","choices":[{"message":{"role":"assistant","content":"` + outputText + `"}}],"usage":` + usageJSON + `}`
+				p := newProxyWithHandlers(t, config.Config{TRAPIKey: "k"}, nil, jsonHandler(200, ans, nil))
+				p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+				setCatalogModels(p, pricedModel("openai/gpt-4o", "0.000002", "0.00001"))
+
+				resp, body := postChat(t, p, `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"`+promptText+`"}]}`, "")
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+				}
+				if got := p.savings.TodayCloudSpendMicro(now); got != 0 {
+					t.Fatalf("named zero cost became %d micro, want 0", got)
+				}
+			})
+		}
+	})
+}
+
+func TestFullPricingQueueRunsLookupInlineWithoutLosingCost(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		reqBody   string
+		ctype     string
+		respBody  string
+		wantMicro int64
+	}{
+		{
+			name:      "streamed cloud answer",
+			reqBody:   `{"model":"openai/gpt-4o","stream":true,"messages":[]}`,
+			ctype:     "text/event-stream",
+			respBody:  "data: {\"id\":\"c1\",\"model\":\"openai/gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"id\":\"c1\",\"model\":\"openai/gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\ndata: [DONE]\n\n",
+			wantMicro: 100*2 + 50*10,
+		},
+		{
+			name:      "json cloud answer",
+			reqBody:   `{"model":"openai/gpt-4o","messages":[]}`,
+			ctype:     "application/json",
+			respBody:  `{"id":"c1","model":"openai/gpt-4o","choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}`,
+			wantMicro: 100*2 + 50*10,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == modelsPath {
+					writeTestJSON(w, http.StatusOK, map[string]any{
+						"data": []map[string]any{pricedModel("openai/gpt-4o", "0.000002", "0.00001")},
+					})
+					return
+				}
+				w.Header().Set("Content-Type", tc.ctype)
+				_, _ = io.WriteString(w, tc.respBody)
+			})
+			p := newProxyWithHandlers(t, config.Config{TRAPIKey: "k"}, nil, tr)
+			p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+
+			// Block the pricer worker and fill all 256 queue slots.
+			workerStarted := make(chan struct{})
+			unblockPricer := make(chan struct{})
+			p.pricer.enqueue(func() {
+				close(workerStarted)
+				<-unblockPricer
+			})
+			<-workerStarted
+			for range maxPendingPricing {
+				if !p.pricer.enqueue(func() {}) {
+					t.Fatal("failed to fill pricing queue")
+				}
+			}
+
+			// Queue is full; request must price inline instead of dropping cost.
+			resp, body := postChat(t, p, tc.reqBody, "")
+			if resp.StatusCode != http.StatusOK {
+				close(unblockPricer)
+				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+			}
+			got := p.savings.TodayCloudSpendMicro(now)
+			close(unblockPricer)
+			p.pricer.wait()
+			if got != tc.wantMicro {
+				t.Fatalf("spend while pricing queue full = %d, want %d", got, tc.wantMicro)
+			}
+		})
 	}
 }

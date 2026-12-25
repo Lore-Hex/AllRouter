@@ -73,6 +73,12 @@ func Env(name string) string {
 // Header returns a response header name such as "X-AllRouter-Route".
 func Header(name string) string { return active.HeaderPrefix + name }
 
+// Headers returns every product's name for a response header, so automatic
+// server discovery skips both AllRouter and BurstyRouter.
+func Headers(name string) []string {
+	return []string{AllRouter.HeaderPrefix + name, BurstyRouter.HeaderPrefix + name}
+}
+
 // Metric returns a metric name such as "allrouter_requests_total".
 func Metric(name string) string { return active.MetricPrefix + name }
 

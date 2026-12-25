@@ -162,9 +162,13 @@ func probeServer(ctx context.Context, probe Probe, timeout time.Duration, client
 		return Result{}, err
 	}
 	defer resp.Body.Close()
-	if skipSelf && resp.Header.Get(brand.Header("Proxy")) != "" {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return Result{}, fmt.Errorf("%s is this program", config.DisplayURL(baseURL))
+	if skipSelf {
+		for _, hdr := range brand.Headers("Proxy") {
+			if resp.Header.Get(hdr) != "" {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				return Result{}, fmt.Errorf("%s is this program", config.DisplayURL(baseURL))
+			}
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

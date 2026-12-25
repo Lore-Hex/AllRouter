@@ -107,16 +107,17 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 
 	pool.refreshModels(localModelsTTL, fetchLocalModelIDs)
 	var (
-		failure  *localFailure
-		relisted bool
-		tried    = make(map[*localBackend]bool, len(pool.backends))
-		deadline time.Time
-		mayskip  = s.cfg.BurstOnError && s.canBurst(decision)
+		failure    *localFailure
+		relisted   bool
+		cloudTried bool
+		tried      = make(map[*localBackend]bool, len(pool.backends))
+		deadline   time.Time
 	)
 	if s.cfg.LocalQueueWait > 0 {
 		deadline = time.Now().Add(s.cfg.LocalQueueWait)
 	}
 	for {
+		mayskip := !cloudTried && s.cfg.BurstOnError && s.canBurst(decision)
 		var wait time.Duration
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
@@ -132,10 +133,10 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 			continue
 		}
 		if slot != localSlotAcquired {
-			s.finishLocal(w, r, decision, ep, failure, slot)
+			s.finishLocal(w, r, decision, ep, failure, slot, &cloudTried)
 			return
 		}
-		next := s.tryLocal(w, r, pool, decision, body, ep, backend)
+		next := s.tryLocal(w, r, pool, decision, body, ep, backend, &cloudTried)
 		if next == nil {
 			return
 		}
@@ -147,14 +148,14 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 }
 
 // finishLocal handles a request that no local server could take.
-func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, failure *localFailure, slot localSlotResult) {
+func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, failure *localFailure, slot localSlotResult, cloudTried *bool) {
 	writeErr := errorsFor(ep.family)
 	if slot == localSlotFull && failure != nil && failure.status == 0 {
 		failure = nil
 	}
 	if failure == nil {
 		if slot == localSlotFull {
-			if s.burst(w, r, decision, ep, policy.ReasonBurstFull, nil) {
+			if s.burst(w, r, decision, ep, policy.ReasonBurstFull, cloudTried) {
 				return
 			}
 			w.Header().Set("Retry-After", "1")
@@ -162,7 +163,7 @@ func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision po
 			return
 		}
 		if slot == localSlotNoModel {
-			if s.cfg.BurstOnError && s.burst(w, r, decision, ep, policy.ReasonBurstError, nil) {
+			if s.cfg.BurstOnError && s.burst(w, r, decision, ep, policy.ReasonBurstError, cloudTried) {
 				return
 			}
 			writeErr(w, policy.RouteLocal, decision.Reason, http.StatusNotFound, "model_not_found", fmt.Sprintf("no local server has the model %s", localModelName(decision)), "invalid_request_error")
@@ -170,7 +171,7 @@ func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision po
 		}
 		failure = &localFailure{reason: policy.ReasonBurstError, message: "local server is not reachable"}
 	}
-	if s.cfg.BurstOnError && s.burst(w, r, decision, ep, failure.reason, nil) {
+	if s.cfg.BurstOnError && s.burst(w, r, decision, ep, failure.reason, cloudTried) {
 		return
 	}
 	if failure.status == 0 {
@@ -188,7 +189,7 @@ func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision po
 
 // tryLocal sends the request to one server. It returns nil once the client has
 // been answered (or has gone away), or the failure for the caller to handle.
-func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPool, decision policy.Decision, body []byte, ep localEndpoint, backend *localBackend) *localFailure {
+func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPool, decision policy.Decision, body []byte, ep localEndpoint, backend *localBackend, cloudTried *bool) *localFailure {
 	s.stats.inFlightLocal.Add(1)
 	var once sync.Once
 	release := func() {
@@ -212,7 +213,7 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		result  localFirstByteResult
 		attempt *localFirstByteAttempt
 	)
-	if after := s.hedgeAfter(decision); after > 0 {
+	if after := s.hedgeAfter(decision); after > 0 && !*cloudTried {
 		attempt = startLocalFirstByteAttempt(ctx, post)
 		result = attempt.waitWithin(after)
 	} else {
@@ -228,15 +229,15 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		}
 	}
 	if result.slow {
-		abandon := func() {
-			cancel()
-			attempt.closeWhenDone()
-			release()
+		if resolved, ok := s.allowBurst(r.Context(), decision, ep.family, cloudTried); ok {
+			select {
+			case result = <-attempt.done:
+			default:
+				return s.raceSlowBurst(w, r, pool, backend, resolved, ep, attempt, cancel, release, cloudTried)
+			}
+		} else {
+			result = attempt.wait()
 		}
-		if s.burst(w, r, decision, ep, policy.ReasonBurstSlow, abandon) {
-			return nil
-		}
-		result = attempt.wait()
 	}
 	if r.Context().Err() != nil {
 		if result.resp != nil {
@@ -244,41 +245,150 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		}
 		return nil
 	}
-	if result.err != nil {
-		if result.resp != nil {
-			_ = result.resp.Body.Close()
-		}
-		if !result.errAfterResponse {
-			pool.connectFailed(backend)
-		}
-		return &localFailure{reason: policy.ReasonBurstError, message: localErrorMessage(result.err)}
-	}
-	pool.connected(backend)
-
-	resp := result.resp
-	defer func() { _ = resp.Body.Close() }()
-	var stop *time.Timer
-	if resp.StatusCode >= 400 {
-		stop = time.AfterFunc(s.errorBodyTimeout, cancel)
-	}
-	reason, err := classifyLocalResponse(resp, localModelName(decision))
-	if err != nil {
-		if stop != nil {
-			stop.Stop()
-		}
+	if fail := s.finishLocalAttempt(pool, backend, decision, result); fail != nil {
 		if r.Context().Err() != nil {
 			return nil
 		}
+		return fail
+	}
+	defer func() { _ = result.resp.Body.Close() }()
+	ep.respond(w, r, result.resp, decision, result.serverUsage)
+	return nil
+}
+
+type cloudAttemptResult struct {
+	resp *http.Response
+	err  error
+}
+
+// raceSlowBurst runs the cloud request alongside a still-running slow local
+// attempt and serves whichever produces a usable answer first. A local failure
+// does not cancel the cloud request, and exactly one side wins via select.
+func (s *Server) raceSlowBurst(
+	w http.ResponseWriter,
+	r *http.Request,
+	pool *localPool,
+	backend *localBackend,
+	decision policy.Decision,
+	ep localEndpoint,
+	attempt *localFirstByteAttempt,
+	cancelLocal context.CancelFunc,
+	releaseLocal func(),
+	cloudTried *bool,
+) *localFailure {
+	writeErr := errorsFor(ep.family)
+	cloudBody, cloudModel, stripUsageEvent, err := s.prepareCloudBody(decision.TRBody, decision.View.Stream, ep.family, decision)
+	if err != nil {
+		cancelLocal()
+		attempt.closeWhenDone()
+		writeErr(w, policy.RouteTrustedRouter, policy.ReasonBurstSlow, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
+		return nil
+	}
+	*cloudTried = true
+	cloudCtx, cancelCloud := context.WithCancel(r.Context())
+	defer cancelCloud()
+	cloudCh := make(chan cloudAttemptResult, 1)
+	go func() {
+		resp, err := s.tr.RawPost(cloudCtx, ep.trPath, cloudBody, r.Header)
+		cloudCh <- cloudAttemptResult{resp: resp, err: err}
+	}()
+
+	closeCloudWhenDone := func(ch <-chan cloudAttemptResult) {
+		if ch == nil {
+			return
+		}
+		go func() {
+			if cr := <-ch; cr.resp != nil {
+				_ = cr.resp.Body.Close()
+			}
+		}()
+	}
+
+	localCh := attempt.done
+	var localFail *localFailure
+	for localCh != nil || cloudCh != nil {
+		select {
+		case res := <-localCh:
+			localCh = nil
+			if r.Context().Err() != nil {
+				if res.resp != nil {
+					_ = res.resp.Body.Close()
+				}
+				cancelCloud()
+				closeCloudWhenDone(cloudCh)
+				return nil
+			}
+			fail := s.finishLocalAttempt(pool, backend, decision, res)
+			if fail != nil {
+				if r.Context().Err() != nil {
+					cancelCloud()
+					closeCloudWhenDone(cloudCh)
+					return nil
+				}
+				// A local failure leaves the cloud request running; free the
+				// local slot now instead of holding it while cloud answers.
+				releaseLocal()
+				localFail = fail
+				continue
+			}
+			// Local answered before cloud headers: cancel cloud and serve local.
+			cancelCloud()
+			closeCloudWhenDone(cloudCh)
+			defer func() { _ = res.resp.Body.Close() }()
+			ep.respond(w, r, res.resp, decision, res.serverUsage)
+			return nil
+
+		case cr := <-cloudCh:
+			cloudCh = nil
+			if cr.err != nil {
+				cancelCloud()
+				if r.Context().Err() != nil {
+					cancelLocal()
+					if localCh != nil {
+						attempt.closeWhenDone()
+					}
+					return nil
+				}
+				logf("cloud: unreachable during %s: %s", policy.ReasonBurstSlow, localErrorMessage(cr.err))
+				continue
+			}
+			// Cloud answered first: give up the local attempt and free its slot.
+			cancelLocal()
+			if localCh != nil {
+				attempt.closeWhenDone()
+			}
+			releaseLocal()
+			s.stats.countBurst(policy.ReasonBurstSlow)
+			s.serveCloudResponse(w, r, cr.resp, policy.ReasonBurstSlow, ep.family, decision, cloudBody, cloudModel, stripUsageEvent)
+			return nil
+		}
+	}
+	return localFail
+}
+
+// finishLocalAttempt evaluates a completed local attempt. It returns nil when
+// res.resp is ready to serve to the client, or a localFailure with any error
+// body read and closed so the server slot can be freed immediately.
+func (s *Server) finishLocalAttempt(pool *localPool, backend *localBackend, decision policy.Decision, res localFirstByteResult) *localFailure {
+	if res.err != nil {
+		if res.resp != nil {
+			_ = res.resp.Body.Close()
+		}
+		if !res.errAfterResponse {
+			pool.connectFailed(backend)
+		}
+		return &localFailure{reason: policy.ReasonBurstError, message: localErrorMessage(res.err)}
+	}
+	pool.connected(backend)
+	resp := res.resp
+	reason, err := classifyLocalResponse(resp, localModelName(decision))
+	if err != nil {
+		_ = resp.Body.Close()
 		return &localFailure{reason: policy.ReasonBurstError, message: localErrorMessage(err)}
 	}
 	if reason != "" {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		if stop != nil {
-			stop.Stop()
-		}
-		if r.Context().Err() != nil {
-			return nil
-		}
+		_ = resp.Body.Close()
 		return &localFailure{
 			reason:  reason,
 			status:  resp.StatusCode,
@@ -287,11 +397,64 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 			message: fmt.Sprintf("local upstream returned status %d", resp.StatusCode),
 		}
 	}
-	if stop != nil {
-		stop.Stop()
-	}
-	ep.respond(w, r, resp, decision, result.serverUsage)
 	return nil
+}
+
+// postLocal sends one request to a local server and, when the server answers
+// with an error status, bounds how long reading that body may take from the
+// moment headers arrive until the body reaches EOF or is closed.
+func (s *Server) postLocal(ctx context.Context, do func(context.Context) (*http.Response, error)) (*http.Response, error) {
+	callCtx, cancel := context.WithCancel(ctx)
+	resp, err := do(callCtx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	orig := resp.Body
+	var stop func() bool
+	if resp.StatusCode >= 400 {
+		timer := time.AfterFunc(s.localErrorTimeout(), func() {
+			cancel()
+			_ = orig.Close()
+		})
+		stop = timer.Stop
+	}
+	resp.Body = &localResponseBody{ReadCloser: orig, stop: stop, cancel: cancel}
+	return resp, nil
+}
+
+func (s *Server) localErrorTimeout() time.Duration {
+	if s.errorBodyTimeout > 0 {
+		return s.errorBodyTimeout
+	}
+	return localErrorBodyTimeout
+}
+
+type localResponseBody struct {
+	io.ReadCloser
+	stop   func() bool
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *localResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF && b.stop != nil {
+		b.stop()
+	}
+	return n, err
+}
+
+func (b *localResponseBody) Close() error {
+	var err error
+	b.once.Do(func() {
+		if b.stop != nil {
+			b.stop()
+		}
+		b.cancel()
+		err = b.ReadCloser.Close()
+	})
+	return err
 }
 
 func localModelName(decision policy.Decision) string {
@@ -320,13 +483,18 @@ func (s *Server) cloudKnowsModel(model string) bool {
 	}
 	trimmed := strings.TrimSpace(model)
 	base := stripCloudModelSuffix(trimmed)
+	sawID := false
 	for _, entry := range s.models.data {
 		id, _ := entry["id"].(string)
+		if id == "" {
+			continue
+		}
+		sawID = true
 		if id == trimmed || (base != trimmed && id == base) {
 			return true
 		}
 	}
-	return false
+	return !sawID
 }
 
 func stripCloudModelSuffix(model string) string {
@@ -343,30 +511,85 @@ func (s *Server) canBurst(decision policy.Decision) bool {
 		s.cloudMode() == config.CloudAuto && !s.cloudBudgetExhausted()
 }
 
-// burst moves a request to the cloud if policy allows it. It returns true when
-// the cloud took over (or the client went away), and false when the caller
-// should keep what the local side has to say. abandon, if non-nil, gives up an
-// in-flight slow local attempt once the cloud has answered.
-func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, reason policy.Reason, abandon func()) bool {
-	if decision.Reason == policy.ReasonForced || s.tr == nil {
-		return false
+func (s *Server) hasCloudModels() bool {
+	s.models.mu.Lock()
+	defer s.models.mu.Unlock()
+	return s.models.hasData
+}
+
+// resolveBurstModel checks an unaliased slashed model against the cloud's
+// model list right before moving on. When the list is not yet in memory it
+// fetches it once (time-limited via cachedTrustedRouterModels); if that fails,
+// bursting proceeds as before.
+func (s *Server) resolveBurstModel(ctx context.Context, decision policy.Decision, endpoint endpointFamily) (policy.Decision, bool) {
+	if decision.AliasKey != "" || decision.TRModel != decision.View.Model || !strings.Contains(decision.View.Model, "/") {
+		return decision, true
+	}
+	if !s.hasCloudModels() {
+		if _, err := s.cachedTrustedRouterModels(ctx); err != nil {
+			return decision, true
+		}
+	}
+	if s.cloudKnowsModel(decision.View.Model) {
+		return decision, true
+	}
+	if endpointSupportsModelFallback(endpoint) {
+		if fallback := strings.TrimSpace(s.cfg.BurstFallbackModel); fallback != "" {
+			if body, err := policy.ReplaceTopLevelString(decision.TRBody, "model", fallback); err == nil {
+				decision.TRBody = body
+				decision.TRModel = fallback
+				return decision, true
+			}
+		}
+	}
+	s.stats.burstsSkippedUnmapped.Add(1)
+	return decision, false
+}
+
+// allowBurst checks policy, mode, budget, and the one-cloud-attempt-per-request
+// rule right before moving a request to the cloud.
+func (s *Server) allowBurst(ctx context.Context, decision policy.Decision, endpoint endpointFamily, cloudTried *bool) (policy.Decision, bool) {
+	if (cloudTried != nil && *cloudTried) || decision.Reason == policy.ReasonForced || s.tr == nil {
+		return decision, false
 	}
 	if !decision.BurstAllowed {
 		if decision.BurstSkippedUnmapped {
 			s.stats.burstsSkippedUnmapped.Add(1)
 		}
-		return false
+		return decision, false
 	}
 	if s.cloudMode() != config.CloudAuto {
 		s.stats.cloudBlockedMode.Add(1)
-		return false
+		return decision, false
 	}
 	// With the day's budget spent, what the local server said is more useful
 	// than "come back tomorrow": it may be free again in a second.
 	if s.blockedByBudget() {
+		return decision, false
+	}
+	decision, ok := s.resolveBurstModel(ctx, decision, endpoint)
+	if !ok {
+		return decision, false
+	}
+	if s.cloudMode() != config.CloudAuto {
+		s.stats.cloudBlockedMode.Add(1)
+		return decision, false
+	}
+	return decision, true
+}
+
+// burst moves a request to the cloud if policy allows it. It returns true when
+// the cloud took over (or the client went away), and false when the caller
+// should keep what the local side has to say.
+func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, reason policy.Reason, cloudTried *bool) bool {
+	resolved, ok := s.allowBurst(r.Context(), decision, ep.family, cloudTried)
+	if !ok {
 		return false
 	}
-	return s.tryTrustedRouter(w, r, ep.trPath, decision.TRBody, decision.View.Stream, reason, ep.family, decision, true, abandon)
+	if cloudTried != nil {
+		*cloudTried = true
+	}
+	return s.tryTrustedRouter(w, r, ep.trPath, resolved.TRBody, resolved.View.Stream, reason, ep.family, resolved, true)
 }
 
 // hedgeAfter is how long to wait for the first local byte of a stream before
@@ -460,7 +683,8 @@ func classifyLocalResponse(resp *http.Response, model string) (policy.Reason, er
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return policy.ReasonBurstError, nil
-	case resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusBadRequest, resp.StatusCode == http.StatusRequestEntityTooLarge:
+	case resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusBadRequest,
+		resp.StatusCode == http.StatusUnprocessableEntity, resp.StatusCode == http.StatusRequestEntityTooLarge:
 	default:
 		return "", nil
 	}
