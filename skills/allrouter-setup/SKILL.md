@@ -53,7 +53,7 @@ allrouter -local-slow-after 20s                       # move to the cloud when a
 allrouter -cloud=off                                  # use only your own servers
 ```
 
-The longest matching alias wins. So look at `ALLROUTER_ALIASES` first: if an alias there names a Claude model exactly, it must point to a model that the server has now, or `claude-*` won't help for that name.
+An alias for one exact name wins over `claude-*`. So look at `ALLROUTER_ALIASES` first: if an alias there names a Claude model exactly, it must point to a model that the server has now, or `claude-*` won't help for that name.
 
 The [guide](https://github.com/Lore-Hex/AllRouter/blob/main/docs/GUIDE.md) has the rest, including settings for Codex and Claude Desktop.
 
