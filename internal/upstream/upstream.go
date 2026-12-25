@@ -277,11 +277,17 @@ func (t *TrustedRouter) Close() {
 	}
 }
 
-// ErrNoModelList means the upstream works but has no /models endpoint.
+// ErrNoModelList means that the upstream works, but its models have to be read
+// from the public list.
 var ErrNoModelList = errors.New("upstream has no model list")
 
 // Models lists the cloud upstream's own models at the configured base URL.
 func (t *TrustedRouter) Models(ctx context.Context) ([]map[string]any, error) {
+	if t.opts.VerifyCloud == config.VerifyCloudAlways {
+		// The list is public, so the caller reads it there instead of showing
+		// the key on a connection that is not verified.
+		return nil, ErrNoModelList
+	}
 	ctx, cancel := context.WithTimeout(ctx, defaultModelsTimeout)
 	defer cancel()
 

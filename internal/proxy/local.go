@@ -79,12 +79,16 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 		return
 	}
 	if ep.family == endpointChatCompletions {
-		var err error
-		body, err = policy.PrepareChatBody(body, decision.View.Stream)
+		var (
+			err        error
+			addedUsage bool
+		)
+		body, addedUsage, err = policy.PrepareChatBody(body, decision.View.Stream)
 		if err != nil {
 			writeErr(w, policy.RouteLocal, decision.Reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 			return
 		}
+		ep.respond = s.respondLocal(ep.family, addedUsage)
 	}
 
 	pool.refreshModels(localModelsTTL, fetchLocalModelIDs)
@@ -271,18 +275,6 @@ func localErrorMessage(err error) string {
 	return err.Error()
 }
 
-// burstAllowed reports whether policy and the in-memory cloud model list allow
-// this request to move to the cloud.
-func (s *Server) burstAllowed(decision policy.Decision) bool {
-	if !decision.BurstAllowed {
-		return false
-	}
-	if decision.AliasKey == "" && decision.TRModel == decision.View.Model && !s.cloudKnowsModel(decision.TRModel) {
-		return false
-	}
-	return true
-}
-
 // cloudKnowsModel reports whether the cached cloud model list holds model (or
 // its base name without a routing suffix like ":nitro"). When no list is in
 // memory it returns true without fetching.
@@ -313,19 +305,19 @@ func stripCloudModelSuffix(model string) string {
 
 // canBurst reports whether this request may move to the cloud at all.
 func (s *Server) canBurst(decision policy.Decision) bool {
-	return decision.Reason != policy.ReasonForced && s.tr != nil && s.burstAllowed(decision) &&
+	return decision.Reason != policy.ReasonForced && s.tr != nil && decision.BurstAllowed &&
 		s.cloudMode() == config.CloudAuto && !s.cloudBudgetExhausted()
 }
 
 // burst moves a request to the cloud if policy allows it. It returns true when
-// the client has been answered, which includes a budget refusal. before runs
-// just ahead of the cloud call, to give the local slot back first.
+// the client has been answered. before runs just ahead of the cloud call, to
+// give the local slot back first.
 func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.Decision, ep localEndpoint, reason policy.Reason, before func()) bool {
 	if decision.Reason == policy.ReasonForced || s.tr == nil {
 		return false
 	}
-	if !s.burstAllowed(decision) {
-		if decision.BurstSkippedUnmapped || decision.BurstAllowed {
+	if !decision.BurstAllowed {
+		if decision.BurstSkippedUnmapped {
 			s.stats.burstsSkippedUnmapped.Add(1)
 		}
 		return false
@@ -334,20 +326,13 @@ func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.D
 		s.stats.cloudBlockedMode.Add(1)
 		return false
 	}
-	// Waiting for tomorrow's cloud budget cannot make an oversized prompt fit
-	// locally; let the caller return the local context-overflow error instead.
-	if reason == policy.ReasonBurstContext && s.cloudBudgetExhausted() {
-		s.stats.cloudBlockedBudget.Add(1)
-		if s.cloud != nil {
-			s.cloud.LogBudgetBlockOnce(time.Now().UTC(), s.cfg.MaxCloudSpendMicro)
-		}
+	// With the day's budget spent, what the local server said is more useful
+	// than "come back tomorrow": it may be free again in a second.
+	if s.blockedByBudget() {
 		return false
 	}
 	if before != nil {
 		before()
-	}
-	if s.writeCloudBudgetBlockIfNeeded(w, reason, errorsFor(ep.family)) {
-		return true
 	}
 	s.stats.countBurst(reason)
 	s.serveTrustedRouterRaw(w, r, ep.trPath, decision.TRBody, decision.View.Stream, reason, ep.family, decision)

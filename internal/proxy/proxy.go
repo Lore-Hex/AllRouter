@@ -299,7 +299,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			resp, err := backend.upstream.Chat(ctx, body, header)
 			return resp, nil, err
 		},
-		respond: s.respondLocal(endpointChatCompletions),
+		respond: s.respondLocal(endpointChatCompletions, false),
 	})
 }
 
@@ -307,7 +307,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	s.handleLocalCapable(w, r, localEndpoint{
 		family:  endpointResponses,
 		trPath:  trResponsesPath,
-		respond: s.respondLocal(endpointResponses),
+		respond: s.respondLocal(endpointResponses, false),
 	})
 }
 
@@ -319,7 +319,7 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			resp, err := backend.upstream.Embeddings(ctx, body, header)
 			return resp, nil, err
 		},
-		respond: s.respondLocal(endpointEmbeddings),
+		respond: s.respondLocal(endpointEmbeddings, false),
 	})
 }
 
@@ -338,6 +338,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	decision, err := policy.Decide(raw, s.localPool() != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
+		CloudHasModel:      s.cloudKnowsModel,
 	})
 	if err != nil {
 		var configErr *policy.ConfigError
@@ -411,6 +412,7 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 	decision, err := policy.Decide(raw, s.localPool() != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
+		CloudHasModel:      s.cloudKnowsModel,
 	})
 	if err != nil {
 		var configErr *policy.ConfigError
@@ -444,9 +446,9 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 	}
 }
 
-func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision, func() usageCapture) {
+func (s *Server) respondLocal(family endpointFamily, stripUsageEvent bool) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision, func() usageCapture) {
 	return func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision, serverUsage func() usageCapture) {
-		s.serveResponse(w, r, resp, policy.RouteLocal, decision.Reason, family, decision, answerMeta{serverUsage: serverUsage})
+		s.serveResponse(w, r, resp, policy.RouteLocal, decision.Reason, family, decision, answerMeta{serverUsage: serverUsage, stripUsageEvent: stripUsageEvent})
 	}
 }
 
@@ -487,7 +489,7 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 	stripUsageEvent := false
 	if endpoint == endpointChatCompletions && requestStream {
 		var err error
-		cloudBody, stripUsageEvent, err = ensureCloudStreamUsage(cloudBody)
+		cloudBody, stripUsageEvent, err = policy.AskForStreamUsage(cloudBody)
 		if err != nil {
 			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 			return
@@ -532,39 +534,6 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 	})
 }
 
-// ensureCloudStreamUsage asks the cloud for usage on streamed chat completions
-// while keeping any other client stream_options and leaving the rest of the
-// body byte-for-byte unchanged. stripUsageEvent is true when the client did not
-// already ask for include_usage: true.
-func ensureCloudStreamUsage(body []byte) ([]byte, bool, error) {
-	var req struct {
-		StreamOptions json.RawMessage `json:"stream_options"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return nil, false, err
-	}
-	trimmed := bytes.TrimSpace(req.StreamOptions)
-	if !hasJSONValue(trimmed) {
-		updated, err := policy.InjectTopLevelObject(body, "stream_options", []byte(`{"include_usage":true}`))
-		return updated, true, err
-	}
-	if trimmed[0] != '{' {
-		return body, false, nil
-	}
-	var rawOpts map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawOpts); err == nil {
-		if val, ok := rawOpts["include_usage"]; ok && bytes.Equal(bytes.TrimSpace(val), []byte("true")) {
-			return body, false, nil
-		}
-	}
-	updatedOpts, err := policy.InjectTopLevelObject(trimmed, "include_usage", []byte("true"))
-	if err != nil {
-		return body, false, nil
-	}
-	updated, err := policy.InjectTopLevelObject(body, "stream_options", updatedOpts)
-	return updated, true, err
-}
-
 func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, writeErr errorWriter) bool {
 	if s.cloud == nil {
 		return false
@@ -590,21 +559,10 @@ func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason polic
 }
 
 func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, writeErr errorWriter) bool {
-	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
+	if !s.blockedByBudget() {
 		return false
 	}
-	// The cost of an earlier answer may still be waiting for a price. Lookups
-	// are time-limited, and TrustedRouter's answers name their cost anyway.
-	s.pricer.wait()
-	now := s.now().UTC()
-	if !s.savings.BudgetExhausted(s.cfg.MaxCloudSpendMicro, now) {
-		return false
-	}
-	s.stats.cloudBlockedBudget.Add(1)
-	if s.cloud != nil {
-		s.cloud.LogBudgetBlockOnce(now, s.cfg.MaxCloudSpendMicro)
-	}
-	w.Header().Set("Retry-After", strconv.FormatInt(retryAfterUTCMidnight(now), 10))
+	w.Header().Set("Retry-After", strconv.FormatInt(retryAfterUTCMidnight(s.now().UTC()), 10))
 	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_budget_exhausted", "daily cloud spend budget exhausted", "cloud_budget_exhausted")
 	return true
 }
@@ -712,6 +670,29 @@ func (s *Server) logSavingsSummary() {
 	}
 	saved, cloudSpend, ref := s.savings.Totals()
 	logf("savings: served %.0f%% locally, saved $%s (ref: %s), cloud spend $%s", s.stats.localShare()*100, formatUSDLog(saved), ref, formatUSDLog(cloudSpend))
+}
+
+// blockedByBudget is the check right before a cloud request: it takes in every
+// cost known so far, and counts the refusal if there is one.
+func (s *Server) blockedByBudget() bool {
+	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
+		return false
+	}
+	// The cost of an earlier answer may still be waiting for a price. Lookups
+	// are time-limited, and TrustedRouter's answers name their cost anyway.
+	s.pricer.wait()
+	// Other copies running on this computer share the limit through the file.
+	if err := s.savings.FlushIfDirty(); err != nil {
+		logf("savings: %v", err)
+	}
+	if !s.cloudBudgetExhausted() {
+		return false
+	}
+	s.stats.cloudBlockedBudget.Add(1)
+	if s.cloud != nil {
+		s.cloud.LogBudgetBlockOnce(s.now().UTC(), s.cfg.MaxCloudSpendMicro)
+	}
+	return true
 }
 
 func (s *Server) cloudBudgetExhausted() bool {

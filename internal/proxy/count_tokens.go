@@ -47,6 +47,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	decision, err := policy.Decide(raw, pool != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
+		CloudHasModel:      s.cloudKnowsModel,
 	})
 	if err != nil {
 		var configErr *policy.ConfigError

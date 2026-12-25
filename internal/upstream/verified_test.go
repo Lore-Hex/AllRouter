@@ -177,11 +177,13 @@ func TestVerifyCloudAlwaysAndStartupErrors(t *testing.T) {
 	if ordinaryHits.Load() != 0 || verifiedHits.Load() != 1 {
 		t.Fatalf("ordinary=%d verified=%d, want 0 and 1", ordinaryHits.Load(), verifiedHits.Load())
 	}
-	if _, err := tr.Models(context.Background()); err != nil {
-		t.Fatalf("Models() error = %v", err)
+	// The key must not go out on an ordinary connection, not even for the model
+	// list. ErrNoModelList sends the caller to the public one.
+	if _, err := tr.Models(context.Background()); !errors.Is(err, ErrNoModelList) {
+		t.Fatalf("Models() error = %v, want ErrNoModelList", err)
 	}
-	if ordinaryHits.Load() != 1 {
-		t.Fatalf("ordinaryHits after Models = %d, want 1", ordinaryHits.Load())
+	if ordinaryHits.Load() != 0 {
+		t.Fatalf("ordinary requests after Models = %d, want 0", ordinaryHits.Load())
 	}
 
 	// Startup errors: custom base URL with always, and invalid verify-cloud mode.

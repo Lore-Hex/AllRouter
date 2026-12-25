@@ -87,19 +87,19 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | Setting | Effect |
 | --- | --- |
 | `-cloud=auto` | Overflow moves to the cloud (default) |
-| `-cloud=explicit` | Only requests that ask for the cloud go there |
+| `-cloud=explicit` | Only requests that name a cloud provider (`provider.only` or `provider.order`) go there. A model name alone is not enough |
 | `-cloud=off` | Nothing goes to the cloud |
-| `-max-cloud-spend 5` | Stop cloud requests after $5 per day (UTC). They get status 429 until midnight UTC |
+| `-max-cloud-spend 5` | Stop using the cloud after $5 per day (UTC). Local servers go on as before; a request that only the cloud can answer gets status 429 until midnight UTC |
 | `-local-slow-after 20s` | Move a stream on if there is no first token after 20 seconds. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
 
-The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. If you use another cloud service, cost is estimated from TrustedRouter's price list, and models it doesn't list count as free, so set a limit there as well.
+The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. If you use another cloud service, cost is estimated from TrustedRouter's price list, and models it doesn't list count as free, so set a limit there as well.
 
 `kill -HUP` on the process turns the cloud off, and once more turns it on again.
 
 To use another OpenAI-compatible service: `-tr-base-url https://example.com/v1 -tr-api-key …`. Your key is only ever sent to that address.
 
-**Verified connections.** Confidential models (such as `trustedrouter/e2e`, `trustedrouter/confidential`, `trustedrouter/verified`, `trustedrouter/trusted`, or `provider.min_privacy`) are sent only over an attested connection; pass `-verify-cloud=always` to require one for every cloud inference request. Without `-cloud-image sha256:…`, AllRouter reads the accepted gateway builds from TrustedRouter's public release page, so you trust TrustedRouter's page for which build is right, and the check then proves that this build runs in a confidential machine and that your connection ends inside it. The proof is repeated on every request, which adds about a second.
+**Verified connections.** Confidential models (such as `trustedrouter/e2e`, `trustedrouter/confidential`, `trustedrouter/verified`, `trustedrouter/trusted`, or `provider.min_privacy`) are sent only over an attested connection; pass `-verify-cloud=always` to require one for every cloud request; your key is then never sent any other way. Without `-cloud-image sha256:…`, AllRouter reads the accepted gateway builds from TrustedRouter's public release page, so you trust TrustedRouter's page for which build is right, and the check then proves that this build runs in a confidential machine and that your connection ends inside it. The proof is repeated on every request, which adds about a second.
 
 **Backups.** With `-preset backuprouter` (which turns off automatic local search unless `-local-url` is given), or with `-backup-model` given one or more times, cloud requests carry a list of models to try in order when every provider of the first one is down. A `models` list in the request itself wins over yours. You can change the list in the dashboard while AllRouter runs; it is saved in `~/.config/allrouter/config.json`.
 

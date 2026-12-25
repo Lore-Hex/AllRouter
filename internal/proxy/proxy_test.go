@@ -3706,7 +3706,7 @@ func newProxyWithTransports(t *testing.T, cfg config.Config, localTransport, trT
 		cfg.Cloud = config.CloudAuto
 	}
 
-	server := &Server{cfg: cfg, stats: newStats(), savings: newSavingsMeter(""), cloud: newCloudControl(cfg.Cloud)}
+	server := &Server{cfg: cfg, stats: newStats(), savings: newSavingsMeter(cfg.StateFile), cloud: newCloudControl(cfg.Cloud)}
 	t.Cleanup(server.pricer.wait)
 	if cfg.LocalURL != "" {
 		local, err := upstream.NewLocalWithHTTPClient(cfg.LocalURL, &http.Client{Transport: localTransport})

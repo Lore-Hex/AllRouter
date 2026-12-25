@@ -127,6 +127,10 @@ type RequestView struct {
 type Options struct {
 	Aliases            map[string]string
 	BurstFallbackModel string
+	// CloudHasModel reports whether the cloud lists a model. A name with a
+	// slash may as well be local, such as vLLM's "Qwen/Qwen3-8B". Nil means the
+	// list is not known.
+	CloudHasModel func(model string) bool
 }
 
 // Decision is a policy decision plus the body bytes to forward.
@@ -191,7 +195,7 @@ func Decide(raw []byte, hasLocal, hasTrustedRouter bool, options ...Options) (De
 		decision.Route = RouteLocal
 		decision.Reason = reason
 		if reason == ReasonPolicy && hasTrustedRouter {
-			if err := applyBurstPolicy(&decision, raw, view, aliased, opts.BurstFallbackModel); err != nil {
+			if err := applyBurstPolicy(&decision, raw, view, aliased, opts); err != nil {
 				return Decision{}, err
 			}
 		}
@@ -286,18 +290,12 @@ func localForwardBody(raw []byte, view RequestView, aliasTarget string) ([]byte,
 // PrepareChatBody applies chat-completions-only rewrites to a local request
 // body: folding max_tokens aliases and asking streamed responses for usage.
 // Other APIs (Messages, Responses, Embeddings) must not receive these fields.
-func PrepareChatBody(raw []byte, stream bool) ([]byte, error) {
-	body, err := normalizeMaxTokens(raw)
-	if err != nil {
-		return nil, err
+func PrepareChatBody(raw []byte, stream bool) (body []byte, addedUsage bool, err error) {
+	body, err = normalizeMaxTokens(raw)
+	if err != nil || !stream {
+		return body, false, err
 	}
-	if stream {
-		body, err = injectStreamUsage(body)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return body, nil
+	return AskForStreamUsage(body)
 }
 
 // normalizeMaxTokens folds OpenAI's max_completion_tokens / max_output_tokens
@@ -358,27 +356,31 @@ func positiveIntToken(value []byte) (int64, bool) {
 	return n, true
 }
 
-func injectStreamUsage(raw []byte) ([]byte, error) {
+// AskForStreamUsage makes a streamed chat request ask for its token counts,
+// keeping any other stream_options. added is true when the client did not ask
+// itself, so the extra event must not reach it.
+func AskForStreamUsage(raw []byte) (body []byte, added bool, err error) {
+	existing, present, err := topLevelRawValue(raw, "stream_options")
+	if err != nil {
+		return nil, false, err
+	}
 	payload := []byte(`{"include_usage":true}`)
-	if existing, present, err := topLevelRawValue(raw, "stream_options"); err != nil {
-		return nil, err
-	} else if present && !isJSONNull(existing) {
+	if present && !isJSONNull(existing) {
 		var opts map[string]json.RawMessage
 		if err := json.Unmarshal(existing, &opts); err != nil {
-			// Leave malformed non-object stream_options untouched for the server.
-			return raw, nil
+			// Leave malformed non-object stream_options for the server to refuse.
+			return raw, false, nil
 		}
-		if opts == nil {
-			opts = map[string]json.RawMessage{}
+		if string(opts["include_usage"]) == "true" {
+			return raw, false, nil
 		}
-		opts["include_usage"] = json.RawMessage("true")
-		merged, err := json.Marshal(opts)
+		payload, err = InjectTopLevelObject(existing, "include_usage", []byte("true"))
 		if err != nil {
-			return nil, err
+			return raw, false, nil
 		}
-		payload = merged
 	}
-	return InjectTopLevelObject(raw, "stream_options", payload)
+	body, err = InjectTopLevelObject(raw, "stream_options", payload)
+	return body, true, err
 }
 
 func firstOptions(options []Options) Options {
@@ -426,12 +428,13 @@ func canBurstModel(model string, aliased bool, fallbackModel string) bool {
 	return aliased || cloudRoutableModel(model) || strings.TrimSpace(fallbackModel) != ""
 }
 
-func applyBurstPolicy(decision *Decision, raw []byte, view RequestView, aliased bool, fallbackModel string) error {
-	if aliased || cloudRoutableModel(view.Model) {
+func applyBurstPolicy(decision *Decision, raw []byte, view RequestView, aliased bool, opts Options) error {
+	inCloud := cloudRoutableModel(view.Model) && (opts.CloudHasModel == nil || opts.CloudHasModel(view.Model))
+	if aliased || inCloud {
 		decision.BurstAllowed = true
 		return nil
 	}
-	fallbackModel = strings.TrimSpace(fallbackModel)
+	fallbackModel := strings.TrimSpace(opts.BurstFallbackModel)
 	if fallbackModel == "" {
 		decision.BurstSkippedUnmapped = true
 		return nil

@@ -384,7 +384,7 @@ func TestPrepareChatBodyFoldsMaxTokensAliases(t *testing.T) {
 			if bytes.Contains(got.LocalBody, []byte(`"max_tokens":256`)) || bytes.Contains(got.LocalBody, []byte(`"max_tokens":128`)) {
 				t.Fatalf("Decide() leaked max_tokens into generic LocalBody: %s", got.LocalBody)
 			}
-			chatBody, err := PrepareChatBody(got.LocalBody, got.View.Stream)
+			chatBody, _, err := PrepareChatBody(got.LocalBody, got.View.Stream)
 			if err != nil {
 				t.Fatalf("PrepareChatBody() error = %v", err)
 			}
@@ -463,7 +463,7 @@ func TestPrepareChatBodyInjectsStreamUsageAndPreservesOtherFields(t *testing.T) 
 	if !bytes.Equal(got.TRBody, raw) {
 		t.Fatalf("TRBody = %s, want original %s", got.TRBody, raw)
 	}
-	chatBody, err := PrepareChatBody(got.LocalBody, got.View.Stream)
+	chatBody, _, err := PrepareChatBody(got.LocalBody, got.View.Stream)
 	if err != nil {
 		t.Fatalf("PrepareChatBody() error = %v", err)
 	}
@@ -471,7 +471,7 @@ func TestPrepareChatBodyInjectsStreamUsageAndPreservesOtherFields(t *testing.T) 
 
 	// An existing stream_options object keeps its other fields.
 	withOpts := []byte(`{"model":"llama3","stream":true,"stream_options":{"continuous_usage_stats":true,"include_usage":false,"extra":{"a":1}},"messages":[]}`)
-	merged, err := PrepareChatBody(withOpts, true)
+	merged, _, err := PrepareChatBody(withOpts, true)
 	if err != nil {
 		t.Fatalf("PrepareChatBody(existing stream_options) error = %v", err)
 	}
