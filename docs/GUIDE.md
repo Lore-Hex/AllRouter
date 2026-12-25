@@ -90,7 +90,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | `-cloud=explicit` | Only requests that name a cloud provider (`provider.only` or `provider.order`) go there. A model name alone is not enough |
 | `-cloud=off` | Nothing goes to the cloud |
 | `-max-cloud-spend 5` | Stop using the cloud after $5 per day (UTC). Local servers go on as before; a request that only the cloud can answer gets status 429 until midnight UTC |
-| `-local-slow-after 20s` | Also ask the cloud if there is no first token after 20 seconds, and use whichever answers first. Off by default |
+| `-local-slow-after 20s` | Also ask the cloud if there is no first token after 20 seconds, and use whichever answers first. An error from the cloud doesn't end the local attempt. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
 
 The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. The cost is estimated from TrustedRouter's price list when it isn't reported: when a request breaks off early, or when you use another cloud service. Models that are not on the list then count as free, so set a limit at that service as well.

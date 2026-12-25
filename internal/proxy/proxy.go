@@ -530,16 +530,7 @@ func (s *Server) serveCloudResponse(w http.ResponseWriter, r *http.Request, resp
 		// large 404 still yields any reported cloud cost before replacing it.
 		sniffed, err := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
 		if err != nil || !bodyMentionsModelNotFound(sniffed, cloudModel) {
-			if capture := extractUsageAndModel(sniffed); capture.HasUsage {
-				s.finishUsage(usageOutcome{
-					route:         policy.RouteTrustedRouter,
-					reason:        reason,
-					decision:      decision,
-					endpoint:      endpoint,
-					fallbackModel: cloudModel,
-					capture:       capture,
-				}, nil)
-			}
+			s.countUnusedCloudAnswer(sniffed, reason, endpoint, decision, cloudModel)
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
 			return
 		}
@@ -550,6 +541,21 @@ func (s *Server) serveCloudResponse(w http.ResponseWriter, r *http.Request, resp
 		cloudModel:      cloudModel,
 		stripUsageEvent: stripUsageEvent,
 	})
+}
+
+// countUnusedCloudAnswer counts what a cloud answer cost that the client does
+// not get to see.
+func (s *Server) countUnusedCloudAnswer(body []byte, reason policy.Reason, endpoint endpointFamily, decision policy.Decision, cloudModel string) {
+	if capture := extractUsageAndModel(body); capture.HasUsage {
+		s.finishUsage(usageOutcome{
+			route:         policy.RouteTrustedRouter,
+			reason:        reason,
+			decision:      decision,
+			endpoint:      endpoint,
+			fallbackModel: cloudModel,
+			capture:       capture,
+		}, nil)
+	}
 }
 
 // tryTrustedRouter sends a request to the cloud. When bursting is true and the
@@ -939,7 +945,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			}
 			if route == policy.RouteTrustedRouter && resp.StatusCode >= 200 && resp.StatusCode < 300 && !capture.HasUsage {
 				estPrompt := estimateRequestTokens(endpoint, meta.cloudBody)
-				estCompletion := estimateResponseTokens(endpoint, body)
+				estCompletion := estimateResponseTokens(body)
 				if estPrompt > 0 || estCompletion > 0 {
 					out.cutOffEstimate = true
 					out.estPrompt = estPrompt
@@ -1287,72 +1293,6 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 	if !s.pricer.enqueue(lookup) {
 		lookup()
 	}
-}
-
-// estimateResponseTokens estimates output tokens from the text in a 2xx JSON
-// cloud response that omitted usage, mirroring streamUsageScanner's fallback.
-func estimateResponseTokens(endpoint endpointFamily, body []byte) int64 {
-	if len(body) == 0 {
-		return 0
-	}
-	var est tokenEstimator
-	switch endpoint {
-	case endpointChatCompletions:
-		var resp struct {
-			Choices []struct {
-				Message struct {
-					Content          json.RawMessage `json:"content"`
-					ReasoningContent string          `json:"reasoning_content"`
-					Reasoning        string          `json:"reasoning"`
-					Refusal          string          `json:"refusal"`
-					ToolCalls        []chatToolCall  `json:"tool_calls"`
-				} `json:"message"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal(body, &resp) != nil {
-			return 0
-		}
-		for _, ch := range resp.Choices {
-			est.addOpenAIItems(ch.Message.Content, false, false)
-			est.addTexts(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.Refusal)
-			est.addToolCalls(ch.Message.ToolCalls)
-		}
-	case endpointMessages:
-		var resp struct {
-			Content any `json:"content"`
-		}
-		if json.Unmarshal(body, &resp) != nil {
-			return 0
-		}
-		est.addContent(resp.Content)
-	case endpointResponses:
-		var resp struct {
-			OutputText string `json:"output_text"`
-			Output     []struct {
-				Name, Arguments, Text, Refusal string
-				Content                        []struct{ Text, Refusal string }
-				Summary                        []struct{ Text string }
-			} `json:"output"`
-		}
-		if json.Unmarshal(body, &resp) != nil {
-			return 0
-		}
-		for _, item := range resp.Output {
-			est.addTexts(item.Name, item.Arguments, item.Text, item.Refusal)
-			for _, part := range item.Content {
-				est.addTexts(part.Text, part.Refusal)
-			}
-			for _, s := range item.Summary {
-				est.addText(s.Text)
-			}
-		}
-		if est.total() == 0 {
-			est.addText(resp.OutputText)
-		}
-	default:
-		return 0
-	}
-	return est.total()
 }
 
 func (s *Server) logCloudCompletion(reason policy.Reason, fallbackModel string, capture usageCapture, record savingsRecord) {

@@ -352,6 +352,16 @@ func (s *Server) raceSlowBurst(
 				logf("cloud: unreachable during %s: %s", policy.ReasonBurstSlow, localErrorMessage(cr.err))
 				continue
 			}
+			if cr.resp.StatusCode >= 400 && localCh != nil {
+				// The local server is still working on it: its answer is worth more than this error.
+				logf("cloud: status %d during %s; waiting for the local server", cr.resp.StatusCode, policy.ReasonBurstSlow)
+				stop := time.AfterFunc(s.localErrorTimeout(), cancelCloud)
+				errBody, _ := readBoundedBody(cr.resp.Body, maxUpstreamJSONBytes)
+				stop.Stop()
+				_ = cr.resp.Body.Close()
+				s.countUnusedCloudAnswer(errBody, policy.ReasonBurstSlow, ep.family, decision, cloudModel)
+				continue
+			}
 			// Cloud answered first: give up the local attempt and free its slot.
 			cancelLocal()
 			if localCh != nil {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/AllRouter/internal/policy"
@@ -487,6 +488,7 @@ func (e *tokenEstimator) addOpenAIItems(raw json.RawMessage, countTopString, cou
 		var item struct {
 			Type, Role, Name                                 string
 			Text, Arguments, Input, Content, Output, Summary json.RawMessage
+			Reasoning, Refusal                               json.RawMessage
 			ReasoningContent                                 json.RawMessage `json:"reasoning_content"`
 			ToolCalls                                        json.RawMessage `json:"tool_calls"`
 		}
@@ -501,7 +503,7 @@ func (e *tokenEstimator) addOpenAIItems(raw json.RawMessage, countTopString, cou
 			e.messages++
 		}
 		e.addText(item.Name)
-		for _, f := range [4]json.RawMessage{item.Text, item.Arguments, item.Input, item.ReasoningContent} {
+		for _, f := range [6]json.RawMessage{item.Text, item.Arguments, item.Input, item.Reasoning, item.ReasoningContent, item.Refusal} {
 			e.addRawText(f)
 		}
 		var calls []chatToolCall
@@ -517,6 +519,26 @@ func (e *tokenEstimator) addOpenAIItems(raw json.RawMessage, countTopString, cou
 			}
 		}
 	}
+}
+
+// estimateResponseTokens estimates the output tokens of a JSON answer, in the
+// shape of any of the three APIs, that says nothing about its usage.
+func estimateResponseTokens(body []byte) int64 {
+	var resp struct {
+		Choices []struct{ Message json.RawMessage } // chat completions
+		Content any                                 // Messages
+		Output  json.RawMessage                     // Responses
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return 0
+	}
+	var est tokenEstimator
+	for _, choice := range resp.Choices {
+		est.addOpenAIItems(slices.Concat([]byte("["), choice.Message, []byte("]")), false, false)
+	}
+	est.addContent(resp.Content)
+	est.addOpenAIItems(resp.Output, false, false)
+	return est.total()
 }
 
 // estimateEmbeddingTokens estimates input tokens for /v1/embeddings requests,

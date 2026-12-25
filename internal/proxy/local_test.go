@@ -2423,6 +2423,54 @@ func TestSlowHedgeFirstAnswerWins(t *testing.T) {
 		}
 	})
 
+	t.Run("cloud error does not end the local attempt", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			cloudAnswered := make(chan struct{})
+			local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-cloudAnswered
+				synctest.Wait()
+				if r.Context().Err() != nil {
+					return nil, r.Context().Err()
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"from-local\"}}]}\n\ndata: [DONE]\n\n")),
+					Request:    r,
+				}, nil
+			})
+			cloud := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == modelsPath {
+					return nil, errors.New("models unavailable")
+				}
+				defer close(cloudAnswered)
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Content-Type": {jsonType}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"busy"},"usage":{"cost_microdollars":7}}`)),
+					Request:    r,
+				}, nil
+			})
+			p := newProxyWithTransports(t, config.Config{
+				BurstOnError:   true,
+				LocalSlowAfter: 20 * time.Second,
+				LocalURL:       "http://local.test",
+				TRAPIKey:       "k",
+			}, local, cloud)
+			now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+			p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+
+			resp, body := postChat(t, p, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+			if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || !strings.Contains(string(body), "from-local") {
+				t.Fatalf("status=%d route=%s body=%s", resp.StatusCode, route(resp), body)
+			}
+			if got := p.savings.TodayCloudSpendMicro(now); got != 7 {
+				t.Fatalf("cloud spend = %d, want the 7 that the error named", got)
+			}
+		})
+	})
+
 	t.Run("simultaneous local and cloud answers pick exactly one winner", func(t *testing.T) {
 		t.Parallel()
 		for range 20 {
