@@ -118,6 +118,9 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 	if done || err != nil {
 		return err
 	}
+	if err := cfg.CleanCloudURLs(); err != nil { // also when another copy answers
+		return err
+	}
 
 	toolPath, err := deps.lookPath(tool.name)
 	if err != nil {

@@ -2641,6 +2641,25 @@ func TestLaunchRedactsLocalURLCredentialsAndStripsChildEnv(t *testing.T) {
 	})
 }
 
+func TestLaunchRefusesABrokenCloudAddress(t *testing.T) {
+	for _, bad := range []string{" ", "htps://me:samplepw@tr.example/v1"} {
+		for _, name := range []string{"ALLROUTER_TR_BASE_URL", "ALLROUTER_TR_CATALOG_URL"} {
+			// Even asking for a running copy would be too much: it would answer with its own address.
+			h := newTestHarness(t, map[string]string{name: bad, "TRUSTEDROUTER_API_KEY": "tr_key"}, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				t.Errorf("%s=%q: asked %s", name, bad, r.URL)
+				return nil, errors.New("not expected")
+			}))
+			err := runWithDeps([]string{"claude", "-model", "vendor/m"}, "v1", h.deps)
+			if err == nil || !strings.HasPrefix(err.Error(), "-tr-") || strings.Contains(err.Error(), "samplepw") {
+				t.Errorf("%s=%q: err = %v", name, bad, err)
+			}
+			if h.invoked != nil {
+				t.Errorf("%s=%q: started %s", name, bad, h.invoked.Path)
+			}
+		}
+	}
+}
+
 func TestReuseRunningProxyRestoresLocalCredentials(t *testing.T) {
 	// Serve an authenticated local server over an in-memory pipeListener so Go's
 	// real http.Transport encodes Basic auth on the wire.

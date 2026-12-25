@@ -74,6 +74,10 @@ func randomStream(r *rand.Rand) (stream string, began, named []string) {
 		return append(items, "text "+text)
 	}
 	ids, lateIDs, lateNames, reuse := r.IntN(3) > 0, r.IntN(3) == 0, r.IntN(3) == 0, r.IntN(2) == 0
+	noIndex := r.IntN(5) == 0 // then the calls come one after another
+	if noIndex {
+		lateNames, reuse = false, true
+	}
 	last := map[int]*madeUpCall{} // by index
 	var live []*madeUpCall
 	for left := r.IntN(6); left > 0 || len(live) > 0; {
@@ -83,7 +87,7 @@ func randomStream(r *rand.Rand) (stream string, began, named []string) {
 			began, named = addText(began, text), addText(named, text)
 		}
 		var call *madeUpCall
-		if left > 0 && (len(live) == 0 || r.IntN(3) == 0) {
+		if left > 0 && (len(live) == 0 || !noIndex && r.IntN(3) == 0) {
 			call = &madeUpCall{index: len(last), name: []string{"read", "write"}[r.IntN(2)]}
 			call.args = []string{``, `{}`, `{"a":"}{\""}`, `[{"x":"\\"}]`, `{"n":[1,{"b":"c d"}]}`}[r.IntN(5)]
 			if ids {
@@ -92,6 +96,9 @@ func randomStream(r *rand.Rand) (stream string, began, named []string) {
 			if done := last[r.IntN(len(last)+1)]; reuse && done != nil && len(done.parts) == 0 &&
 				(done.args != "" || done.name != call.name) {
 				call.index = done.index
+			}
+			if noIndex && call.index > 0 {
+				continue // it would look like more of the last call
 			}
 			call.split(r, lateIDs, lateNames && last[call.index] == nil)
 			last[call.index] = call
@@ -105,6 +112,9 @@ func randomStream(r *rand.Rand) (stream string, began, named []string) {
 		}
 		part := call.parts[0]
 		call.parts = call.parts[1:]
+		if noIndex {
+			delete(part, "index")
+		}
 		send(map[string]any{"tool_calls": []any{part}})
 		if _, ok := part["function"].(map[string]any)["name"]; ok {
 			named = append(named, "call "+call.name+cmp.Or(call.args, "{}"))

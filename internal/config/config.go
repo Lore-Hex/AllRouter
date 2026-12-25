@@ -593,10 +593,24 @@ func ParseURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
-// CloudURL checks an address of the cloud and leaves out a user and password:
-// the key goes in a header, and errors repeat the address. Only an empty address
-// stands for the default, so that a mistake never sends a key or prompt there.
-func CloudURL(raw string) (string, error) {
+// CleanCloudURLs checks the addresses of the cloud and leaves out a user and
+// password: the key goes in a header, and errors repeat the address.
+func (c *Config) CleanCloudURLs() error {
+	base, err := cloudURL(c.TRBaseURL)
+	if err != nil {
+		return fmt.Errorf("-tr-base-url: %w", err)
+	}
+	catalog, err := cloudURL(c.TRCatalogURL)
+	if err != nil {
+		return fmt.Errorf("-tr-catalog-url: %w", err)
+	}
+	c.TRBaseURL, c.TRCatalogURL = base, catalog
+	return nil
+}
+
+// cloudURL accepts only an empty address as the default, so that a mistake
+// never sends a key or prompt there.
+func cloudURL(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
@@ -604,8 +618,9 @@ func CloudURL(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !strings.Contains(raw, "://") {
-		return "", errors.New("the address must begin with https:// or http://")
+	port, _ := strconv.Atoi(parsed.Port()) // the largest number if it is too large
+	if !strings.Contains(raw, "://") || parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.Hostname() == "" || port > 65535 {
+		return "", errors.New("the address must look like https://host/v1 or http://host:8000/v1")
 	}
 	parsed.User = nil
 	return parsed.String(), nil

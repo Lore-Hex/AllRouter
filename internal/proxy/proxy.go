@@ -119,15 +119,12 @@ func New(cfg config.Config) (*Server, error) {
 		pool = newLocalPool(cfg.LocalMaxConcurrency, locals...)
 	}
 
-	var err error
-	if cfg.TRCatalogURL, err = config.CloudURL(cfg.TRCatalogURL); err != nil {
-		return nil, fmt.Errorf("-tr-catalog-url: %w", err)
+	if err := cfg.CleanCloudURLs(); err != nil {
+		return nil, err
 	}
 	var tr *upstream.TrustedRouter
 	if cfg.HasTrustedRouter() {
-		if cfg.TRBaseURL, err = config.CloudURL(cfg.TRBaseURL); err != nil {
-			return nil, fmt.Errorf("-tr-base-url: %w", err)
-		}
+		var err error
 		tr, err = upstream.NewTrustedRouterWithOptions(upstream.TrustedRouterOptions{
 			APIKey:      cfg.TRAPIKey,
 			BaseURL:     cfg.TRBaseURL,
@@ -844,7 +841,7 @@ var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has
 var apiFor = regexp.MustCompile(`\b(?:api|endpoint)\s+(?:for|of|with|on)\W+(?:(?:the|this|requested|model)\W+)*$`)
 
 // insideName matches what comes before the end of a name, as in my-model.
-var insideName = regexp.MustCompile(`[\w./:-]$`)
+var insideName = regexp.MustCompile(`[\w./:-]+$`)
 
 // anyMention reports whether found holds for the text around a mention of name.
 func anyMention(text, name string, found func(before, after string) bool) bool {
@@ -892,7 +889,7 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 		}
 	}
 	missing := func(before, after string) bool {
-		return missingAfter.MatchString(after) && !apiFor.MatchString(before)
+		return missingAfter.MatchString(after) && !apiFor.MatchString(insideName.ReplaceAllString(before, ""))
 	}
 	for _, name := range modelCandidates(strings.ToLower(model)) {
 		if anyMention(text, name, missing) {
@@ -1856,6 +1853,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		Choices      *[]json.RawMessage `json:"choices"`
 		Usage        json.RawMessage    `json:"usage"`
 		Content      json.RawMessage    `json:"content"`
+		StopReason   string             `json:"stop_reason"`
 		ContentBlock *sseContentBlock   `json:"content_block"`
 		Item         *struct {
 			Type    string        `json:"type"`
@@ -1889,7 +1887,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			return sseIgnore, eventType, data
 		}
 	case "", "message", "usage":
-		if payload.Choices == nil && isEmptyContent(payload.Content) && len(payload.Usage) > 0 {
+		if payload.Choices == nil && len(payload.Usage) > 0 && isEmptyContent(payload.Content) && payload.StopReason == "" {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
 	}

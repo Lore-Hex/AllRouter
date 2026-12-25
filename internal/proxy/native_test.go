@@ -1282,7 +1282,8 @@ func TestNewChecksTheAddressesOfTheCloud(t *testing.T) {
 
 	const bad, good = "https://me:samplepw/x@cloud.test/v1", "https://me:samplepw@cloud.test/v1"
 	for _, tc := range []struct{ key, base, catalog, wantErr string }{
-		{"", bad, good, ""}, // not used without a key
+		{"", bad, good, "-tr-base-url"},
+		{"", good, good, ""},
 		{"", good, bad, "-tr-catalog-url"},
 		{"k", good, bad, "-tr-catalog-url"},
 		{"k", bad, good, "-tr-base-url"},
@@ -1303,7 +1304,7 @@ func TestNewChecksTheAddressesOfTheCloud(t *testing.T) {
 		if got := s.catalogModelsURL(); got != "https://cloud.test/v1/models" {
 			t.Errorf("%+v: catalog = %s", tc, got)
 		}
-		if tc.key != "" && s.cfg.TRBaseURL != "https://cloud.test/v1" {
+		if s.cfg.TRBaseURL != "https://cloud.test/v1" {
 			t.Errorf("%+v: base = %s", tc, s.cfg.TRBaseURL)
 		}
 	}
@@ -1319,6 +1320,8 @@ func TestMissingModelIsNotReadOutOfAnotherName(t *testing.T) {
 		{"my-model", "The Responses API for model my-model is currently not available.", false},
 		{"qwen:model", "The Responses API for model qwen:model is currently not available.", false},
 		{"org/model", "The endpoint for org/model does not exist", false},
+		{"model", "The endpoint for org/model does not exist", false},
+		{"qwen", "The Responses API for model 'org/qwen' is not available", false},
 		{"my-model", "API error: model my-model not found", true},
 		{"my-model", "The requested model does not exist: my-model", true},
 		{"model", "The model org/model does not exist", true},
@@ -1351,6 +1354,8 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 		`{"type":"message","content":" ","usage":{"input_tokens":1}}`:                                                        sseContent,
 		`{"type":"message","content":[{"type":"text","text":""}],"usage":{"input_tokens":1}}`:                                sseIgnore,
 		`{"type":"message","content":[{"type":"text","text":""},{"type":"tool_use","name":"x"}],"usage":{"input_tokens":1}}`: sseContent,
+		`{"type":"message","content":[{"type":"text","text":""}],"stop_reason":"end_turn","usage":{"input_tokens":1}}`:       sseContent,
+		`{"type":"message","content":[],"stop_reason":null,"usage":{"input_tokens":1}}`:                                      sseIgnore,
 		`{"type":"message","content":null,"usage":{"input_tokens":1}}`:                                                       sseIgnore,
 		`{"type":"message","content":"hello","usage":{"input_tokens":1}}`:                                                    sseContent,
 		`{"type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":1}}`:                           sseContent,

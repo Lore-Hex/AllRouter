@@ -1884,14 +1884,14 @@ func TestTranslateStreamLimitsArguments(t *testing.T) {
 
 	const chunk = maxToolArgsBytes / 16
 	for name, tc := range map[string]struct {
-		chunks  map[int]int // by index, after a first call that stays open or not
-		lead    string
-		wantErr error
+		lead, leadEnd string // the first call; the others wait until it is complete
+		chunks        []int  // the size of each other call
+		wantErr       error
 	}{
-		"one call after another":   {map[int]int{1: 10, 2: 10}, "{}", nil},
-		"one call that is sent":    {map[int]int{1: 17}, "{}", errToolArgsLimit},
-		"two calls that wait":      {map[int]int{1: 10, 2: 10}, "{", errToolArgsLimit},
-		"two that wait and fit in": {map[int]int{1: 7, 2: 7}, "{", nil},
+		"one call after another":                 {"{}", "", []int{16, 16}, nil},
+		"one call that is too large":             {"{}", "", []int{17}, errToolArgsLimit},
+		"calls that wait and fit":                {"{", "}", []int{8, 8}, nil},
+		"calls that wait are too large together": {"{", "}", []int{8, 9}, errToolArgsLimit},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1901,13 +1901,14 @@ func TestTranslateStreamLimitsArguments(t *testing.T) {
 				fmt.Fprintf(&in, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[%s]}}]}\n\n", raw)
 			}
 			send(0, "lead", tc.lead)
-			for index := 1; tc.chunks[index] > 0; index++ {
-				send(index, "write", `{"x":"`)
-				for range tc.chunks[index] {
-					send(index, "", strings.Repeat("x", chunk))
+			for i, chunks := range tc.chunks {
+				send(i+1, "write", "")
+				args := `["` + strings.Repeat("x", chunks*chunk-4) + `"]`
+				for part := range slices.Chunk([]byte(args), chunk) {
+					send(i+1, "", string(part))
 				}
-				send(index, "", `"}`)
 			}
+			send(0, "", tc.leadEnd)
 			in.WriteString("data: [DONE]\n\n")
 			if _, err := TranslateStream(strings.NewReader(in.String()), io.Discard, "m"); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)

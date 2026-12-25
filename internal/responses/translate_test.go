@@ -1589,6 +1589,12 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c9","function":{"arguments":"1}"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":5,"id":"c9","function":{"name":"eleventh","arguments":"{}"}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":7,"id":" ","function":{"name":"twelfth","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"13th","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"13th","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c14","function":{"name":"14th","arguments":"{\"x\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c15","function":{"name":"15th","arguments":"{"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c14","function":{"arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c15","function":{"name":"15th","arguments":"}"}}]}}]}`,
 		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 		`data: [DONE]`,
 	}, "m", nil)
@@ -1602,7 +1608,7 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		}
 		ids[call["call_id"]] = true
 	}
-	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}", "twelfth{}"}; !slices.Equal(got, want) {
+	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}", "twelfth{}", "13th{}", "13th{}", `14th{"x":1}`, "15th{}"}; !slices.Equal(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }

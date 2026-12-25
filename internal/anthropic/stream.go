@@ -448,14 +448,15 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 		}
 	}
 
-	if s.bufferedToolBytes+len(args) > maxToolArgsBytes || call.argsBytes+len(args) > maxToolArgsBytes {
+	waits := call != s.activeTool || call.name == ""
+	if call.argsBytes+len(args) > maxToolArgsBytes || waits && s.bufferedToolBytes+len(args) > maxToolArgsBytes {
 		return errToolArgsLimit
 	}
 	call.json.feed(args)
 	call.args.WriteString(args)
 	call.argsBytes += len(args)
 	s.bufferedToolBytes += len(args)
-	if call != s.activeTool || call.name == "" {
+	if waits {
 		return nil
 	}
 	return s.sendTool(call)

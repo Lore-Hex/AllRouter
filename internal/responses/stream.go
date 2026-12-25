@@ -306,9 +306,12 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 	var known *streamToolCall
 	if td.Index != nil {
 		known = s.toolByIndex[*td.Index]
-	} else {
+	} else if n := len(s.toolOrder); n > 0 {
+		if td.Function.Name == "" {
+			known = s.toolOrder[n-1]
+		}
 		for _, tc := range slices.Backward(s.toolOrder) {
-			if td.ID == "" && td.Function.Name == "" || td.ID != "" && td.ID == tc.upstreamID {
+			if td.ID != "" && td.ID == tc.upstreamID {
 				known = tc
 				break
 			}

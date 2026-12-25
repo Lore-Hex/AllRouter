@@ -120,7 +120,7 @@ func TestDisplayURLStripsUserAndPassword(t *testing.T) {
 	}
 }
 
-func TestCloudURLLeavesOutUserAndPassword(t *testing.T) {
+func TestCleanCloudURLsLeavesOutUserAndPassword(t *testing.T) {
 	t.Parallel()
 
 	for in, want := range map[string]string{
@@ -128,14 +128,18 @@ func TestCloudURLLeavesOutUserAndPassword(t *testing.T) {
 		"https://host/v1":                "https://host/v1",
 		" https://me:samplepw@host/v1 ":  "https://host/v1",
 		"http://samplepw@host:8000/@a/b": "http://host:8000/@a/b",
+		"HTTPS://host:65535/v1":          "https://host:65535/v1",
 	} {
-		if got, err := CloudURL(in); err != nil || got != want {
-			t.Errorf("CloudURL(%q) = %q, %v, want %q", in, got, err, want)
+		cfg := Config{TRBaseURL: in, TRCatalogURL: in}
+		if err := cfg.CleanCloudURLs(); err != nil || cfg.TRBaseURL != want || cfg.TRCatalogURL != want {
+			t.Errorf("%q: %q and %q, %v, want %q", in, cfg.TRBaseURL, cfg.TRCatalogURL, err, want)
 		}
 	}
-	for _, bad := range []string{" ", "https:/samplepw@host/v1", "https//samplepw@host", "samplepw@host/v1", "host/v1", "https://me:samplepw/x@host", "https://me:samplepw%zz@host"} {
-		if got, err := CloudURL(bad); err == nil || strings.Contains(err.Error(), "samplepw") {
-			t.Errorf("CloudURL(%q) = %q, %v, want an error without the password", bad, got, err)
+	for _, bad := range []string{" ", "https:/samplepw@host/v1", "https//samplepw@host", "samplepw@host/v1", "host/v1", "https://me:samplepw/x@host", "https://me:samplepw%zz@host", "htps://samplepw@host/v1", "https://samplepw@:8000/v1", "https://samplepw@host:65536/v1", "https://samplepw@host:99999999999999999999/v1"} {
+		for flag, cfg := range map[string]Config{"-tr-base-url: ": {TRBaseURL: bad}, "-tr-catalog-url: ": {TRCatalogURL: bad}} {
+			if err := cfg.CleanCloudURLs(); err == nil || !strings.HasPrefix(err.Error(), flag) || strings.Contains(err.Error(), "samplepw") {
+				t.Errorf("%s%q: err = %v, want one that names the setting and not the password", flag, bad, err)
+			}
 		}
 	}
 }
