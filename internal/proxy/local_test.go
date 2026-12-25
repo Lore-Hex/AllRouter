@@ -2858,6 +2858,29 @@ func TestLocalAnswerIsNotLostWhileTheCloudModelListLoads(t *testing.T) {
 		if got := p.pool.backends[0].inFlight; got != 0 {
 			t.Fatalf("in flight = %d, want 0", got)
 		}
+		synctest.Wait()
+		if got := p.stats.catalogErrors.Value(); got != 0 {
+			t.Fatalf("catalog_errors = %d for a list that was no longer needed, want 0", got)
+		}
+	})
+}
+
+func TestWaitingRequestTakesAServerThatMayBeTriedAgain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newSlowLocalProxy(t, silentTransport, silentTransport)
+		pool := withPool(t, p, 1, silentTransport, silentTransport)
+		pool.setModels(0, "q")
+		pool.setModels(1, "q")
+		busy, resting := pool.backends[0], pool.backends[1]
+		busy.inFlight = 1
+		pool.connectFailed(resting)
+
+		start := time.Now()
+		got, _ := pool.acquire(t.Context(), "q", time.Hour, nil, true)
+		if took := time.Since(start); got != resting || took != breakerBaseDelay {
+			t.Fatalf("got the resting server = %v after %s, want it after %s", got == resting, took, breakerBaseDelay)
+		}
 	})
 }
 

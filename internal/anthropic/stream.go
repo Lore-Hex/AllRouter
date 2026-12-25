@@ -103,7 +103,7 @@ func (c *streamToolCall) isNewCall(deltaID, deltaName string) bool {
 	if deltaID != "" && c.id != "" {
 		return deltaID != c.id
 	}
-	return deltaName != "" && c.json.complete()
+	return deltaName != "" && (c.json.complete() || c.name != "" && c.name != deltaName)
 }
 
 type heldContent struct {

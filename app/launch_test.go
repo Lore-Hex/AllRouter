@@ -2900,6 +2900,20 @@ func TestAliasTargetSetsTheContextWindow(t *testing.T) {
 	}
 }
 
+func TestMissingAliasTargetIsNamed(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1/models" {
+			return fakeJSONResp(r, 404, `{}`, nil), nil
+		}
+		return fakeJSONResp(r, 200, `{"data":[{"id":"q:latest","owned_by":"vllm"},{"id":"small","owned_by":"vllm"}]}`, nil), nil
+	})
+	h := newTestHarness(t, nil, rt)
+	err := runWithDeps([]string{"codex", "-model", "q", "-alias", "q=missing", "-local-url", "127.0.0.1:8000"}, "v1", h.deps)
+	if err == nil || !strings.Contains(err.Error(), `model "missing" not found`) {
+		t.Fatalf("err = %v, want the alias target named", err)
+	}
+}
+
 func TestLoadedOllamaModelKeepsTheSmallestContextWindow(t *testing.T) {
 	loaded := false
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {

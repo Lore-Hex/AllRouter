@@ -1183,6 +1183,7 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 				"The Responses API is not available for model qwen",
 				"For model qwen, the Responses API is not available",
 				"model: qwen does not support the Responses API",
+				`","type":"not_found_error","message":"The Responses API is not available for model qwen`,
 			} {
 				t.Run(http.StatusText(status)+" "+message, func(t *testing.T) {
 					t.Parallel()
@@ -1237,6 +1238,8 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 			{"tag added", http.StatusNotFound, "x", `{"error":{"message":"model 'x:latest' not found"}}`},
 			{"name last", http.StatusNotFound, "x", `{"error":{"message":"model not found: x"}}`},
 			{"cannot be found", http.StatusNotFound, "x", `{"error":{"message":"Model x cannot be found."}}`},
+			{"currently not", http.StatusNotFound, "x", `{"error":{"message":"Model 'x' is currently not available."}}`},
+			{"not currently", http.StatusNotFound, "x", `{"error":{"message":"Model 'x' is not currently loaded."}}`},
 			{"unknown model", http.StatusBadRequest, "qwen", `{"error":{"message":"UNKNOWN MODEL qwen"}}`},
 			{"not loaded", http.StatusBadRequest, "qwen", `{"error":{"message":"model qwen is not loaded"}}`},
 			{"not available", http.StatusUnprocessableEntity, "qwen", `{"error":{"message":"model qwen is not available"}}`},
@@ -1288,9 +1291,6 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 		`{"type":"message_stop"}`: sseContent,
 	} {
 		for _, event := range []string{"data: " + data + "\n\n", "event: message\ndata: " + data + "\n\n"} {
-			if strings.Contains(data, `"type"`) && strings.HasPrefix(event, "event:") {
-				continue
-			}
 			if got, _, _ := classifySSEEvent([]byte(event)); got != want {
 				t.Errorf("%s: verdict = %v, want %v", event, got, want)
 			}

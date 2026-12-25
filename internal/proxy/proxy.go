@@ -830,7 +830,7 @@ func (s *Server) now() time.Time {
 // missingAfter matches what follows a model's name (or the word "model") when an
 // error says that the model is missing, as in: model "x" not found; the model x
 // does not exist. "The Responses API is not available for model x" says no such thing.
-var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has|have|could|can)\W+)*(?:not|cannot)\s+(?:been\s+|be\s+)?(?:found|exist|loaded|available)\b`)
+var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has|have|could|can|currently)\W+)*(?:not|cannot)\s+(?:been\s+|be\s+|currently\s+)?(?:found|exist|loaded|available)\b`)
 
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	var payload struct {
@@ -851,8 +851,15 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 		return false
 	}
 	text = strings.ToLower(text)
-	if payload.Error.Type == "not_found_error" || strings.Contains(text, "no such model") || strings.Contains(text, "unknown model") {
+	if strings.Contains(text, "no such model") || strings.Contains(text, "unknown model") {
 		return true
+	}
+	// Anthropic's form is only {"type":"not_found_error","message":"model: x"}.
+	if payload.Error.Type == "not_found_error" {
+		if label, name, ok := strings.Cut(text, ":"); ok && (label == "model" || label == "not found") &&
+			slices.Contains(modelCandidates(strings.ToLower(model)), strings.Trim(name, " .\"'`")) {
+			return true
+		}
 	}
 	for _, name := range append(modelCandidates(strings.ToLower(model)), "model") {
 		for rest := text; name != ""; {
@@ -1800,6 +1807,9 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		return sseIgnore, "", nil
 	}
 	data := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
+	if eventType == "message" {
+		eventType = "" // what an event without a name is called
+	}
 	if eventType == "error" || eventType == "response.failed" {
 		return sseError, eventType, data
 	}
@@ -1853,7 +1863,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		if payload.Part != nil && !hasText(*payload.Part) {
 			return sseIgnore, eventType, data
 		}
-	case "", "message": // "message" is what an event without a name is called
+	case "":
 		if payload.Choices == nil && len(payload.Usage) > 0 {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
@@ -2283,12 +2293,13 @@ func (s *Server) cachedModelList(ctx context.Context, cache *modelsCache, fetch 
 		cache.fetching = nil
 		close(wait)
 		if err != nil {
-			if ctx.Err() == nil {
+			failed := ctx.Err() == nil // and not just given up by the caller
+			if failed {
 				cache.failedUntil = s.now().Add(time.Minute)
 				cache.lastErr = err
 			}
 			cache.mu.Unlock()
-			if s.stats != nil {
+			if failed && s.stats != nil {
 				s.stats.catalogErrors.Add(1)
 			}
 			if hasStale {

@@ -119,18 +119,34 @@ func (p *localPool) acquire(ctx context.Context, model string, wait time.Duratio
 			backend.inFlight++
 		}
 		changed := p.changed
+		reopened := p.reopenedLocked(skip)
 		p.mu.Unlock()
 		if backend != nil || result == localSlotDown || result == localSlotNoModel || wait <= 0 {
 			return backend, result
 		}
 		select {
 		case <-changed:
+		case <-reopened:
 		case <-timeout:
 			return nil, localSlotFull
 		case <-ctx.Done():
 			return nil, localSlotCanceled
 		}
 	}
+}
+
+// reopenedLocked fires when the next resting server may be tried again.
+func (p *localPool) reopenedLocked(skip map[*localBackend]bool) <-chan time.Time {
+	var soonest time.Duration
+	for _, backend := range p.backends {
+		if wait := backend.openUntil.Sub(p.now()); wait > 0 && !skip[backend] && (soonest == 0 || wait < soonest) {
+			soonest = wait
+		}
+	}
+	if soonest == 0 {
+		return nil
+	}
+	return time.After(soonest)
 }
 
 type backendRank int

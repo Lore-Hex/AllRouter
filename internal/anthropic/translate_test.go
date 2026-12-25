@@ -1680,6 +1680,10 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"argu
 
 data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"second","arguments":"{}"}}]}}]}
 
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"third","arguments":""}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c3","function":{"name":"fourth","arguments":"{}"}}]}}]}
+
 data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
 
 data: [DONE]
@@ -1689,7 +1693,7 @@ data: [DONE]
 	if _, err := TranslateStream(strings.NewReader(in), &out, "m"); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(out.String(), `"type":"tool_use"`); got != 2 || !strings.Contains(out.String(), `"name":"second"`) || strings.Contains(out.String(), `"name":""`) {
-		t.Fatalf("tool calls = %d, want first and second:\n%s", got, out.String())
+	if got := strings.Count(out.String(), `"type":"tool_use"`); got != 4 || !strings.Contains(out.String(), `"name":"second"`) || !strings.Contains(out.String(), `"name":"fourth"`) || strings.Contains(out.String(), `"name":""`) {
+		t.Fatalf("tool calls = %d, want four:\n%s", got, out.String())
 	}
 }

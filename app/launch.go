@@ -328,7 +328,7 @@ func selectModel(tool toolSpec, flagModel string, cfg config.Config, hasLocal, h
 		if _, _, canCloud := policy.ResolveModel(trimmed, opts); hasCloud && canCloud {
 			return choice, nil
 		}
-		return modelChoice{}, missingModelError(name, discovered)
+		return modelChoice{}, missingModelError(servedModel(name, cfg.Aliases), discovered)
 	}
 
 	if tool.name == "claude" {
@@ -395,13 +395,17 @@ func closestModelName(want string, models []discoveredModel) string {
 	return best
 }
 
-func choiceForExplicitName(name string, aliases map[string]string, discovered []discoveredModel) modelChoice {
-	// The proxy replaces an alias before it looks for the model, so do the same.
-	served := name
+// servedModel is the local model that answers for name: the proxy replaces an
+// alias before it looks for the model.
+func servedModel(name string, aliases map[string]string) string {
 	if target, aliased, _ := policy.ResolveModel(name, policy.Options{Aliases: aliases}); aliased {
-		served = stripLocalPrefix(target)
+		return stripLocalPrefix(target)
 	}
-	if idx := findModelIndex(served, discovered); idx >= 0 {
+	return name
+}
+
+func choiceForExplicitName(name string, aliases map[string]string, discovered []discoveredModel) modelChoice {
+	if idx := findModelIndex(servedModel(name, aliases), discovered); idx >= 0 {
 		return modelChoice{ToolModel: name, discoveredModel: discovered[idx]}
 	}
 	return modelChoice{ToolModel: name}
