@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2585,7 +2586,7 @@ func TestLaunchRedactsLocalURLCredentialsAndStripsChildEnv(t *testing.T) {
 			"ALLROUTER_TR_BASE_URL":    "https://carol:pw3@tr.example/v1",
 			"BURSTY_TR_BASE_URL":       "https://useronly@tr.example/v1",
 			"ALLROUTER_TR_CATALOG_URL": "https://:pw4@catalog.example/v1",
-			"BURSTY_TR_CATALOG_URL":    "https://dave:sec%zz@catalog.example/v1",
+			"BURSTY_TR_CATALOG_URL":    "https://dave:pw5@catalog.example/v1",
 		}
 		plainEnv := map[string]string{
 			"ALLROUTER_LOCAL_URL":      "http://127.0.0.1:11434,http://127.0.0.1:1234",
@@ -2602,6 +2603,12 @@ func TestLaunchRedactsLocalURLCredentialsAndStripsChildEnv(t *testing.T) {
 					brand.Use(prod)
 					t.Cleanup(func() { brand.Use(AllRouter) })
 
+					// The other program's settings are not read, so they may be broken.
+					credEnv, other := maps.Clone(credEnv), "BURSTY_TR_CATALOG_URL"
+					if prod == BurstyRouter {
+						other = "ALLROUTER_TR_CATALOG_URL"
+					}
+					credEnv[other] = "https://dave:sec%zz@catalog.example/v1"
 					h := newTestHarness(t, credEnv, ollama)
 					if err := runWithDeps([]string{tool, "-local-url", "http://127.0.0.1:11434"}, "v1", h.deps); err != nil {
 						t.Fatalf("err = %v", err)

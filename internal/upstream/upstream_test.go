@@ -86,31 +86,6 @@ func TestSanitizedExtraHeadersJoinsMultipleValues(t *testing.T) {
 	}
 }
 
-func TestCloudAddressNeverShowsItsUser(t *testing.T) {
-	t.Parallel()
-
-	const good = "https://cloud.test/v1"
-	for _, bad := range []string{"https:/samplepw@cloud.test/v1", "https//samplepw@cloud.test/v1", "samplepw@cloud.test/v1", "https://me:samplepw/x@cloud.test"} {
-		for _, opts := range []TrustedRouterOptions{{BaseURL: bad, CatalogURL: good}, {BaseURL: good, CatalogURL: bad}} {
-			opts.APIKey = "k"
-			if _, err := NewTrustedRouterWithOptions(opts); err == nil || strings.Contains(err.Error(), "samplepw") {
-				t.Errorf("%q: err = %v, want one without the password", bad, err)
-			}
-		}
-	}
-
-	offline := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
-	tr, err := NewTrustedRouterWithHTTPClient("k", "https://samplepw@cloud.test/v1", good, offline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tr.Close()
-	_, err = tr.Chat(t.Context(), []byte(`{}`), nil)
-	if err == nil || strings.Contains(err.Error(), "samplepw") || !strings.Contains(err.Error(), "cloud.test/v1/chat/completions") {
-		t.Fatalf("err = %v, want the address without its user", err)
-	}
-}
-
 func TestTrustedRouterDisablesSDKTimeoutForProxyStreams(t *testing.T) {
 	const first = "data: one\n\n"
 	const second = "data: two\n\n"

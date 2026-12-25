@@ -90,7 +90,7 @@ func (t *jsonTracker) feed(s string) {
 type streamToolCall struct {
 	id        string // what the server calls it; it may come late or never
 	name      string
-	args      strings.Builder // populated only while held
+	args      strings.Builder // arguments that are not sent yet
 	argsBytes int
 	json      jsonTracker
 	started   bool
@@ -101,13 +101,13 @@ type streamToolCall struct {
 // tool call (as older Ollama builds do when sending every parallel call at
 // index 0) rather than continuing c.
 func (c *streamToolCall) isNewCall(deltaID, deltaName string) bool {
-	if deltaName != "" && c.name != "" && deltaName != c.name {
+	if deltaID != "" && c.id != "" && deltaID != c.id {
 		return true
 	}
-	if deltaID != "" && c.id != "" {
-		return deltaID != c.id
+	if deltaName == "" || c.name == "" {
+		return false
 	}
-	return deltaName != "" && c.json.complete()
+	return deltaName != c.name || (deltaID == "" || c.id == "") && c.json.complete()
 }
 
 // heldItem is text, thinking or a tool call that waits until the calls before
@@ -322,10 +322,8 @@ func (s *streamTranslator) closeBlock() error {
 		return nil
 	}
 	if s.openKind == "tool_use" {
-		if !s.activeTool.started {
-			if err := s.startTool(s.activeTool); err != nil {
-				return err
-			}
+		if err := s.sendTool(s.activeTool); err != nil {
+			return err
 		}
 		s.activeTool.closed = true
 		s.activeTool = nil
@@ -335,10 +333,10 @@ func (s *streamTranslator) closeBlock() error {
 	return writeEvent(s.w, streamEvent{Type: "content_block_stop", Index: &idx})
 }
 
-// awaitsToolArgs reports whether a tool call may still receive arguments.
+// awaitsToolArgs reports whether a tool call may still receive its name or arguments.
 func (s *streamTranslator) awaitsToolArgs() bool {
 	awaits := func(c *streamToolCall) bool {
-		return c != nil && !c.closed && (!c.json.complete() || c.name == "" && !c.started)
+		return c != nil && !c.closed && (c.name == "" || !c.json.complete())
 	}
 	return awaits(s.activeTool) || slices.ContainsFunc(s.held, func(item *heldItem) bool { return awaits(item.call) })
 }
@@ -365,7 +363,7 @@ func (s *streamTranslator) writeContentDelta(kind, text string) error {
 
 func (s *streamTranslator) flushHeld() error {
 	held := s.held
-	s.held, s.heldToolCalls, s.bufferedToolBytes, s.bufferedContentBytes = nil, 0, 0, 0
+	s.held, s.heldToolCalls, s.bufferedContentBytes = nil, 0, 0
 	for _, item := range held {
 		if item.call == nil {
 			if err := s.emitContentDelta(item.kind, item.text.String()); err != nil {
@@ -376,14 +374,9 @@ func (s *streamTranslator) flushHeld() error {
 		if err := s.closeBlock(); err != nil {
 			return err
 		}
-		args := item.call.args.String()
-		item.call.args.Reset()
 		s.openKind = "tool_use"
 		s.activeTool = item.call
-		if err := s.emitActiveTool(item.call, args); err != nil {
-			return err
-		}
-		if err := s.closeBlock(); err != nil {
+		if err := s.closeBlock(); err != nil { // sends all that is waiting
 			return err
 		}
 	}
@@ -455,18 +448,17 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 		}
 	}
 
-	if call != s.activeTool {
-		if args != "" {
-			if s.bufferedToolBytes+len(args) > maxToolArgsBytes {
-				return errToolArgsLimit
-			}
-			call.args.WriteString(args)
-			call.json.feed(args)
-			s.bufferedToolBytes += len(args)
-		}
+	if s.bufferedToolBytes+len(args) > maxToolArgsBytes || call.argsBytes+len(args) > maxToolArgsBytes {
+		return errToolArgsLimit
+	}
+	call.json.feed(args)
+	call.args.WriteString(args)
+	call.argsBytes += len(args)
+	s.bufferedToolBytes += len(args)
+	if call != s.activeTool || call.name == "" {
 		return nil
 	}
-	return s.emitActiveTool(call, args)
+	return s.sendTool(call)
 }
 
 func (s *streamTranslator) startTool(call *streamToolCall) error {
@@ -484,23 +476,20 @@ func (s *streamTranslator) startTool(call *streamToolCall) error {
 	})
 }
 
-func (s *streamTranslator) emitActiveTool(call *streamToolCall, args string) error {
+// sendTool sends the start of the active call, if that is still to do, and the
+// arguments that came since the last time.
+func (s *streamTranslator) sendTool(call *streamToolCall) error {
 	if !call.started {
-		if call.name == "" && args == "" {
-			return nil
-		}
 		if err := s.startTool(call); err != nil {
 			return err
 		}
 	}
+	args := call.args.String()
 	if args == "" {
 		return nil
 	}
-	if call.argsBytes+len(args) > maxToolArgsBytes {
-		return errToolArgsLimit
-	}
-	call.argsBytes += len(args)
-	call.json.feed(args)
+	call.args.Reset()
+	s.bufferedToolBytes -= len(args)
 	return s.writeDelta(inputJSONDelta{Type: "input_json_delta", PartialJSON: args})
 }
 

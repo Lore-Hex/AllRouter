@@ -120,6 +120,26 @@ func TestDisplayURLStripsUserAndPassword(t *testing.T) {
 	}
 }
 
+func TestCloudURLLeavesOutUserAndPassword(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]string{
+		"":                               "", // the default
+		"https://host/v1":                "https://host/v1",
+		" https://me:samplepw@host/v1 ":  "https://host/v1",
+		"http://samplepw@host:8000/@a/b": "http://host:8000/@a/b",
+	} {
+		if got, err := CloudURL(in); err != nil || got != want {
+			t.Errorf("CloudURL(%q) = %q, %v, want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{" ", "https:/samplepw@host/v1", "https//samplepw@host", "samplepw@host/v1", "host/v1", "https://me:samplepw/x@host", "https://me:samplepw%zz@host"} {
+		if got, err := CloudURL(bad); err == nil || strings.Contains(err.Error(), "samplepw") {
+			t.Errorf("CloudURL(%q) = %q, %v, want an error without the password", bad, got, err)
+		}
+	}
+}
+
 func TestBurstyRouterSettingErrorsUseBrandEnvNames(t *testing.T) {
 	brand.Use(brand.BurstyRouter)
 	t.Cleanup(func() { brand.Use(brand.AllRouter) })

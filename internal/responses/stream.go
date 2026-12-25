@@ -293,13 +293,13 @@ func (s *streamWriter) closeText(kind int, status string) {
 // index or ID of tc. Some servers (older Ollama among them) send every parallel
 // call with index 0.
 func (tc *streamToolCall) isNewCall(td chatToolCallRaw) bool {
-	if td.Function.Name != "" && tc.rawName != "" && td.Function.Name != tc.rawName {
+	if td.ID != "" && tc.upstreamID != "" && td.ID != tc.upstreamID {
 		return true
 	}
-	if td.ID != "" && tc.upstreamID != "" {
-		return td.ID != tc.upstreamID
+	if td.Function.Name == "" || tc.rawName == "" {
+		return false
 	}
-	return td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
+	return td.Function.Name != tc.rawName || (td.ID == "" || tc.upstreamID == "") && json.Valid([]byte(tc.rawArgs.String()))
 }
 
 func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, error) {
@@ -321,11 +321,6 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 		return nil, errors.New("upstream stream exceeded maximum tool calls")
 	}
 	tc := &streamToolCall{}
-	for index, replaced := range s.toolByIndex {
-		if replaced == known {
-			s.toolByIndex[index] = tc
-		}
-	}
 	if td.Index != nil {
 		s.toolByIndex[*td.Index] = tc
 	}

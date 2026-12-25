@@ -1277,18 +1277,55 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 	})
 }
 
+func TestNewChecksTheAddressesOfTheCloud(t *testing.T) {
+	t.Parallel()
+
+	const bad, good = "https://me:samplepw/x@cloud.test/v1", "https://me:samplepw@cloud.test/v1"
+	for _, tc := range []struct{ key, base, catalog, wantErr string }{
+		{"", bad, good, ""}, // not used without a key
+		{"", good, bad, "-tr-catalog-url"},
+		{"k", good, bad, "-tr-catalog-url"},
+		{"k", bad, good, "-tr-base-url"},
+		{"k", " ", good, "-tr-base-url"},
+		{"k", good, good, ""},
+	} {
+		s, err := New(config.Config{LocalMaxConcurrency: 1, TRAPIKey: tc.key, TRBaseURL: tc.base, TRCatalogURL: tc.catalog})
+		if tc.wantErr != "" {
+			if err == nil || !strings.HasPrefix(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "samplepw") {
+				t.Errorf("%+v: err = %v", tc, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		t.Cleanup(s.Close)
+		if got := s.catalogModelsURL(); got != "https://cloud.test/v1/models" {
+			t.Errorf("%+v: catalog = %s", tc, got)
+		}
+		if tc.key != "" && s.cfg.TRBaseURL != "https://cloud.test/v1" {
+			t.Errorf("%+v: base = %s", tc, s.cfg.TRBaseURL)
+		}
+	}
+}
+
 func TestMissingModelIsNotReadOutOfAnotherName(t *testing.T) {
 	t.Parallel()
 
-	for message, want := range map[string]bool{
-		"The Responses API for model my-model is currently not available.": false,
-		"The endpoint for org/model does not exist":                        false,
-		"API error: model my-model not found":                              true,
-		"The requested model does not exist: my-model or org/model":        true,
+	for _, tc := range []struct {
+		model, message string
+		want           bool
+	}{
+		{"my-model", "The Responses API for model my-model is currently not available.", false},
+		{"qwen:model", "The Responses API for model qwen:model is currently not available.", false},
+		{"org/model", "The endpoint for org/model does not exist", false},
+		{"my-model", "API error: model my-model not found", true},
+		{"my-model", "The requested model does not exist: my-model", true},
+		{"model", "The model org/model does not exist", true},
 	} {
-		body, _ := json.Marshal(map[string]any{"error": map[string]string{"message": message}})
-		if got := bodyMentionsModelNotFound(body, "my-model") || bodyMentionsModelNotFound(body, "org/model"); got != want {
-			t.Errorf("%q: missing = %v, want %v", message, got, want)
+		body, _ := json.Marshal(map[string]any{"error": map[string]string{"message": tc.message}})
+		if got := bodyMentionsModelNotFound(body, tc.model); got != tc.want {
+			t.Errorf("%s: %q: missing = %v, want %v", tc.model, tc.message, got, tc.want)
 		}
 	}
 }
@@ -1306,27 +1343,31 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 	t.Parallel()
 
 	for data, want := range map[string]sseVerdict{
-		`{"usage":{"prompt_tokens":1}}`:                                                                                   sseIgnore,
-		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
-		`{"type":"usage","usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
-		`{"type":"message","content":[ ],"usage":{"input_tokens":1}}`:                                                     sseIgnore,
-		`{"type":"message","content":null,"usage":{"input_tokens":1}}`:                                                    sseIgnore,
-		`{"type":"message","content":"hello","usage":{"input_tokens":1}}`:                                                 sseContent,
-		`{"type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":1}}`:                        sseContent,
-		`{"type":"message","usage":{"prompt_tokens":1}}`:                                                                  sseIgnore,
-		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`:                         sseContent,
-		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                                      sseIgnore,
-		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}`:                                   sseIgnore,
-		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"status":"in_progress"}}`:           sseIgnore,
-		`{"type":"response.output_item.added","item":{"type":"message","content":[{"type":"output_text","text":""}]}}`:    sseIgnore,
-		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"type":"summary_text","text":""}]}}`: sseIgnore,
-		`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}`:                       sseIgnore,
-		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`:                      sseIgnore,
-		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`:                                                               sseContent,
-		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":"no"}}`:                                 sseContent,
-		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"text":"so"}]}}`:                     sseContent,
-		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"so"}}`:                    sseContent,
-		`{"type":"response.completed","response":{"output":[]}}`:                                                          sseContent,
+		`{"usage":{"prompt_tokens":1}}`:                                                                                      sseIgnore,
+		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                                       sseIgnore,
+		`{"type":"usage","usage":{"prompt_tokens":1}}`:                                                                       sseIgnore,
+		`{"type":"message","content":[ ],"usage":{"input_tokens":1}}`:                                                        sseIgnore,
+		`{"type":"message","content":"","usage":{"input_tokens":1}}`:                                                         sseIgnore,
+		`{"type":"message","content":" ","usage":{"input_tokens":1}}`:                                                        sseContent,
+		`{"type":"message","content":[{"type":"text","text":""}],"usage":{"input_tokens":1}}`:                                sseIgnore,
+		`{"type":"message","content":[{"type":"text","text":""},{"type":"tool_use","name":"x"}],"usage":{"input_tokens":1}}`: sseContent,
+		`{"type":"message","content":null,"usage":{"input_tokens":1}}`:                                                       sseIgnore,
+		`{"type":"message","content":"hello","usage":{"input_tokens":1}}`:                                                    sseContent,
+		`{"type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":1}}`:                           sseContent,
+		`{"type":"message","usage":{"prompt_tokens":1}}`:                                                                     sseIgnore,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`:                            sseContent,
+		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                                         sseIgnore,
+		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}`:                                      sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"status":"in_progress"}}`:              sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"message","content":[{"type":"output_text","text":""}]}}`:       sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"type":"summary_text","text":""}]}}`:    sseIgnore,
+		`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}`:                          sseIgnore,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`:                         sseIgnore,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`:                                                                  sseContent,
+		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":"no"}}`:                                    sseContent,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"text":"so"}]}}`:                        sseContent,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"so"}}`:                       sseContent,
+		`{"type":"response.completed","response":{"output":[]}}`:                                                             sseContent,
 		`{"type":"message_stop"}`: sseContent,
 	} {
 		for _, event := range []string{"data: " + data + "\n\n", "event: message\ndata: " + data + "\n\n"} {

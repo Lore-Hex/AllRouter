@@ -1750,6 +1750,19 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 			`text`,
 			`{"index":1,"id":"c1","function":{"name":"second","arguments":""}}`,
 		}, []string{"lead{}", "second{}", "text"}},
+		"name after the arguments": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{}"}}`,
+			`{"index":1,"id":"c1","function":{"arguments":"{}"}}`,
+			`text`,
+			`{"index":1,"id":"c1","function":{"name":"second","arguments":""}}`,
+		}, []string{"lead{}", "second{}", "text"}},
+		"same call again after it waited": {[]string{
+			`{"index":0,"function":{"name":"lead","arguments":"{"}}`,
+			`{"index":1,"function":{"name":"read","arguments":"{\"x\":1}"}}`,
+			`{"index":0,"function":{"arguments":"}"}}`,
+			`text`,
+			`{"index":1,"function":{"name":"read","arguments":"{\"x\":2}"}}`,
+		}, []string{"lead{}", `read{"x":1}`, "text", `read{"x":2}`}},
 		"text after a replaced call without arguments": {[]string{
 			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{}"}}`,
 			`{"index":1,"function":{"name":"first","arguments":""}}`,
@@ -1863,5 +1876,42 @@ func TestTranslateStreamLimitsTheCallsThatWait(t *testing.T) {
 	in.WriteString("data: [DONE]\n\n")
 	if _, err := TranslateStream(strings.NewReader(in.String()), &out, "m"); !errors.Is(err, errToolArgsLimit) {
 		t.Fatalf("err = %v, want %v", err, errToolArgsLimit)
+	}
+}
+
+func TestTranslateStreamLimitsArguments(t *testing.T) {
+	t.Parallel()
+
+	const chunk = maxToolArgsBytes / 16
+	for name, tc := range map[string]struct {
+		chunks  map[int]int // by index, after a first call that stays open or not
+		lead    string
+		wantErr error
+	}{
+		"one call after another":   {map[int]int{1: 10, 2: 10}, "{}", nil},
+		"one call that is sent":    {map[int]int{1: 17}, "{}", errToolArgsLimit},
+		"two calls that wait":      {map[int]int{1: 10, 2: 10}, "{", errToolArgsLimit},
+		"two that wait and fit in": {map[int]int{1: 7, 2: 7}, "{", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var in strings.Builder
+			send := func(index int, name, args string) {
+				raw, _ := json.Marshal(map[string]any{"index": index, "function": map[string]string{"name": name, "arguments": args}})
+				fmt.Fprintf(&in, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[%s]}}]}\n\n", raw)
+			}
+			send(0, "lead", tc.lead)
+			for index := 1; tc.chunks[index] > 0; index++ {
+				send(index, "write", `{"x":"`)
+				for range tc.chunks[index] {
+					send(index, "", strings.Repeat("x", chunk))
+				}
+				send(index, "", `"}`)
+			}
+			in.WriteString("data: [DONE]\n\n")
+			if _, err := TranslateStream(strings.NewReader(in.String()), io.Discard, "m"); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }

@@ -593,6 +593,24 @@ func ParseURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
+// CloudURL checks an address of the cloud and leaves out a user and password:
+// the key goes in a header, and errors repeat the address. Only an empty address
+// stands for the default, so that a mistake never sends a key or prompt there.
+func CloudURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := ParseURL(raw)
+	if err != nil {
+		return "", err
+	}
+	if !strings.Contains(raw, "://") {
+		return "", errors.New("the address must begin with https:// or http://")
+	}
+	parsed.User = nil
+	return parsed.String(), nil
+}
+
 // DisplayURL returns raw without any user or password so addresses shown in
 // logs, the start banner, /stats, and -help never expose credentials.
 func DisplayURL(raw string) string {

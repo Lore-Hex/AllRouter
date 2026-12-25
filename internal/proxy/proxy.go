@@ -119,9 +119,15 @@ func New(cfg config.Config) (*Server, error) {
 		pool = newLocalPool(cfg.LocalMaxConcurrency, locals...)
 	}
 
+	var err error
+	if cfg.TRCatalogURL, err = config.CloudURL(cfg.TRCatalogURL); err != nil {
+		return nil, fmt.Errorf("-tr-catalog-url: %w", err)
+	}
 	var tr *upstream.TrustedRouter
 	if cfg.HasTrustedRouter() {
-		var err error
+		if cfg.TRBaseURL, err = config.CloudURL(cfg.TRBaseURL); err != nil {
+			return nil, fmt.Errorf("-tr-base-url: %w", err)
+		}
 		tr, err = upstream.NewTrustedRouterWithOptions(upstream.TrustedRouterOptions{
 			APIKey:      cfg.TRAPIKey,
 			BaseURL:     cfg.TRBaseURL,
@@ -837,7 +843,24 @@ var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has
 // only begins with "API error:" is about the model.
 var apiFor = regexp.MustCompile(`\b(?:api|endpoint)\s+(?:for|of|with|on)\W+(?:(?:the|this|requested|model)\W+)*$`)
 
-var insideName = regexp.MustCompile(`[\w./-]$`)
+// insideName matches what comes before the end of a name, as in my-model.
+var insideName = regexp.MustCompile(`[\w./:-]$`)
+
+// anyMention reports whether found holds for the text around a mention of name.
+func anyMention(text, name string, found func(before, after string) bool) bool {
+	for end := 0; name != ""; {
+		i := strings.Index(text[end:], name)
+		if i < 0 {
+			break
+		}
+		start := end + i
+		end = start + len(name)
+		if found(text[:start], text[end:]) {
+			return true
+		}
+	}
+	return false
+}
 
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	var payload struct {
@@ -868,23 +891,17 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 			return true
 		}
 	}
-	for _, name := range append(modelCandidates(strings.ToLower(model)), "model") {
-		for end := 0; name != ""; {
-			i := strings.Index(text[end:], name)
-			if i < 0 {
-				break
-			}
-			start := end + i
-			end = start + len(name)
-			if name == "model" && insideName.MatchString(text[:start]) {
-				continue // as in my-model
-			}
-			if missingAfter.MatchString(text[end:]) && !apiFor.MatchString(text[:start]) {
-				return true
-			}
+	missing := func(before, after string) bool {
+		return missingAfter.MatchString(after) && !apiFor.MatchString(before)
+	}
+	for _, name := range modelCandidates(strings.ToLower(model)) {
+		if anyMention(text, name, missing) {
+			return true
 		}
 	}
-	return false
+	return anyMention(text, "model", func(before, after string) bool {
+		return missing(before, after) && !insideName.MatchString(before)
+	})
 }
 
 func jsonErrorMessage(body []byte) (string, bool) {
@@ -1839,12 +1856,8 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		Choices      *[]json.RawMessage `json:"choices"`
 		Usage        json.RawMessage    `json:"usage"`
 		Content      json.RawMessage    `json:"content"`
-		ContentBlock *struct {
-			Type     string `json:"type"`
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
-		} `json:"content_block"`
-		Item *struct {
+		ContentBlock *sseContentBlock   `json:"content_block"`
+		Item         *struct {
 			Type    string        `json:"type"`
 			Content []ssePartText `json:"content"`
 			Summary []ssePartText `json:"summary"`
@@ -1864,7 +1877,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 	case "ping", "message_start", "response.created", "response.in_progress":
 		return sseIgnore, eventType, data
 	case "content_block_start":
-		if b := payload.ContentBlock; b != nil && (b.Type == "text" || b.Type == "thinking") && b.Text == "" && b.Thinking == "" {
+		if payload.ContentBlock != nil && payload.ContentBlock.isEmpty() {
 			return sseIgnore, eventType, data
 		}
 	case "response.output_item.added":
@@ -1876,7 +1889,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			return sseIgnore, eventType, data
 		}
 	case "", "message", "usage":
-		if payload.Choices == nil && isEmptyJSON(payload.Content) && len(payload.Usage) > 0 {
+		if payload.Choices == nil && isEmptyContent(payload.Content) && len(payload.Usage) > 0 {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
 	}
@@ -1895,12 +1908,25 @@ func hasText(parts ...ssePartText) bool {
 	return slices.ContainsFunc(parts, func(p ssePartText) bool { return p.Text != "" || p.Refusal != "" })
 }
 
-func isEmptyJSON(raw json.RawMessage) bool {
-	switch string(bytes.Join(bytes.Fields(raw), nil)) {
-	case "", "null", "[]", `""`:
-		return true
+type sseContentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Thinking string `json:"thinking"`
+}
+
+func (b sseContentBlock) isEmpty() bool {
+	return (b.Type == "text" || b.Type == "thinking") && b.Text == "" && b.Thinking == ""
+}
+
+// isEmptyContent reports whether the content of a message, a string or a list
+// of blocks, says nothing yet.
+func isEmptyContent(raw json.RawMessage) bool {
+	var text string
+	if len(raw) == 0 || json.Unmarshal(raw, &text) == nil {
+		return text == ""
 	}
-	return false
+	var blocks []sseContentBlock
+	return json.Unmarshal(raw, &blocks) == nil && !slices.ContainsFunc(blocks, func(b sseContentBlock) bool { return !b.isEmpty() })
 }
 
 func hasStreamErrorValue(raw json.RawMessage) bool {
