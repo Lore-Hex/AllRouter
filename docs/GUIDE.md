@@ -75,7 +75,7 @@ The answer's headers say what happened:
 | `forced` | The request asked for this place |
 | `burst-full` | Local servers were busy |
 | `burst-error` | The local server failed or doesn't have the model |
-| `burst-slow` | No first token within `-local-slow-after` |
+| `burst-slow` | The answer had not started within `-local-slow-after` |
 | `burst-context` | The prompt doesn't fit the local model |
 
 A request is never answered twice: it moves only before any part of an answer has reached your tool. JSON answers also carry `"allrouter": {"route": "…", "reason": "…"}`.
@@ -90,7 +90,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | `-cloud=explicit` | Only requests that name a cloud provider (`provider.only` or `provider.order`) go there. A model name alone is not enough |
 | `-cloud=off` | Nothing goes to the cloud. Here and with `explicit`, a request that only the cloud could answer gets status 403 |
 | `-max-cloud-spend 5` | Stop using the cloud after $5 per day (UTC). Local servers go on as before; a request that only the cloud can answer gets status 429 until midnight UTC |
-| `-local-slow-after 20s` | If a streamed request has no first byte after 20 seconds, ask the cloud and use its answer. If the cloud fails, keep waiting for the local server. Off by default |
+| `-local-slow-after 20s` | If a streamed answer has not started after 20 seconds, move the request to the cloud. If the cloud can't be reached, a local server gets it again. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
 
 The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. The cost is estimated from TrustedRouter's price list when it isn't reported: when a request breaks off early, or when you use another cloud service. Models that are not on the list then count as free, so set a limit at that service as well.
@@ -241,7 +241,7 @@ A local model can't do everything the cloud does, and AllRouter says so instead 
 | `-alias` | `ALLROUTER_ALIASES` |  | Serve a cloud model with a local one, `CLOUD=LOCAL`; repeat for several |
 | `-local-max-concurrency` | `ALLROUTER_LOCAL_MAX_CONCURRENCY` | `4` | Requests each local server gets at once |
 | `-local-queue-wait` | `ALLROUTER_LOCAL_QUEUE_WAIT` | `0s` | How long to wait for a free slot |
-| `-local-slow-after` | `ALLROUTER_LOCAL_SLOW_AFTER` | `0s` | If a streamed request has no first byte by then, ask the cloud and use its answer; 0 waits |
+| `-local-slow-after` | `ALLROUTER_LOCAL_SLOW_AFTER` | `0s` | If a streamed answer has not started by then, move the request to the cloud; 0 waits |
 | `-no-autodetect` | none | `false` | Don't look for local servers |
 | `-tr-api-key` | `TRUSTEDROUTER_API_KEY` |  | Your TrustedRouter key |
 | `-cloud` | `ALLROUTER_CLOUD` | `auto` | `auto`, `explicit` or `off` |

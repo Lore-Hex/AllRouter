@@ -14,7 +14,6 @@ import (
 const (
 	maxStreamLineBytes = 1 << 20
 	maxHeldToolCalls   = 256
-	maxToolNameBytes   = 64 << 10
 )
 
 var (
@@ -430,12 +429,8 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 		if call.id == "" {
 			call.id = deltaID
 		}
-		// Keep the name open until arguments arrive; skip chunks that repeat the full name so far.
-		if !call.started && call.args.Len() == 0 && deltaName != "" && deltaName != call.name {
-			if len(call.name)+len(deltaName) > maxToolNameBytes {
-				return errToolArgsLimit
-			}
-			call.name += deltaName
+		if call.name == "" {
+			call.name = deltaName // servers send a name in one piece
 		}
 	}
 
@@ -467,13 +462,16 @@ func (s *streamTranslator) startTool(call *streamToolCall) error {
 }
 
 func (s *streamTranslator) emitActiveTool(call *streamToolCall, args string) error {
-	if args == "" {
-		return nil
-	}
 	if !call.started {
+		if call.name == "" && args == "" {
+			return nil
+		}
 		if err := s.startTool(call); err != nil {
 			return err
 		}
+	}
+	if args == "" {
+		return nil
 	}
 	if call.argsBytes+len(args) > maxToolArgsBytes {
 		return errToolArgsLimit

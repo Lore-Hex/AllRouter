@@ -132,25 +132,15 @@ func LoadOllamaContext(ctx context.Context, baseURL, model string, client *http.
 	return lookupOllamaLoaded(loaded, model), nil
 }
 
-// OllamaModelMatch reports whether two Ollama model names refer to the same
-// model, treating an omitted tag as ":latest".
-func OllamaModelMatch(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return false
+// CanonicalName drops the ":latest" that Ollama adds to a name without a tag,
+// so that "llama3" and "llama3:latest" compare equal.
+func CanonicalName(name string) string {
+	name = strings.TrimSpace(name)
+	base, ok := strings.CutSuffix(name, ":latest")
+	if !ok || base == "" || strings.Contains(base[strings.LastIndexByte(base, '/')+1:], ":") {
+		return name
 	}
-	if a == b {
-		return true
-	}
-	return withDefaultLatest(a) == withDefaultLatest(b)
-}
-
-func withDefaultLatest(name string) string {
-	if !strings.Contains(name, ":") {
-		return name + ":latest"
-	}
-	return name
+	return base
 }
 
 func normalizeKind(kind string) string {
@@ -277,7 +267,7 @@ func lookupOllamaLoaded(loaded map[string]int, model string) int {
 		return n
 	}
 	for name, n := range loaded {
-		if n > 0 && OllamaModelMatch(name, model) {
+		if n > 0 && CanonicalName(name) == CanonicalName(model) {
 			return n
 		}
 	}

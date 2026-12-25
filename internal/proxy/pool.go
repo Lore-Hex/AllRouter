@@ -2,11 +2,11 @@ package proxy
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
+	"github.com/Lore-Hex/AllRouter/internal/localinfo"
 	"github.com/Lore-Hex/AllRouter/internal/upstream"
 )
 
@@ -44,40 +44,22 @@ type localBackend struct {
 	inFlight    int
 	failures    int
 	openUntil   time.Time
-	models      map[string]struct{}
+	models      map[string]struct{} // by canonical name
 	modelsAt    time.Time
 	refreshed   chan struct{} // not nil while a refresh runs; closed when it ends
 	modelsKnown bool
 }
 
-// hasModel reports whether b lists model, treating an untagged name and the
-// same name with ":latest" as equal (Ollama lists "llama3:latest" while
-// clients ask for "llama3").
+// hasModel reports whether b lists model, with or without ":latest".
 func (b *localBackend) hasModel(model string) bool {
-	if _, ok := b.models[model]; ok {
-		return true
-	}
-	if model == "" {
-		return false
-	}
-	if base, ok := strings.CutSuffix(model, ":latest"); ok && base != "" {
-		if i := strings.LastIndexByte(base, '/'); !strings.ContainsRune(base[i+1:], ':') {
-			_, ok = b.models[base]
-			return ok
-		}
-		return false
-	}
-	if i := strings.LastIndexByte(model, '/'); !strings.ContainsRune(model[i+1:], ':') {
-		_, ok := b.models[model+":latest"]
-		return ok
-	}
-	return false
+	_, ok := b.models[localinfo.CanonicalName(model)]
+	return ok
 }
 
 func (b *localBackend) setModelsLocked(ids []string, at time.Time) {
 	b.models = make(map[string]struct{}, len(ids))
 	for _, id := range ids {
-		b.models[id] = struct{}{}
+		b.models[localinfo.CanonicalName(id)] = struct{}{}
 	}
 	b.modelsAt = at
 	b.modelsKnown = true

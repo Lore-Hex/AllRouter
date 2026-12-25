@@ -47,6 +47,10 @@ type localFailure struct {
 	message string
 }
 
+// askLocalAgain means that a slow request was taken from its server, but the
+// cloud could not be reached: a local server gets it again, without a limit.
+var askLocalAgain = &localFailure{}
+
 func (f *localFailure) response() *http.Response {
 	hdr := f.header.Clone()
 	if hdr == nil {
@@ -139,6 +143,9 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 		next := s.tryLocal(w, r, pool, decision, body, ep, backend, &cloudTried)
 		if next == nil {
 			return
+		}
+		if next == askLocalAgain {
+			continue
 		}
 		if failurePriority(next) > failurePriority(failure) {
 			failure = next
@@ -233,10 +240,15 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 			select {
 			case result = <-attempt.done:
 			default:
-				if s.slowBurst(w, r, resolved, ep, attempt, cancel, release, cloudTried) {
+				// The request moves: this server stops working on it and gets its slot back.
+				cancel()
+				attempt.closeWhenDone()
+				release()
+				*cloudTried = true
+				if s.tryTrustedRouter(w, r, ep.trPath, resolved.TRBody, resolved.View.Stream, policy.ReasonBurstSlow, ep.family, resolved, true) {
 					return nil
 				}
-				result = attempt.wait()
+				return askLocalAgain
 			}
 		} else {
 			result = attempt.wait()
@@ -257,65 +269,6 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 	defer func() { _ = result.resp.Body.Close() }()
 	ep.respond(w, r, result.resp, decision, result.serverUsage)
 	return nil
-}
-
-// slowBurst asks the cloud once while a slow local attempt keeps running.
-// It returns true when the request is done (cloud answered, its body could not
-// be prepared, or the client went away), and false to wait for local.
-func (s *Server) slowBurst(
-	w http.ResponseWriter,
-	r *http.Request,
-	decision policy.Decision,
-	ep localEndpoint,
-	attempt *localFirstByteAttempt,
-	cancelLocal context.CancelFunc,
-	releaseLocal func(),
-	cloudTried *bool,
-) bool {
-	giveUpLocal := func() {
-		cancelLocal()
-		attempt.closeWhenDone()
-		releaseLocal()
-	}
-	cloudBody, cloudModel, stripUsageEvent, err := s.prepareCloudBody(decision.TRBody, decision.View.Stream, ep.family, decision)
-	if err != nil {
-		giveUpLocal()
-		errorsFor(ep.family)(w, policy.RouteTrustedRouter, policy.ReasonBurstSlow, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-		return true
-	}
-	*cloudTried = true
-	cloudCtx, cancelCloud := context.WithCancel(r.Context())
-	defer cancelCloud()
-	resp, err := s.tr.RawPost(cloudCtx, ep.trPath, cloudBody, r.Header)
-	if err != nil {
-		if r.Context().Err() != nil {
-			giveUpLocal()
-			return true
-		}
-		logf("cloud: unreachable during %s: %s", policy.ReasonBurstSlow, localErrorMessage(err))
-		return false
-	}
-	if resp.StatusCode >= 400 {
-		logf("cloud: status %d during %s; waiting for the local server", resp.StatusCode, policy.ReasonBurstSlow)
-		stop := time.AfterFunc(s.localErrorTimeout(), cancelCloud)
-		errBody, _ := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
-		stop.Stop()
-		_ = resp.Body.Close()
-		s.countUnusedCloudAnswer(errBody, policy.ReasonBurstSlow, ep.family, decision, cloudModel)
-		if r.Context().Err() != nil {
-			giveUpLocal()
-			return true
-		}
-		return false
-	}
-	giveUpLocal()
-	if r.Context().Err() != nil {
-		_ = resp.Body.Close()
-		return true
-	}
-	s.stats.countBurst(policy.ReasonBurstSlow)
-	s.serveCloudResponse(w, r, resp, policy.ReasonBurstSlow, ep.family, decision, cloudBody, cloudModel, stripUsageEvent)
-	return true
 }
 
 // finishLocalAttempt evaluates a completed local attempt. It returns nil when
@@ -544,7 +497,7 @@ func (s *Server) burst(w http.ResponseWriter, r *http.Request, decision policy.D
 	return s.tryTrustedRouter(w, r, ep.trPath, resolved.TRBody, resolved.View.Stream, reason, ep.family, resolved, true)
 }
 
-// hedgeAfter is how long to wait for the first local byte of a stream before
+// hedgeAfter is how long to wait for a local stream to say something before
 // moving on. Zero waits for as long as the local server needs.
 func (s *Server) hedgeAfter(decision policy.Decision) time.Duration {
 	if s.cfg.LocalSlowAfter <= 0 || !decision.View.Stream || !s.canBurst(decision) {
@@ -568,7 +521,7 @@ func (s *Server) WatchLocalServers(ctx context.Context, probe func(context.Conte
 	}
 	ticker := time.NewTicker(localRedetectInterval)
 	defer ticker.Stop()
-	s.watchLocalServers(ctx, ticker.C, probe, upstream.NewLocal)
+	s.watchLocalServers(ctx, ticker.C, probe, upstream.NewDetectedLocal)
 }
 
 func (s *Server) watchLocalServers(

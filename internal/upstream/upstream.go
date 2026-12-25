@@ -23,6 +23,7 @@ const (
 	// localDialTimeout bounds dead local-rig SYN attempts so saturated local routes
 	// free AllRouter slots quickly instead of waiting on OS TCP defaults.
 	localDialTimeout     = 3 * time.Second
+	detectedCheckTimeout = 5 * time.Second
 	defaultModelsTimeout = 10 * time.Second
 )
 
@@ -35,6 +36,35 @@ type Local struct {
 // NewLocal constructs a local upstream with a pooled HTTP transport.
 func NewLocal(rawBaseURL string) (*Local, error) {
 	return NewLocalWithHTTPClient(rawBaseURL, nil)
+}
+
+// NewDetectedLocal constructs a local upstream for a server that the automatic
+// search found. Another program may listen there later, so before each new
+// connection it checks that prompts would not go to a proxy with cloud access.
+func NewDetectedLocal(rawBaseURL string) (*Local, error) {
+	local, err := NewLocal(rawBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	transport := local.client.Transport.(*http.Transport)
+	check := &Local{baseURL: local.baseURL, client: &http.Client{
+		Transport:     transport.Clone(),
+		CheckRedirect: local.client.CheckRedirect,
+		Timeout:       detectedCheckTimeout,
+	}}
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		resp, err := check.Models(ctx)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		if brand.AnsweredByProxy(resp.Header) {
+			return nil, fmt.Errorf("%s is now a proxy, not a model server; set -local-url to use it anyway", config.DisplayURL(local.baseURL))
+		}
+		return dial(ctx, network, address)
+	}
+	return local, nil
 }
 
 // NewLocalWithHTTPClient constructs a local upstream with a caller-supplied
@@ -73,7 +103,8 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 	}
 	parsed, err := url.Parse(rawBaseURL)
 	if err != nil {
-		return "", err
+		// The parser's own message can repeat a password from the address.
+		return "", errors.New("local base URL is not a valid address like http://127.0.0.1:11434")
 	}
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return "", fmt.Errorf("local base URL must include scheme and host")

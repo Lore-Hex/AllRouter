@@ -275,19 +275,21 @@ func TestModelNotFound404ChecksRewrittenLocalAndCloudModels(t *testing.T) {
 	t.Run("rewritten cloud fallback model 404 stays 404 instead of 501", func(t *testing.T) {
 		t.Parallel()
 		local := allEndpoints{answerHandler(http.StatusServiceUnavailable, jsonType, `{"error":{"message":"busy"}}`)}
-		cloud := answerHandler(http.StatusNotFound, jsonType, `{"type":"error","error":{"type":"not_found_error","message":"model 'anthropic/claude-sonnet-4' not found"}}`)
-		proxy := newProxyWithHandlers(t, config.Config{
-			TRAPIKey:           "tr-key",
-			BurstOnError:       true,
-			BurstFallbackModel: "anthropic/claude-sonnet-4",
-		}, local, cloud)
+		for _, message := range []string{"model 'anthropic/claude-sonnet-4' not found", "model: anthropic/claude-sonnet-4"} {
+			cloud := answerHandler(http.StatusNotFound, jsonType, `{"type":"error","error":{"type":"not_found_error","message":"`+message+`"}}`)
+			proxy := newProxyWithHandlers(t, config.Config{
+				TRAPIKey:           "tr-key",
+				BurstOnError:       true,
+				BurstFallbackModel: "anthropic/claude-sonnet-4",
+			}, local, cloud)
 
-		resp, body := postJSON(t, proxy, messagesPath, `{"model":"local-coder","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, "")
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("status=%d, want 404; body=%s", resp.StatusCode, body)
-		}
-		if !strings.Contains(string(body), "anthropic/claude-sonnet-4") {
-			t.Fatalf("body=%s, want cloud model 404 preserved", body)
+			resp, body := postJSON(t, proxy, messagesPath, `{"model":"local-coder","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, "")
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("status=%d, want 404; body=%s", resp.StatusCode, body)
+			}
+			if !strings.Contains(string(body), "anthropic/claude-sonnet-4") {
+				t.Fatalf("body=%s, want cloud model 404 preserved", body)
+			}
 		}
 	})
 }
@@ -1176,27 +1178,32 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 	t.Run("non-missing error mentioning model still translates and does not burst", func(t *testing.T) {
 		t.Parallel()
 		for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
-			t.Run(http.StatusText(status), func(t *testing.T) {
-				t.Parallel()
-				var cloudCalls atomic.Int64
-				server := &apiServer{answers: map[string]func(http.ResponseWriter){
-					responsesPath:       answer(status, jsonType, `{"error":{"message":"model qwen does not support the Responses API"}}`),
-					chatCompletionsPath: answer(200, jsonType, okChat),
-				}}
-				p := newProxyWithHandlers(t, config.Config{
-					TRAPIKey:           "tr-key",
-					BurstOnError:       true,
-					BurstFallbackModel: "openai/gpt-4o",
-				}, allEndpoints{server}, jsonHandler(200, `{"id":"r","object":"response","output":[]}`, &cloudCalls))
+			for _, message := range []string{
+				"model qwen does not support the Responses API",
+				"The Responses API is not available for model qwen",
+			} {
+				t.Run(http.StatusText(status)+" "+message, func(t *testing.T) {
+					t.Parallel()
+					var cloudCalls atomic.Int64
+					server := &apiServer{answers: map[string]func(http.ResponseWriter){
+						responsesPath:       answer(status, jsonType, `{"error":{"message":"`+message+`"}}`),
+						chatCompletionsPath: answer(200, jsonType, okChat),
+					}}
+					p := newProxyWithHandlers(t, config.Config{
+						TRAPIKey:           "tr-key",
+						BurstOnError:       true,
+						BurstFallbackModel: "openai/gpt-4o",
+					}, allEndpoints{server}, jsonHandler(200, `{"id":"r","object":"response","output":[]}`, &cloudCalls))
 
-				resp, body := postJSON(t, p, responsesPath, `{"model":"qwen","input":"hi"}`, "")
-				if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || cloudCalls.Load() != 0 {
-					t.Fatalf("status=%d route=%s cloud=%d body=%s", resp.StatusCode, route(resp), cloudCalls.Load(), body)
-				}
-				if got, want := server.paths(), "/responses /chat/completions"; got != want {
-					t.Fatalf("paths = %q, want %q", got, want)
-				}
-			})
+					resp, body := postJSON(t, p, responsesPath, `{"model":"qwen","input":"hi"}`, "")
+					if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || cloudCalls.Load() != 0 {
+						t.Fatalf("status=%d route=%s cloud=%d body=%s", resp.StatusCode, route(resp), cloudCalls.Load(), body)
+					}
+					if got, want := server.paths(), "/responses /chat/completions"; got != want {
+						t.Fatalf("paths = %q, want %q", got, want)
+					}
+				})
+			}
 		}
 
 		// On chat completions, a 404/400 naming the model without saying it is
@@ -1253,4 +1260,28 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestOpeningEventsAreNotAnswers(t *testing.T) {
+	t.Parallel()
+
+	for data, want := range map[string]sseVerdict{
+		`{"usage":{"prompt_tokens":1}}`:                                                                         sseIgnore,
+		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                          sseIgnore,
+		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                            sseIgnore,
+		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}`:                         sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"status":"in_progress"}}`: sseIgnore,
+		`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}`:             sseIgnore,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`:            sseIgnore,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`:                                                     sseContent,
+		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":"no"}}`:                       sseContent,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"text":"so"}]}}`:           sseContent,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"so"}}`:          sseContent,
+		`{"type":"response.completed","response":{"output":[]}}`:                                                sseContent,
+		`{"type":"message_stop"}`: sseContent,
+	} {
+		if got, _, _ := classifySSEEvent([]byte("data: " + data + "\n\n")); got != want {
+			t.Errorf("%s: verdict = %v, want %v", data, got, want)
+		}
+	}
 }

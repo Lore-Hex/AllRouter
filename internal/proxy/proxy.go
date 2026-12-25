@@ -102,9 +102,13 @@ func New(cfg config.Config) (*Server, error) {
 
 	var pool *localPool
 	if cfg.HasLocal() {
+		newLocal := upstream.NewLocal
+		if cfg.LocalURLAutodetected {
+			newLocal = upstream.NewDetectedLocal
+		}
 		var locals []*upstream.Local
 		for _, url := range cfg.LocalURLs() {
-			local, err := upstream.NewLocal(url)
+			local, err := newLocal(url)
 			if err != nil {
 				return nil, fmt.Errorf("local upstream %q: %w", config.DisplayURL(url), err)
 			}
@@ -834,15 +838,6 @@ func hasModelNotFoundCode(body []byte) bool {
 	return strings.EqualFold(strings.TrimSpace(code), "model_not_found")
 }
 
-var missingModelPhrases = []string{
-	"not found",
-	"not exist",
-	"no such model",
-	"unknown model",
-	"not loaded",
-	"not available",
-}
-
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	if hasModelNotFoundCode(body) {
 		return true
@@ -851,13 +846,18 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 	if message, ok := jsonErrorMessage(body); ok {
 		text, minLen = message, 0
 	}
-	return containsModelCandidate(text, model, minLen) && mentionsMissingModel(text)
-}
-
-func mentionsMissingModel(text string) bool {
-	lower := strings.ToLower(text)
-	for _, phrase := range missingModelPhrases {
-		if strings.Contains(lower, phrase) {
+	if !containsModelCandidate(text, model, minLen) {
+		return false
+	}
+	text = strings.ToLower(text)
+	// Anthropic's form: {"type":"not_found_error","message":"model: <id>"}.
+	if strings.HasPrefix(text, "model: ") || strings.Contains(text, "no such model") || strings.Contains(text, "unknown model") {
+		return true
+	}
+	// "model x not found" is about the model; "no such API found for model x" is not.
+	for _, phrase := range []string{"not found", "not exist", "not loaded", "not available"} {
+		if subject, _, ok := strings.Cut(text, phrase); ok &&
+			(strings.Contains(subject, "model") || containsModelCandidate(subject, model, minLen)) {
 			return true
 		}
 	}
@@ -1811,17 +1811,20 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		Type         string             `json:"type"`
 		Error        json.RawMessage    `json:"error"`
 		Choices      *[]json.RawMessage `json:"choices"`
+		Usage        json.RawMessage    `json:"usage"`
 		ContentBlock *struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
 		} `json:"content_block"`
 		Item *struct {
 			Type    string            `json:"type"`
 			Content []json.RawMessage `json:"content"`
+			Summary []json.RawMessage `json:"summary"`
 		} `json:"item"`
 		Part *struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			Text    string `json:"text"`
+			Refusal string `json:"refusal"`
 		} `json:"part"`
 	}
 	if json.Unmarshal(data, &payload) != nil {
@@ -1837,16 +1840,20 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 	case "ping", "message_start", "response.created", "response.in_progress":
 		return sseIgnore, eventType, data
 	case "content_block_start":
-		if payload.ContentBlock != nil && payload.ContentBlock.Type == "text" && payload.ContentBlock.Text == "" {
+		if b := payload.ContentBlock; b != nil && (b.Type == "text" || b.Type == "thinking") && b.Text == "" && b.Thinking == "" {
 			return sseIgnore, eventType, data
 		}
 	case "response.output_item.added":
-		if payload.Item != nil && payload.Item.Type == "message" && len(payload.Item.Content) == 0 {
+		if item := payload.Item; item != nil && (item.Type == "message" || item.Type == "reasoning") && len(item.Content) == 0 && len(item.Summary) == 0 {
 			return sseIgnore, eventType, data
 		}
-	case "response.content_part.added":
-		if payload.Part != nil && (payload.Part.Type == "output_text" || payload.Part.Type == "text") && payload.Part.Text == "" {
+	case "response.content_part.added", "response.reasoning_summary_part.added":
+		if payload.Part != nil && payload.Part.Text == "" && payload.Part.Refusal == "" {
 			return sseIgnore, eventType, data
+		}
+	case "":
+		if payload.Choices == nil && len(payload.Usage) > 0 {
+			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
 	}
 	if payload.Choices != nil && isRoleOnlyChatChunk(*payload.Choices) {

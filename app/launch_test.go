@@ -2517,7 +2517,7 @@ func TestReusingRunningProxyOmitsLocalOnlyNote(t *testing.T) {
 		})
 	}
 
-	t.Run("reusing running proxy with burst fallback does not claim requests stay local", func(t *testing.T) {
+	t.Run("reusing running proxy with burst fallback does not suggest one", func(t *testing.T) {
 		running, pl := startRunning(t, 45850, "-burst-fallback-model", "openai/gpt-4o-mini")
 		h := newTestHarness(t, nil, makeRT(running.addr, pl))
 		if err := runWithDeps([]string{"claude", "-listen", running.addr}, "v1", h.deps); err != nil {
@@ -2526,12 +2526,12 @@ func TestReusingRunningProxyOmitsLocalOnlyNote(t *testing.T) {
 		if len(h.listenLog) != 0 {
 			t.Fatalf("expected reuse of running proxy, listenLog=%v", h.listenLog)
 		}
-		if strings.Contains(h.stderr.String(), "stay local") || strings.Contains(h.stderr.String(), "-burst-fallback-model") {
-			t.Fatalf("reusing running proxy should not promise requests stay local:\n%s", h.stderr.String())
+		if strings.Contains(h.stderr.String(), "-burst-fallback-model") {
+			t.Fatalf("reusing running proxy should not suggest a setting that it may have:\n%s", h.stderr.String())
 		}
 	})
 
-	t.Run("starting own proxy still prints local-only note when cloud has no fallback", func(t *testing.T) {
+	t.Run("starting own proxy suggests a fallback when the cloud has none", func(t *testing.T) {
 		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"}, ollama)
 		if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
 			t.Fatalf("runWithDeps() error = %v", err)
@@ -2539,7 +2539,7 @@ func TestReusingRunningProxyOmitsLocalOnlyNote(t *testing.T) {
 		if len(h.listenLog) != 1 {
 			t.Fatalf("expected embedded proxy, listenLog=%v", h.listenLog)
 		}
-		if !strings.Contains(h.stderr.String(), "long or failed requests stay local") {
+		if !strings.Contains(h.stderr.String(), "to let long or failed requests for qwen3:32b use the cloud, pass -burst-fallback-model") {
 			t.Fatalf("embedded proxy missing local-only note:\n%s", h.stderr.String())
 		}
 	})
@@ -2824,5 +2824,62 @@ func TestSharedModelUsesSmallestKnownContextWindow(t *testing.T) {
 				t.Fatalf("stderr missing richer server max context 131072:\n%s", h.stderr.String())
 			}
 		})
+	}
+}
+
+func TestSmallestServerSetsTheContextWindow(t *testing.T) {
+	for name, small := range map[string]string{
+		"same model with a tag": `{"id":"q:latest","owned_by":"vllm","max_model_len":4096}`,
+		"only a maximum":        `{"id":"q","owned_by":"vllm","max_context_length":4096}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/v1/models" {
+					return fakeJSONResp(r, 404, `{}`, nil), nil
+				}
+				if r.URL.Host == "127.0.0.1:8001" {
+					return fakeJSONResp(r, 200, `{"data":[`+small+`]}`, nil), nil
+				}
+				return fakeJSONResp(r, 200, `{"data":[{"id":"q","owned_by":"vllm","max_model_len":65536}]}`, nil), nil
+			})
+			for _, model := range []string{"q", "q:latest"} {
+				h := newTestHarness(t, nil, rt)
+				if err := runWithDeps([]string{"codex", "-model", model, "-local-url", "http://127.0.0.1:8000,http://127.0.0.1:8001"}, "v1", h.deps); err != nil {
+					t.Fatalf("runWithDeps() error = %v", err)
+				}
+				if !slices.Contains(h.invoked.Args, "model_context_window=4096") {
+					t.Fatalf("-model %s: args = %q, want the smaller server's 4096", model, h.invoked.Args)
+				}
+			}
+		})
+	}
+}
+
+func TestRestoreLocalCredentialsKeepsUsersOfOneAddressApart(t *testing.T) {
+	configured := []string{"http://alice:pw1@127.0.0.1:8000", "http://bob:pw2@127.0.0.1:8000", "127.0.0.1:9000"}
+	probed := []string{"http://127.0.0.1:8000/v1", "http://127.0.0.1:8000/v1", "http://127.0.0.1:7000/v1"}
+	want := []string{configured[0], configured[1], probed[2]}
+	if got := restoreLocalCredentials(probed, configured); !slices.Equal(got, want) {
+		t.Fatalf("restoreLocalCredentials() = %q, want %q", got, want)
+	}
+}
+
+func TestVersionNeedsNoValidSettings(t *testing.T) {
+	for _, arg := range []string{"version", "-version", "--version"} {
+		h := newTestHarness(t, map[string]string{"ALLROUTER_LOCAL_SLOW_AFTER": "soon"}, nil)
+		if err := runWithDeps([]string{arg}, "v1.2.3", h.deps); err != nil || strings.TrimSpace(h.stdout.String()) != "v1.2.3" {
+			t.Fatalf("%s: err=%v stdout=%q", arg, err, h.stdout.String())
+		}
+	}
+}
+
+func TestPlainClaudeNameGetsNoFallbackHint(t *testing.T) {
+	h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"},
+		ollamaSingleModelRT("claude-sonnet-5", 65536, 131072, []string{"completion", "tools"}))
+	if err := runWithDeps([]string{"claude", "-model", "claude-sonnet-5"}, "v1", h.deps); err != nil {
+		t.Fatalf("runWithDeps() error = %v", err)
+	}
+	if strings.Contains(h.stderr.String(), "burst-fallback-model") {
+		t.Fatalf("the model already goes to the cloud:\n%s", h.stderr.String())
 	}
 }

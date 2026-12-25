@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -41,9 +42,13 @@ func TestNormalizeOpenAIBase(t *testing.T) {
 			}
 		})
 	}
-	for _, invalid := range []string{"", "   ", "/only/path", "http://"} {
-		if got, err := NormalizeOpenAIBase(invalid); err == nil {
+	for _, invalid := range []string{"", "   ", "/only/path", "http://", "http://me:samplepw@127.0.0.1:bad", "http://me:samplepw/x@127.0.0.1", "http://me:samplepw@[::1"} {
+		got, err := NormalizeOpenAIBase(invalid)
+		if err == nil {
 			t.Fatalf("NormalizeOpenAIBase(%q) = %q, want error", invalid, got)
+		}
+		if strings.Contains(err.Error(), "samplepw") {
+			t.Fatalf("the error shows the password: %v", err)
 		}
 	}
 }
@@ -607,3 +612,64 @@ func (b *contextAwareStalledBody) Read(p []byte) (int, error) {
 }
 
 func (b *contextAwareStalledBody) Close() error { return nil }
+
+func TestDetectedLocalNeverSendsPromptsToAProxy(t *testing.T) {
+	t.Parallel()
+
+	const prompt = `{"messages":[{"role":"user","content":"private"}]}`
+	for _, header := range []string{"X-AllRouter-Proxy", "X-AllRouter-Route", "X-Bursty-Proxy", "X-Bursty-Route"} {
+		t.Run(header, func(t *testing.T) {
+			t.Parallel()
+			var isProxy atomic.Bool
+			var prompts atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if isProxy.Load() {
+					w.Header().Set(header, "local/policy")
+				}
+				if r.Method == http.MethodPost {
+					prompts.Add(1)
+				}
+				_, _ = io.WriteString(w, `{"data":[]}`)
+			}))
+			defer server.Close()
+
+			detected, err := NewDetectedLocal(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			given, err := NewLocal(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send := func(local *Local) error {
+				resp, err := local.Chat(context.Background(), []byte(prompt), nil)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					err = resp.Body.Close()
+				}
+				return err
+			}
+			if err := send(detected); err != nil || prompts.Load() != 1 {
+				t.Fatalf("model server: err=%v prompts=%d", err, prompts.Load())
+			}
+
+			// The model server stops, and a proxy starts at the same address.
+			isProxy.Store(true)
+			server.CloseClientConnections()
+			if err := send(detected); err == nil || !strings.Contains(err.Error(), "is now a proxy") || prompts.Load() != 1 {
+				t.Fatalf("proxy: err=%v prompts=%d", err, prompts.Load())
+			}
+			if _, err := detected.Models(context.Background()); err == nil {
+				t.Fatal("the proxy's model list was used")
+			}
+			if err := send(given); err != nil || prompts.Load() != 2 {
+				t.Fatalf("address given by the user: err=%v prompts=%d", err, prompts.Load())
+			}
+
+			isProxy.Store(false)
+			if err := send(detected); err != nil || prompts.Load() != 3 {
+				t.Fatalf("model server again: err=%v prompts=%d", err, prompts.Load())
+			}
+		})
+	}
+}

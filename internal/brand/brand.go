@@ -6,7 +6,10 @@
 // BurstyRouter setup keeps working while both products share one codebase.
 package brand
 
-import "strings"
+import (
+	"net/http"
+	"strings"
+)
 
 // Brand is one product identity.
 type Brand struct {
@@ -73,10 +76,15 @@ func Env(name string) string {
 // Header returns a response header name such as "X-AllRouter-Route".
 func Header(name string) string { return active.HeaderPrefix + name }
 
-// Headers returns every product's name for a response header, so automatic
-// server discovery skips both AllRouter and BurstyRouter.
-func Headers(name string) []string {
-	return []string{AllRouter.HeaderPrefix + name, BurstyRouter.HeaderPrefix + name}
+// AnsweredByProxy reports whether a response came from AllRouter or
+// BurstyRouter, which may send what they get to the cloud, not from a model server.
+func AnsweredByProxy(header http.Header) bool {
+	for _, product := range []Brand{AllRouter, BurstyRouter} {
+		if header.Get(product.HeaderPrefix+"Proxy") != "" || header.Get(product.HeaderPrefix+"Route") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Metric returns a metric name such as "allrouter_requests_total".

@@ -286,11 +286,6 @@ func (s *streamWriter) closeText(kind int, status string) {
 	s.finishOutputItem(st.index, spec.buildItem(st.id, status, text))
 }
 
-// waiting reports whether the call has content but was not announced yet.
-func (tc *streamToolCall) waiting() bool {
-	return !tc.added && (tc.rawName != "" || tc.rawArgs.Len() > 0)
-}
-
 func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, error) {
 	if td.Index != nil {
 		if tc, ok := s.toolByIndex[*td.Index]; ok {
@@ -299,10 +294,6 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 			newAfterComplete := td.ID == "" && td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
 			if !differentID && !newAfterComplete {
 				return tc, nil
-			}
-			// A new call in the same slot ends the one before it.
-			if tc.waiting() {
-				s.openToolCall(tc)
 			}
 		}
 	} else if td.ID != "" {
@@ -343,15 +334,8 @@ func (s *streamWriter) writeToolDelta(td chatToolCallRaw) error {
 	}
 	if !tc.added {
 		tc.upstreamID = firstNonEmpty(tc.upstreamID, td.ID)
-		// Keep the name open until arguments arrive; skip chunks that repeat the full name so far.
-		if name := td.Function.Name; name != "" && name != tc.rawName {
-			if s.totalToolArgBytes+len(name) >= maxToolArgBytes {
-				return errors.New("tool call arguments exceed 8 MiB limit")
-			}
-			s.totalToolArgBytes += len(name)
-			tc.rawName += name
-		}
-		if tc.rawName != "" && tc.rawArgs.Len() > 0 {
+		tc.rawName = td.Function.Name // servers send a name in one piece
+		if tc.rawName != "" {
 			s.openToolCall(tc)
 		}
 	} else if argChunk != "" {
@@ -410,9 +394,9 @@ func (s *streamWriter) finish() error {
 	s.ensureStarted()
 	status, incompleteReason := finishStatus(s.finishReason)
 
-	// Announce the calls that ended without arguments or without a name.
+	// Flush any tool call that received arguments without ever sending a name.
 	for _, tc := range s.toolOrder {
-		if tc.waiting() {
+		if !tc.added && tc.rawArgs.Len() > 0 {
 			s.openToolCall(tc)
 		}
 	}

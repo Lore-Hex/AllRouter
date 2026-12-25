@@ -165,8 +165,9 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 			return runDoctor(args[1:], version, deps)
 		case "help":
 			args = []string{"-help"}
-		case "version":
-			args = []string{"-version"}
+		case "version", "-version", "--version":
+			fmt.Fprintln(deps.stdout, version) // needs no valid settings
+			return nil
 		}
 	}
 
@@ -516,18 +517,24 @@ func discoverLocalServers(ctx context.Context, cfg *config.Config, probeTimeout 
 	var merged []discoveredModel
 	for _, list := range perServer {
 		for _, item := range list {
-			if idx, dup := seen[item.Model.Name]; dup {
-				// Use the smallest known context window across servers that carry
-				// this model so tools do not send prompts the smaller server rejects.
-				ctxWindow := smallestKnownContext(merged[idx].Model.ContextWindow, item.Model.ContextWindow)
-				if modelInfoRichness(item.Model) > modelInfoRichness(merged[idx].Model) {
-					merged[idx] = item
-				}
-				merged[idx].Model.ContextWindow = ctxWindow
+			name := localinfo.CanonicalName(item.Model.Name)
+			idx, dup := seen[name]
+			if !dup {
+				seen[name] = len(merged)
+				merged = append(merged, item)
 				continue
 			}
-			seen[item.Model.Name] = len(merged)
-			merged = append(merged, item)
+			// Any of these servers can get the request, so the smallest one sets
+			// how much context a tool may use.
+			window := smallestKnownContext(merged[idx].Model.ContextWindow, item.Model.ContextWindow)
+			largest := smallestKnownContext(merged[idx].Model.MaxContextWindow, item.Model.MaxContextWindow)
+			if window > 0 {
+				window = smallestKnownContext(window, largest)
+			}
+			if modelInfoRichness(item.Model) > modelInfoRichness(merged[idx].Model) {
+				merged[idx] = item
+			}
+			merged[idx].Model.ContextWindow, merged[idx].Model.MaxContextWindow = window, largest
 		}
 	}
 	return servers, merged

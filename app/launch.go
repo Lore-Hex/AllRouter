@@ -245,14 +245,17 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 // proxy's /stats back to this process's configured URLs so model discovery can
 // authenticate to those servers.
 func restoreLocalCredentials(probed, configured []string) []string {
-	byDisplay := make(map[string]string, len(configured))
+	// One address can be listed twice with different users, in the same order on both sides.
+	byDisplay := make(map[string][]string, len(configured))
 	for _, raw := range configured {
-		byDisplay[normalizedDisplayURL(raw)] = raw
+		display := normalizedDisplayURL(raw)
+		byDisplay[display] = append(byDisplay[display], raw)
 	}
 	out := slices.Clone(probed)
 	for i, raw := range probed {
-		if match, ok := byDisplay[normalizedDisplayURL(raw)]; ok {
-			out[i] = match
+		display := normalizedDisplayURL(raw)
+		if matches := byDisplay[display]; len(matches) > 0 {
+			out[i], byDisplay[display] = matches[0], matches[1:]
 		}
 	}
 	return out
@@ -400,15 +403,12 @@ func choiceForExplicitName(name string, aliases map[string]string, discovered []
 }
 
 func findModelIndex(name string, discovered []discoveredModel) int {
-	if name == "" {
-		return -1
-	}
 	fuzzy := -1
 	for i, item := range discovered {
 		if item.Model.Name == name {
 			return i
 		}
-		if fuzzy < 0 && isOllamaFlavor(item.ServerKind) && localinfo.OllamaModelMatch(item.Model.Name, name) {
+		if fuzzy < 0 && name != "" && localinfo.CanonicalName(item.Model.Name) == localinfo.CanonicalName(name) {
 			fuzzy = i
 		}
 	}
@@ -788,12 +788,12 @@ func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing b
 	}
 
 	var notes []string
-	// Only promise requests stay local when this process started the proxy; a
-	// running proxy may have its own aliases or -burst-fallback-model.
+	// A running proxy may have its own aliases or -burst-fallback-model, and
+	// plain Claude names go to the cloud without one.
 	if !reusing {
 		opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
-		if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud {
-			notes = append(notes, fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel))
+		if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud && !strings.HasPrefix(strings.ToLower(choice.ToolModel), "claude-") {
+			notes = append(notes, fmt.Sprintf("note: to let long or failed requests for %s use the cloud, pass -burst-fallback-model", choice.ToolModel))
 		}
 	}
 	if choice.Model.ContextWindow > 0 && choice.Model.ContextWindow < minRecommendedContext {
