@@ -366,7 +366,7 @@ func TestProxyVerifiedCloudErrorsReturn502WithoutFallback(t *testing.T) {
 func TestProxyModelsStopsWhenRequestContextCancelsDuringBodyRead(t *testing.T) {
 	t.Parallel()
 
-	reading := make(chan struct{})
+	reading := make(chan struct{}, 1) // holds the signal if the read comes first
 	p := newProxyWithVerifiedTR(t, config.Config{
 		TRAPIKey:  "tr-key",
 		TRBaseURL: "http://tr.test/v1",

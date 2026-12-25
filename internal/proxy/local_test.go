@@ -1351,7 +1351,8 @@ func TestUnknownSlashedLocalModelStaysLocalWhenCloudListIsInMemory(t *testing.T)
 		var cloudHits, catalogHits atomic.Int64
 		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true},
 			jsonHandler(http.StatusServiceUnavailable, `{"error":{"message":"local gpu busy"}}`, nil),
-			jsonHandler(200, okChat, &cloudHits),
+			// Names a model with a known price, so that no price is looked up in the background.
+			jsonHandler(200, strings.Replace(okChat, `"model":"m"`, `"model":"openai/gpt-4o"`, 1), &cloudHits),
 		)
 		proxy.catalog = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			catalogHits.Add(1)

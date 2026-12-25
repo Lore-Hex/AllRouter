@@ -557,7 +557,7 @@ func TestTrustedRouterModelsBoundsTimeAndStopsOnCancel(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			t.Parallel()
-			reading := make(chan struct{})
+			reading := make(chan struct{}, 1) // holds the signal if the read comes first
 			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: status,
