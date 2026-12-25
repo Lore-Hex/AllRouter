@@ -25,6 +25,8 @@ const (
 	ReasonBurstFull  Reason = "burst-full"
 	ReasonBurstError Reason = "burst-error"
 	ReasonBurstSlow  Reason = "burst-slow"
+	// ReasonBurstContext: the prompt does not fit the local model.
+	ReasonBurstContext Reason = "burst-context"
 )
 
 // ProviderDirective is the minimal provider routing shape AllRouter needs.
@@ -129,11 +131,13 @@ type Options struct {
 
 // Decision is a policy decision plus the body bytes to forward.
 type Decision struct {
-	Route                Route
-	Reason               Reason
-	LocalBody            []byte
-	TRBody               []byte
-	View                 RequestView
+	Route     Route
+	Reason    Reason
+	LocalBody []byte
+	TRBody    []byte
+	View      RequestView
+	// LocalModel is the model id the local server receives.
+	LocalModel           string
 	AliasKey             string
 	BurstAllowed         bool
 	BurstSkippedUnmapped bool
@@ -175,6 +179,7 @@ func Decide(raw []byte, hasLocal, hasTrustedRouter bool, options ...Options) (De
 			return err
 		}
 		decision.LocalBody = body
+		decision.LocalModel = localModelName(view, aliasTarget)
 		return nil
 	}
 	local := func(reason Reason) (Decision, error) {
@@ -273,6 +278,16 @@ func DecodeRequestView(raw []byte) (RequestView, error) {
 		return RequestView{}, fmt.Errorf("decode request body: %w", err)
 	}
 	return view, nil
+}
+
+func localModelName(view RequestView, aliasTarget string) string {
+	if target, ok := localModelTarget(view.Model); ok {
+		return target
+	}
+	if aliasTarget != "" {
+		return aliasTarget
+	}
+	return view.Model
 }
 
 func localForwardBody(raw []byte, view RequestView, aliasTarget string) ([]byte, error) {
@@ -386,8 +401,23 @@ func aliasFor(view RequestView, aliases map[string]string) (string, bool) {
 	if _, isLocal := localModelTarget(view.Model); isLocal || len(aliases) == 0 {
 		return "", false
 	}
-	target, ok := aliases[strings.ToLower(strings.TrimSpace(view.Model))]
-	return target, ok
+	model := strings.ToLower(strings.TrimSpace(view.Model))
+	if target, ok := aliases[model]; ok {
+		return target, true
+	}
+	// A trailing * matches any ending, so "claude-*" keeps working when a tool
+	// moves to a newer model id. The longest matching pattern wins.
+	var (
+		best  string
+		found bool
+	)
+	for pattern := range aliases {
+		prefix, ok := strings.CutSuffix(pattern, "*")
+		if ok && strings.HasPrefix(model, prefix) && (!found || len(pattern) > len(best)) {
+			best, found = pattern, true
+		}
+	}
+	return aliases[best], found
 }
 
 func applyBurstPolicy(decision *Decision, raw []byte, view RequestView, aliased bool, fallbackModel string) error {

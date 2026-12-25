@@ -52,5 +52,5 @@ func (c *cloudControl) LogBudgetBlockOnce(now time.Time, capMicro int64) {
 		return
 	}
 	c.budgetLogDay = day
-	log.Printf("allrouter cloud: daily cloud spend budget exhausted for %s (cap $%s; unpriced cloud usage counts $0 toward the cap)", day, formatUSDLog(capMicro))
+	logf("cloud: daily cloud spend budget exhausted for %s (cap $%s; unpriced cloud usage counts $0 toward the cap)", day, formatUSDLog(capMicro))
 }

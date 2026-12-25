@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 	"github.com/Lore-Hex/AllRouter/internal/policy"
 )
 
@@ -75,8 +76,8 @@ type recentDecisionWriter struct {
 func (w *recentDecisionWriter) WriteHeader(status int) {
 	if !w.wrote {
 		w.wrote = true
-		route := policy.Route(w.Header().Get("X-AllRouter-Route"))
-		reason := policy.Reason(w.Header().Get("X-AllRouter-Reason"))
+		route := policy.Route(w.Header().Get(brand.Header("Route")))
+		reason := policy.Reason(w.Header().Get(brand.Header("Reason")))
 		w.stats.recordRecentDecision(w.path, status, route, reason)
 	}
 	w.ResponseWriter.WriteHeader(status)

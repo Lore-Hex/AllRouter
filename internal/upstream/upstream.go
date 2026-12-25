@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -80,6 +81,9 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
+// BaseURL returns the normalized base URL, ending in /v1.
+func (l *Local) BaseURL() string { return l.baseURL }
+
 // Chat forwards a chat completions request to local /v1/chat/completions.
 func (l *Local) Chat(ctx context.Context, body []byte, inbound http.Header) (*http.Response, error) {
 	return l.do(ctx, http.MethodPost, "/chat/completions", bytes.NewReader(body), inbound)
@@ -112,22 +116,24 @@ type TrustedRouter struct {
 	client *trustedrouter.Client
 }
 
-// NewTrustedRouter constructs a TrustedRouter upstream.
-func NewTrustedRouter(apiKey, baseURL string) (*TrustedRouter, error) {
-	return NewTrustedRouterWithHTTPClient(apiKey, baseURL, nil)
+// NewTrustedRouter constructs a TrustedRouter upstream. catalogURL is the
+// control-plane base that serves the model catalog.
+func NewTrustedRouter(apiKey, baseURL, catalogURL string) (*TrustedRouter, error) {
+	return NewTrustedRouterWithHTTPClient(apiKey, baseURL, catalogURL, nil)
 }
 
 // NewTrustedRouterWithHTTPClient constructs a TrustedRouter upstream with a
 // caller-supplied client. A nil client lets the SDK use its default client.
-func NewTrustedRouterWithHTTPClient(apiKey, baseURL string, httpClient *http.Client) (*TrustedRouter, error) {
+func NewTrustedRouterWithHTTPClient(apiKey, baseURL, catalogURL string, httpClient *http.Client) (*TrustedRouter, error) {
 	// AllRouter is a proxy: inbound clients own retries, and SSE streams
 	// must live as long as the inbound request context waits.
 	client, err := trustedrouter.NewClient(trustedrouter.Options{
-		APIKey:     apiKey,
-		BaseURL:    baseURL,
-		HTTPClient: httpClient,
-		MaxRetries: ptr(0),
-		Timeout:    ptr(time.Duration(0)),
+		APIKey:         apiKey,
+		BaseURL:        baseURL,
+		ControlBaseURL: catalogURL,
+		HTTPClient:     httpClient,
+		MaxRetries:     ptr(0),
+		Timeout:        ptr(time.Duration(0)),
 	})
 	if err != nil {
 		return nil, err
@@ -152,9 +158,47 @@ func (t *TrustedRouter) RawPost(ctx context.Context, path string, body []byte, i
 	return t.client.RawRequest(ctx, http.MethodPost, path, json.RawMessage(body), opts)
 }
 
-// Models fetches the TrustedRouter model catalog through the SDK.
-func (t *TrustedRouter) Models(ctx context.Context) (*trustedrouter.ModelList, error) {
-	return t.client.Models(ctx, nil)
+// Close flushes the SDK's buffered reliability telemetry, if any.
+func (t *TrustedRouter) Close() { _ = t.client.Close() }
+
+// ErrNoModelList means the upstream works but has no /models endpoint.
+var ErrNoModelList = errors.New("upstream has no model list")
+
+// Models lists the cloud upstream's own models. It asks the configured base URL
+// rather than the SDK's control plane, because the API key must only ever be
+// sent to the server it belongs to.
+func (t *TrustedRouter) Models(ctx context.Context) ([]map[string]any, error) {
+	resp, err := t.client.RawRequest(ctx, http.MethodGet, "/models", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, ErrNoModelList
+		}
+		return nil, fmt.Errorf("list models: upstream returned %s", resp.Status)
+	}
+	return DecodeModels(resp.Body)
+}
+
+// maxModelsBytes bounds a model list. The full TrustedRouter catalog, with
+// every route and price, is a few megabytes.
+const maxModelsBytes = 64 << 20
+
+// DecodeModels reads the "data" array of a model list response.
+func DecodeModels(body io.Reader) ([]map[string]any, error) {
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(body, maxModelsBytes)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode model list: %w", err)
+	}
+	if payload.Data == nil {
+		return []map[string]any{}, nil
+	}
+	return payload.Data, nil
 }
 
 func copyForwardHeaders(dst http.Header, src http.Header) {

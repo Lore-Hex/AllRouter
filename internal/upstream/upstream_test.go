@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -105,7 +106,7 @@ func TestTrustedRouterDisablesSDKTimeoutForProxyStreams(t *testing.T) {
 		t.Fatal("control body read succeeded, want SDK timeout to prove the mechanism")
 	}
 
-	production, err := NewTrustedRouterWithHTTPClient("tr-key", "http://tr.test/v1", httpClient)
+	production, err := NewTrustedRouterWithHTTPClient("tr-key", "http://tr.test/v1", "http://tr.test/v1", httpClient)
 	if err != nil {
 		t.Fatalf("NewTrustedRouterWithHTTPClient() error = %v", err)
 	}
@@ -138,7 +139,7 @@ func TestTrustedRouterDoesNotRetryProxyRequests(t *testing.T) {
 		}, nil
 	})
 
-	tr, err := NewTrustedRouterWithHTTPClient("tr-key", "http://tr.test/v1", &http.Client{Transport: transport})
+	tr, err := NewTrustedRouterWithHTTPClient("tr-key", "http://tr.test/v1", "http://tr.test/v1", &http.Client{Transport: transport})
 	if err != nil {
 		t.Fatalf("NewTrustedRouterWithHTTPClient() error = %v", err)
 	}
@@ -167,7 +168,7 @@ func TestTrustedRouterRawRequestBodyIsVerbatim(t *testing.T) {
 		}, nil
 	})
 
-	tr, err := NewTrustedRouterWithHTTPClient("tr-key", "http://tr.test/v1", &http.Client{Transport: transport})
+	tr, err := NewTrustedRouterWithHTTPClient("tr-key", "http://tr.test/v1", "http://tr.test/v1", &http.Client{Transport: transport})
 	if err != nil {
 		t.Fatalf("NewTrustedRouterWithHTTPClient() error = %v", err)
 	}
@@ -212,4 +213,50 @@ func (b *delayedContextBody) Read(p []byte) (int, error) {
 
 func (b *delayedContextBody) Close() error {
 	return nil
+}
+
+func TestAPIKeyOnlyGoesToItsOwnUpstream(t *testing.T) {
+	var asked []string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		asked = append(asked, r.URL.Host+r.URL.Path)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"m","extra":{"kept":true}}]}`)),
+			Request:    r,
+		}, nil
+	})
+	tr, err := NewTrustedRouterWithHTTPClient("other-key", "http://other.test/v1", "http://catalog.test/v1", &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := tr.Models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || asked[0] != "other.test/v1/models" {
+		t.Fatalf("asked %v, want only the key's own upstream", asked)
+	}
+	if extra, _ := models[0]["extra"].(map[string]any); extra["kept"] != true {
+		t.Fatalf("model details were dropped: %v", models)
+	}
+}
+
+func TestModelsReportsAnUpstreamWithoutAList(t *testing.T) {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Status:     "404 Not Found",
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"not found"}}`)),
+			Request:    r,
+		}, nil
+	})
+	tr, err := NewTrustedRouterWithHTTPClient("key", "http://other.test/v1", "http://catalog.test/v1", &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if models, err := tr.Models(context.Background()); !errors.Is(err, ErrNoModelList) {
+		t.Fatalf("Models() = %v, %v, want ErrNoModelList", models, err)
+	}
 }

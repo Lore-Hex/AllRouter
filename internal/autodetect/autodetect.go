@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/upstream"
@@ -59,6 +60,47 @@ func Detect(ctx context.Context, probes []Probe, timeout time.Duration, client *
 		}
 	}
 	return Result{}, false
+}
+
+// DetectAll probes every candidate at once and returns each server that
+// answered, in preference order and without repeats.
+func DetectAll(ctx context.Context, probes []Probe, timeout time.Duration, client *http.Client) []Result {
+	results := make([]*Result, len(probes))
+	var wg sync.WaitGroup
+	for i, probe := range probes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if result, err := ProbeServer(ctx, probe, timeout, client); err == nil {
+				results[i] = &result
+			}
+		}()
+	}
+	wg.Wait()
+	seen := make(map[string]bool, len(results))
+	var found []Result
+	for _, result := range results {
+		if result == nil || seen[canonicalLoopback(result.URL)] {
+			continue
+		}
+		seen[canonicalLoopback(result.URL)] = true
+		found = append(found, *result)
+	}
+	return found
+}
+
+// canonicalLoopback treats localhost and 127.0.0.1 as one address, so
+// OLLAMA_HOST=localhost:11434 is not counted as a second server.
+func canonicalLoopback(baseURL string) string {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	switch parsed.Hostname() {
+	case "localhost", "0.0.0.0", "::1", "::":
+		return parsed.Scheme + "://127.0.0.1:" + parsed.Port() + parsed.Path
+	}
+	return baseURL
 }
 
 // ProbeServer performs one GET /v1/models probe.

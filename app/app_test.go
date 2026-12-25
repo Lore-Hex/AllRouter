@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"bytes"
@@ -10,23 +10,19 @@ import (
 )
 
 func TestPrintBootBannerGolden(t *testing.T) {
-	oldVersion := version
-	version = "v1.2.3"
-	t.Cleanup(func() { version = oldVersion })
-
 	var out bytes.Buffer
-	printBootBanner(&out, config.Config{
+	printBootBanner(&out, "v1.2.3", config.Config{
 		TRAPIKey:           "tr-key",
 		TRBaseURL:          "https://api.quillrouter.com/v1",
 		Cloud:              config.CloudExplicit,
 		MaxCloudSpendMicro: 1_250_000,
-	}, localBannerInfo{
+	}, []localBannerInfo{{
 		URL:             "http://127.0.0.1:11434/v1",
 		Flavor:          "Ollama",
 		ModelCount:      3,
 		ModelCountKnown: true,
 		Autodetected:    true,
-	}, proxy.SavingsTotals{
+	}}, proxy.SavingsTotals{
 		SavedUSDMicro:      12_345_678,
 		CloudSpendUSDMicro: 123_456,
 		TopReference:       "gpt-4o",
@@ -40,7 +36,7 @@ func TestPrintBootBannerGolden(t *testing.T) {
 		"cloud: api.quillrouter.com",
 		"mode: cloud=explicit, max-cloud-spend=$1.250000/day",
 		"savings: saved $12.345678 (ref: gpt-4o), cloud spend $0.123456",
-		"Point your tools at http://localhost:8383/v1",
+		"Point your tools at http://127.0.0.1:8383/v1",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("banner missing %q:\n%s", want, got)

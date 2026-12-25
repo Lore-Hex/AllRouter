@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
 
 type openAIChatResponse struct {
@@ -200,7 +202,7 @@ func parseToolInput(arguments string) any {
 	}
 	var input any
 	if err := decodeUseNumber([]byte(arguments), &input); err != nil {
-		log.Printf("allrouter anthropic: local tool_call arguments were not valid JSON: %v", err)
+		log.Printf(brand.Active().Slug+" anthropic: local tool_call arguments were not valid JSON: %v", err)
 		return map[string]any{}
 	}
 	return input

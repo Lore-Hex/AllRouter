@@ -9,8 +9,8 @@ import (
 	"expvar"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/AllRouter/internal/anthropic"
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/policy"
 	"github.com/Lore-Hex/AllRouter/internal/upstream"
@@ -38,6 +39,7 @@ const (
 	maxInboundBodyBytes = 32 << 20
 	max404SniffBytes    = 64 << 10
 	catalogTimeout      = 5 * time.Second
+	localModelsTimeout  = 5 * time.Second
 )
 
 type endpointFamily string
@@ -47,20 +49,6 @@ const (
 	endpointEmbeddings      endpointFamily = "embeddings"
 	endpointMessages        endpointFamily = "messages"
 	endpointResponses       endpointFamily = "responses"
-)
-
-type localCapableEndpoint struct {
-	family    endpointFamily
-	trPath    string
-	localPost func(context.Context, []byte, http.Header) (*http.Response, error)
-}
-
-type localSlotResult int
-
-const (
-	localSlotAcquired localSlotResult = iota
-	localSlotFull
-	localSlotCanceled
 )
 
 // SavingsTotals summarizes loaded savings state for startup display.
@@ -74,9 +62,8 @@ type SavingsTotals struct {
 // Server is the AllRouter HTTP proxy.
 type Server struct {
 	cfg            config.Config
-	local          *upstream.Local
+	pool           *localPool
 	tr             *upstream.TrustedRouter
-	localSlots     chan struct{}
 	stats          *stats
 	models         modelsCache
 	catalog        *http.Client
@@ -98,32 +85,32 @@ func New(cfg config.Config) (*Server, error) {
 		cfg.Cloud = config.CloudAuto
 	}
 
-	var local *upstream.Local
-	var err error
+	var pool *localPool
 	if cfg.HasLocal() {
-		local, err = upstream.NewLocal(cfg.LocalURL)
-		if err != nil {
-			return nil, fmt.Errorf("local upstream: %w", err)
+		var locals []*upstream.Local
+		for _, url := range cfg.LocalURLs() {
+			local, err := upstream.NewLocal(url)
+			if err != nil {
+				return nil, fmt.Errorf("local upstream %q: %w", url, err)
+			}
+			locals = append(locals, local)
 		}
+		pool = newLocalPool(cfg.LocalMaxConcurrency, locals...)
 	}
 
 	var tr *upstream.TrustedRouter
 	if cfg.HasTrustedRouter() {
-		tr, err = upstream.NewTrustedRouter(cfg.TRAPIKey, cfg.TRBaseURL)
+		var err error
+		tr, err = upstream.NewTrustedRouter(cfg.TRAPIKey, cfg.TRBaseURL, cfg.TRCatalogURL)
 		if err != nil {
 			return nil, fmt.Errorf("trustedrouter upstream: %w", err)
 		}
 	}
 
-	var slots chan struct{}
-	if local != nil {
-		slots = make(chan struct{}, cfg.LocalMaxConcurrency)
-	}
 	server := &Server{
 		cfg:            cfg,
-		local:          local,
+		pool:           pool,
 		tr:             tr,
-		localSlots:     slots,
 		stats:          newStats(),
 		catalog:        &http.Client{Timeout: catalogTimeout},
 		savings:        newSavingsMeter(cfg.StateFile),
@@ -158,12 +145,16 @@ func (s *Server) WarmPricingCatalog() {
 			time.Sleep(s.warmRetryDelay)
 			continue
 		}
-		log.Printf("allrouter savings: pricing catalog warm failed: %v", err)
+		logf("savings: pricing catalog warm failed: %v", err)
 	}
 }
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.blockedBrowserRequest(r) {
+		writeError(w, http.StatusForbidden, "cross_site_request", "requests from other websites are refused; set a token to allow a browser app", "permission_error")
+		return
+	}
 	if s.savings != nil {
 		w = &savingsHeaderWriter{ResponseWriter: w, savings: s.savings}
 	}
@@ -230,7 +221,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
-		"local":         s.local != nil,
+		"local":         s.pool != nil,
 		"trustedrouter": s.tr != nil,
 		"preset":        s.cfg.Preset,
 		"backup_models": s.currentBackupModels(),
@@ -249,8 +240,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.cloud != nil {
 		payload["cloud_mode"] = string(s.cloud.EffectiveMode())
 	}
-	if s.local != nil {
-		payload["local_capacity"] = s.cfg.LocalMaxConcurrency
+	if s.pool != nil {
+		payload["local_capacity"] = s.pool.capacity()
+		payload["local_servers"] = s.pool.snapshot()
 	} else {
 		payload["local_capacity"] = 0
 	}
@@ -269,22 +261,24 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	s.handleLocalCapable(w, r, localCapableEndpoint{
+	s.handleLocalCapable(w, r, localEndpoint{
 		family: endpointChatCompletions,
 		trPath: trChatPath,
-		localPost: func(ctx context.Context, body []byte, header http.Header) (*http.Response, error) {
-			return s.local.Chat(ctx, body, header)
+		post: func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error) {
+			return up.Chat(ctx, body, header)
 		},
+		respond: s.respondLocal(endpointChatCompletions),
 	})
 }
 
 func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
-	s.handleLocalCapable(w, r, localCapableEndpoint{
+	s.handleLocalCapable(w, r, localEndpoint{
 		family: endpointEmbeddings,
 		trPath: trEmbeddingsPath,
-		localPost: func(ctx context.Context, body []byte, header http.Header) (*http.Response, error) {
-			return s.local.Embeddings(ctx, body, header)
+		post: func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error) {
+			return up.Embeddings(ctx, body, header)
 		},
+		respond: s.respondLocal(endpointEmbeddings),
 	})
 }
 
@@ -306,12 +300,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if movedSystemMessages > 0 {
-		log.Printf("allrouter anthropic: normalized inline system messages count=%d", movedSystemMessages)
+		logf("anthropic: normalized inline system messages count=%d", movedSystemMessages)
 	}
 	if roles := unsupportedAnthropicMessageRoles(raw); len(roles) > 0 {
-		log.Printf("allrouter anthropic: unsupported message roles=%q", roles)
+		logf("anthropic: unsupported message roles=%q", roles)
 	}
-	decision, err := policy.Decide(raw, s.local != nil, s.tr != nil, policy.Options{
+	decision, err := policy.Decide(raw, s.pool != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
 	})
@@ -348,7 +342,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			writeAnthropicTranslationError(w, policy.RouteLocal, decision.Reason, err)
 			return
 		}
-		s.serveLocalMessages(w, r, decision, localBody)
+		s.serveLocal(w, r, decision, localBody, localEndpoint{
+			family: endpointMessages,
+			trPath: trMessagesPath,
+			post: func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error) {
+				return up.Chat(ctx, body, header)
+			},
+			respond: s.serveLocalMessagesResponse,
+		})
 	case policy.RouteTrustedRouter:
 		s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, decision.Reason, endpointMessages, decision)
 	default:
@@ -356,7 +357,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endpoint localCapableEndpoint) {
+func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endpoint localEndpoint) {
 	if r.Method != http.MethodPost {
 		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", "invalid_request_error")
 		return
@@ -368,7 +369,7 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 		return
 	}
-	decision, err := policy.Decide(raw, s.local != nil, s.tr != nil, policy.Options{
+	decision, err := policy.Decide(raw, s.pool != nil, s.tr != nil, policy.Options{
 		Aliases:            s.cfg.Aliases,
 		BurstFallbackModel: s.cfg.BurstFallbackModel,
 	})
@@ -392,253 +393,12 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 
 	switch decision.Route {
 	case policy.RouteLocal:
-		s.serveLocalCapable(w, r, decision, endpoint)
+		s.serveLocal(w, r, decision, decision.LocalBody, endpoint)
 	case policy.RouteTrustedRouter:
 		s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, decision.Reason, endpoint.family, decision)
 	default:
 		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusInternalServerError, "internal_error", "unknown route", "api_error")
 	}
-}
-
-func (s *Server) serveLocalCapable(w http.ResponseWriter, r *http.Request, decision policy.Decision, endpoint localCapableEndpoint) {
-	forced := decision.Reason == policy.ReasonForced
-	if s.local == nil {
-		if s.tr != nil {
-			if decision.Reason != policy.ReasonForced && s.cloud != nil && s.cloud.EffectiveMode() != config.CloudAuto {
-				writeRoutedError(w, policy.RouteLocal, policy.ReasonPolicy, http.StatusBadGateway, "no_local_upstream", "local upstream is not configured", "api_error")
-				return
-			}
-			s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, decision.Reason, endpoint.family, decision)
-			return
-		}
-		writeRoutedError(w, policy.RouteLocal, policy.ReasonPolicy, http.StatusBadGateway, "no_local_upstream", "local upstream is not configured", "api_error")
-		return
-	}
-
-	switch s.acquireLocalSlot(r.Context()) {
-	case localSlotCanceled:
-		return
-	case localSlotFull:
-		if !forced && s.tr != nil {
-			if decision.BurstAllowed {
-				switch s.allowAutomaticCloud(w, policy.ReasonBurstFull) {
-				case cloudAllowed:
-					s.stats.burstsFull.Add(1)
-					s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstFull, endpoint.family, decision)
-					return
-				case cloudBlockedBudget:
-					return
-				case cloudBlockedMode:
-				}
-			}
-			s.countSkippedUnmapped(decision)
-		}
-		w.Header().Set("Retry-After", "1")
-		writeRoutedError(w, policy.RouteLocal, policy.ReasonBurstFull, http.StatusTooManyRequests, "local_overloaded", "local upstream is full", "rate_limit_error")
-		return
-	case localSlotAcquired:
-	}
-	var releaseOnce sync.Once
-	releaseLocalSlot := func() {
-		releaseOnce.Do(s.releaseLocalSlot)
-	}
-	defer releaseLocalSlot()
-
-	localCtx, cancelLocal := context.WithCancel(r.Context())
-	defer cancelLocal()
-
-	var (
-		resp             *http.Response
-		err              error
-		errAfterResponse bool
-	)
-	if !forced && s.shouldHedgeSlowLocal(decision) {
-		attempt := startLocalFirstByteAttempt(localCtx, endpoint, decision.LocalBody, r.Header)
-		var slow bool
-		result := attempt.waitWithin(s.cfg.LocalSlowAfter)
-		resp, slow, err, errAfterResponse = result.resp, result.slow, result.err, result.errAfterResponse
-		if slow {
-			switch s.allowAutomaticCloud(w, policy.ReasonBurstSlow) {
-			case cloudAllowed:
-				s.stats.burstsSlow.Add(1)
-				cancelLocal()
-				attempt.closeActiveBody()
-				attempt.closeWhenDone()
-				releaseLocalSlot()
-				s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstSlow, endpoint.family, decision)
-				return
-			case cloudBlockedBudget:
-				cancelLocal()
-				attempt.closeActiveBody()
-				attempt.closeWhenDone()
-				releaseLocalSlot()
-				return
-			case cloudBlockedMode:
-				result = attempt.wait()
-				resp, err, errAfterResponse = result.resp, result.err, result.errAfterResponse
-			}
-		}
-	} else {
-		resp, err = endpoint.localPost(localCtx, decision.LocalBody, r.Header)
-	}
-	if err != nil {
-		if errAfterResponse {
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
-			writeRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", err.Error(), "api_error")
-			return
-		}
-		if !forced && s.cfg.BurstOnError && s.tr != nil {
-			if decision.BurstAllowed {
-				switch s.allowAutomaticCloud(w, policy.ReasonBurstError) {
-				case cloudAllowed:
-					s.stats.burstsError.Add(1)
-					releaseLocalSlot()
-					s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstError, endpoint.family, decision)
-					return
-				case cloudBlockedBudget:
-					return
-				case cloudBlockedMode:
-				}
-			}
-			s.countSkippedUnmapped(decision)
-		}
-		writeRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", err.Error(), "api_error")
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	shouldBurst, err := shouldBurstLocalResponse(resp, decision.View.Model)
-	if err != nil {
-		writeRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", err.Error(), "api_error")
-		return
-	}
-	if shouldBurst && !forced && s.cfg.BurstOnError && s.tr != nil {
-		if decision.BurstAllowed {
-			switch s.allowAutomaticCloud(w, policy.ReasonBurstError) {
-			case cloudAllowed:
-				s.stats.burstsError.Add(1)
-				closeBurstResponseBody(resp)
-				releaseLocalSlot()
-				s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstError, endpoint.family, decision)
-				return
-			case cloudBlockedBudget:
-				closeBurstResponseBody(resp)
-				return
-			case cloudBlockedMode:
-			}
-		}
-		s.countSkippedUnmapped(decision)
-	}
-	if shouldBurst && forced {
-		closeBurstResponseBody(resp)
-		writeRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", fmt.Sprintf("local upstream returned status %d", resp.StatusCode), "api_error")
-		return
-	}
-
-	if forced && s.cfg.LocalSlowAfter > 0 {
-		resp.Body = logSlowFirstByteReadCloser(resp.Body, s.cfg.LocalSlowAfter, decision.View.Model)
-	}
-
-	s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, endpoint.family, decision)
-}
-
-func (s *Server) serveLocalMessages(w http.ResponseWriter, r *http.Request, decision policy.Decision, localBody []byte) {
-	forced := decision.Reason == policy.ReasonForced
-	if s.local == nil {
-		if s.tr != nil {
-			if decision.Reason != policy.ReasonForced && s.cloud != nil && s.cloud.EffectiveMode() != config.CloudAuto {
-				writeAnthropicRoutedError(w, policy.RouteLocal, policy.ReasonPolicy, http.StatusBadGateway, "local upstream is not configured", "api_error")
-				return
-			}
-			s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, decision.Reason, endpointMessages, decision)
-			return
-		}
-		writeAnthropicRoutedError(w, policy.RouteLocal, policy.ReasonPolicy, http.StatusBadGateway, "local upstream is not configured", "api_error")
-		return
-	}
-
-	switch s.acquireLocalSlot(r.Context()) {
-	case localSlotCanceled:
-		return
-	case localSlotFull:
-		if !forced && s.tr != nil {
-			if decision.BurstAllowed {
-				switch s.allowAutomaticCloud(w, policy.ReasonBurstFull) {
-				case cloudAllowed:
-					s.stats.burstsFull.Add(1)
-					s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstFull, endpointMessages, decision)
-					return
-				case cloudBlockedBudget:
-					return
-				case cloudBlockedMode:
-				}
-			}
-			s.countSkippedUnmapped(decision)
-		}
-		w.Header().Set("Retry-After", "1")
-		writeAnthropicRoutedError(w, policy.RouteLocal, policy.ReasonBurstFull, http.StatusTooManyRequests, "local upstream is full", "rate_limit_error")
-		return
-	case localSlotAcquired:
-	}
-	var releaseOnce sync.Once
-	releaseLocalSlot := func() {
-		releaseOnce.Do(s.releaseLocalSlot)
-	}
-	defer releaseLocalSlot()
-
-	resp, err := s.local.Chat(r.Context(), localBody, r.Header)
-	if err != nil {
-		if !forced && s.cfg.BurstOnError && s.tr != nil {
-			if decision.BurstAllowed {
-				switch s.allowAutomaticCloud(w, policy.ReasonBurstError) {
-				case cloudAllowed:
-					s.stats.burstsError.Add(1)
-					releaseLocalSlot()
-					s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstError, endpointMessages, decision)
-					return
-				case cloudBlockedBudget:
-					return
-				case cloudBlockedMode:
-				}
-			}
-			s.countSkippedUnmapped(decision)
-		}
-		writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, err.Error(), "api_error")
-		return
-	}
-	defer resp.Body.Close()
-
-	shouldBurst, err := shouldBurstLocalResponse(resp, decision.View.Model)
-	if err != nil {
-		writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, err.Error(), "api_error")
-		return
-	}
-	if shouldBurst && !forced && s.cfg.BurstOnError && s.tr != nil {
-		if decision.BurstAllowed {
-			switch s.allowAutomaticCloud(w, policy.ReasonBurstError) {
-			case cloudAllowed:
-				s.stats.burstsError.Add(1)
-				closeBurstResponseBody(resp)
-				releaseLocalSlot()
-				s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, policy.ReasonBurstError, endpointMessages, decision)
-				return
-			case cloudBlockedBudget:
-				closeBurstResponseBody(resp)
-				return
-			case cloudBlockedMode:
-			}
-		}
-		s.countSkippedUnmapped(decision)
-	}
-	if shouldBurst && forced {
-		closeBurstResponseBody(resp)
-		writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, fmt.Sprintf("local upstream returned status %d", resp.StatusCode), "api_error")
-		return
-	}
-
-	s.serveLocalMessagesResponse(w, r, resp, decision)
 }
 
 func (s *Server) serveLocalMessagesResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision) {
@@ -672,7 +432,7 @@ func (s *Server) serveLocalMessagesResponse(w http.ResponseWriter, r *http.Reque
 		}
 		usage, err := anthropic.TranslateStream(resp.Body, flushWriter{w: w, flusher: flusher}, decision.View.Model)
 		if err != nil {
-			log.Printf("allrouter anthropic: local stream translation failed: %v", err)
+			logf("anthropic: local stream translation failed: %v", err)
 		}
 		s.recordAnthropicLocalUsage(r.Context(), decision, usage, true)
 		return
@@ -713,36 +473,24 @@ func (s *Server) recordAnthropicLocalUsage(ctx context.Context, decision policy.
 	return s.recordResponseUsage(ctx, policy.RouteLocal, decision, capture, streaming)
 }
 
-type cloudAllowance int
-
-const (
-	cloudAllowed cloudAllowance = iota
-	cloudBlockedMode
-	cloudBlockedBudget
-)
-
-func (s *Server) allowAutomaticCloud(w http.ResponseWriter, reason policy.Reason) cloudAllowance {
-	if s.cloud != nil && s.cloud.EffectiveMode() != config.CloudAuto {
-		s.stats.cloudBlockedMode.Add(1)
-		return cloudBlockedMode
+func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision) {
+	return func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision) {
+		s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, family, decision)
 	}
-	if s.writeCloudBudgetBlockIfNeeded(w, reason) {
-		return cloudBlockedBudget
-	}
-	return cloudAllowed
 }
 
 func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision) {
 	explicit := reason == policy.ReasonForced || isTrustedRouterOnlyEndpoint(endpoint)
-	if s.writeCloudModeBlockIfNeeded(w, reason, explicit) {
+	writeErr := errorsFor(endpoint)
+	if s.writeCloudModeBlockIfNeeded(w, reason, explicit, writeErr) {
 		return
 	}
-	if s.writeCloudBudgetBlockIfNeeded(w, reason) {
+	if s.writeCloudBudgetBlockIfNeeded(w, reason, writeErr) {
 		return
 	}
 	if s.tr == nil {
 		w.Header().Set("Retry-After", "1")
-		writeRoutedError(w, policy.RouteLocal, reason, http.StatusTooManyRequests, "local_overloaded", "TrustedRouter is not configured", "rate_limit_error")
+		writeErr(w, policy.RouteLocal, reason, http.StatusTooManyRequests, "local_overloaded", "TrustedRouter is not configured", "rate_limit_error")
 		return
 	}
 	cloudBody := body
@@ -750,30 +498,35 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		var err error
 		cloudBody, err = policy.AddFallbackModels(body, s.currentBackupModels())
 		if err != nil {
-			writeRoutedError(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
+			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 			return
 		}
 	}
 	resp, err := s.tr.RawPost(r.Context(), path, cloudBody, r.Header)
 	if err != nil {
 		if passthroughEndpointNotFound(endpoint, err) {
-			writePassthroughUnsupported(w, r.URL.Path, reason)
+			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
 			return
 		}
 		status, message := trustedRouterError(err)
-		writeRoutedError(w, policy.RouteTrustedRouter, reason, status, "trustedrouter_upstream_error", message, "api_error")
+		writeErr(w, policy.RouteTrustedRouter, reason, status, "trustedrouter_upstream_error", message, "api_error")
 		return
 	}
 	defer resp.Body.Close()
 	if isTrustedRouterOnlyEndpoint(endpoint) && resp.StatusCode == http.StatusNotFound {
-		drainAndClose(resp.Body)
-		writePassthroughUnsupported(w, r.URL.Path, reason)
-		return
+		// A 404 about the model is the caller's to fix; any other 404 means the
+		// upstream has no such endpoint.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
+		if err != nil || decision.View.Model == "" || !bodyMentionsModelNotFound(body, decision.View.Model) {
+			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
+			return
+		}
+		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(body), resp.Body), Closer: resp.Body}
 	}
 	s.serveUpstreamResponse(w, r, resp, policy.RouteTrustedRouter, reason, requestStream, endpoint, decision)
 }
 
-func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, explicit bool) bool {
+func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, explicit bool, writeErr errorWriter) bool {
 	if s.cloud == nil {
 		return false
 	}
@@ -786,18 +539,18 @@ func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason polic
 			return false
 		}
 		s.stats.cloudBlockedMode.Add(1)
-		writeRoutedError(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_disabled", "cloud disabled by -cloud=explicit", "rate_limit_error")
+		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_disabled", "cloud disabled by -cloud=explicit", "rate_limit_error")
 		return true
 	case config.CloudOff:
 		s.stats.cloudBlockedMode.Add(1)
-		writeRoutedError(w, policy.RouteTrustedRouter, reason, http.StatusServiceUnavailable, "cloud_disabled", "cloud disabled by -cloud=off", "api_error")
+		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusServiceUnavailable, "cloud_disabled", "cloud disabled by -cloud=off", "api_error")
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason policy.Reason) bool {
+func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, writeErr errorWriter) bool {
 	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
 		return false
 	}
@@ -810,7 +563,7 @@ func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason pol
 		s.cloud.LogBudgetBlockOnce(now, s.cfg.MaxCloudSpendMicro)
 	}
 	w.Header().Set("Retry-After", strconv.FormatInt(retryAfterUTCMidnight(now), 10))
-	writeRoutedError(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_budget_exhausted", "daily cloud spend budget exhausted", "cloud_budget_exhausted")
+	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_budget_exhausted", "daily cloud spend budget exhausted", "cloud_budget_exhausted")
 	return true
 }
 
@@ -858,10 +611,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			merged = append(merged, models...)
 		}
 	}
-	if s.local != nil {
-		if models, err := s.localModels(r.Context()); err == nil {
-			merged = append(merged, models...)
-		}
+	if s.pool != nil {
+		merged = append(merged, s.localModels(r.Context())...)
 	}
 	merged = append(merged, aliasModels(s.cfg.Aliases)...)
 
@@ -877,7 +628,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) defaultRoute() policy.Route {
-	if s.local != nil {
+	if s.pool != nil {
 		return policy.RouteLocal
 	}
 	return policy.RouteTrustedRouter
@@ -893,6 +644,9 @@ func (s *Server) Close() {
 		s.logSavingsSummary()
 		if s.savings != nil {
 			s.savings.Close()
+		}
+		if s.tr != nil {
+			s.tr.Close()
 		}
 	})
 }
@@ -937,45 +691,7 @@ func (s *Server) logSavingsSummary() {
 		return
 	}
 	saved, cloudSpend, ref := s.savings.Totals()
-	log.Printf("allrouter savings: served %.0f%% locally, saved $%s (ref: %s), cloud spend $%s", s.stats.localShare()*100, formatUSDLog(saved), ref, formatUSDLog(cloudSpend))
-}
-
-func (s *Server) acquireLocalSlot(ctx context.Context) localSlotResult {
-	if s.localSlots == nil {
-		return localSlotFull
-	}
-	select {
-	case <-ctx.Done():
-		return localSlotCanceled
-	default:
-	}
-	if s.cfg.LocalQueueWait == 0 {
-		select {
-		case s.localSlots <- struct{}{}:
-			s.stats.inFlightLocal.Add(1)
-			return localSlotAcquired
-		default:
-			return localSlotFull
-		case <-ctx.Done():
-			return localSlotCanceled
-		}
-	}
-	timer := time.NewTimer(s.cfg.LocalQueueWait)
-	defer timer.Stop()
-	select {
-	case s.localSlots <- struct{}{}:
-		s.stats.inFlightLocal.Add(1)
-		return localSlotAcquired
-	case <-timer.C:
-		return localSlotFull
-	case <-ctx.Done():
-		return localSlotCanceled
-	}
-}
-
-func (s *Server) releaseLocalSlot() {
-	<-s.localSlots
-	s.stats.inFlightLocal.Add(-1)
+	logf("savings: served %.0f%% locally, saved $%s (ref: %s), cloud spend $%s", s.stats.localShare()*100, formatUSDLog(saved), ref, formatUSDLog(cloudSpend))
 }
 
 func (s *Server) countSkippedUnmapped(decision policy.Decision) {
@@ -984,40 +700,11 @@ func (s *Server) countSkippedUnmapped(decision policy.Decision) {
 	}
 }
 
-func (s *Server) shouldHedgeSlowLocal(decision policy.Decision) bool {
-	if s.cfg.LocalSlowAfter <= 0 || s.tr == nil || !decision.BurstAllowed {
-		return false
-	}
-	if s.cloud != nil && s.cloud.EffectiveMode() != config.CloudAuto {
-		return false
-	}
-	return !s.cloudBudgetExhausted()
-}
-
 func (s *Server) cloudBudgetExhausted() bool {
 	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
 		return false
 	}
 	return s.savings.BudgetExhausted(s.cfg.MaxCloudSpendMicro, time.Now().UTC())
-}
-
-func shouldBurstLocalResponse(resp *http.Response, model string) (bool, error) {
-	switch {
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-		return true, nil
-	case resp.StatusCode == http.StatusNotFound:
-		body, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		if err != nil {
-			return false, err
-		}
-		resp.Body = readCloser{
-			Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
-			Closer: resp.Body,
-		}
-		return bodyMentionsModelNotFound(body, model), nil
-	default:
-		return false, nil
-	}
 }
 
 func bodyMentionsModelNotFound(body []byte, model string) bool {
@@ -1079,8 +766,11 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 		if route == policy.RouteTrustedRouter {
 			s.logCloudCompletion(reason, decision, capture, record)
 		}
+		if endpoint == endpointMessages && resp.StatusCode >= 400 {
+			body = anthropicErrorBody(resp.StatusCode, body)
+		}
 		if len(bytes.TrimSpace(body)) > 0 {
-			injected, err := injectAllRouterBlock(body, route, reason)
+			injected, err := injectRouteBlock(body, route, reason)
 			if err == nil {
 				body = injected
 				w.Header().Del("Content-Encoding")
@@ -1160,8 +850,8 @@ type savingsHeaderWriter struct {
 func (w *savingsHeaderWriter) WriteHeader(status int) {
 	if !w.wrote {
 		w.wrote = true
-		if w.savings != nil && w.Header().Get("X-AllRouter-Route") != "" {
-			w.Header().Set("X-AllRouter-Saved-USD", w.savings.SavedUSDHeader())
+		if w.savings != nil && w.Header().Get(brand.Header("Route")) != "" {
+			w.Header().Set(brand.Header("Saved-USD"), w.savings.SavedUSDHeader())
 		}
 	}
 	w.ResponseWriter.WriteHeader(status)
@@ -1183,7 +873,7 @@ func (w *savingsHeaderWriter) Flush() {
 	}
 }
 
-func injectAllRouterBlock(body []byte, route policy.Route, reason policy.Reason) ([]byte, error) {
+func injectRouteBlock(body []byte, route policy.Route, reason policy.Reason) ([]byte, error) {
 	payload, err := json.Marshal(map[string]string{
 		"route":  string(route),
 		"reason": string(reason),
@@ -1191,7 +881,7 @@ func injectAllRouterBlock(body []byte, route policy.Route, reason policy.Reason)
 	if err != nil {
 		return nil, err
 	}
-	return policy.InjectTopLevelObject(body, "allrouter", payload)
+	return policy.InjectTopLevelObject(body, brand.Active().BodyKey, payload)
 }
 
 func (s *Server) recordResponseUsage(ctx context.Context, route policy.Route, decision policy.Decision, capture usageCapture, streaming bool) savingsRecord {
@@ -1223,10 +913,29 @@ func (s *Server) logCloudCompletion(reason policy.Reason, decision policy.Decisi
 	promptTokens := capture.Usage.PromptTokens
 	completionTokens := capture.Usage.CompletionTokens
 	if record.Priced {
-		log.Printf("allrouter cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d est_cost=$%s", reason, model, promptTokens, completionTokens, formatUSDBurst(record.CostMicro))
+		logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d est_cost=$%s", reason, model, promptTokens, completionTokens, formatUSDBurst(record.CostMicro))
 		return
 	}
-	log.Printf("allrouter cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d", reason, model, promptTokens, completionTokens)
+	logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d", reason, model, promptTokens, completionTokens)
+}
+
+// blockedBrowserRequest refuses requests that another website makes through the
+// user's browser. Without a token, any page the user visits could otherwise
+// spend their credit or use their hardware through the local port.
+func (s *Server) blockedBrowserRequest(r *http.Request) bool {
+	if s.cfg.Token != "" {
+		return false
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		return true
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	return err != nil || !strings.EqualFold(parsed.Host, r.Host)
 }
 
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
@@ -1270,8 +979,8 @@ func isTrustedRouterOnlyEndpoint(endpoint endpointFamily) bool {
 	return endpoint == endpointMessages || endpoint == endpointResponses
 }
 
-func writePassthroughUnsupported(w http.ResponseWriter, path string, reason policy.Reason) {
-	writeRoutedError(w, policy.RouteTrustedRouter, reason, http.StatusNotImplemented, "endpoint_not_supported", fmt.Sprintf("%s is not supported by the configured burst upstream", path), "invalid_request_error")
+func writePassthroughUnsupported(w http.ResponseWriter, path string, reason policy.Reason, writeErr errorWriter) {
+	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusNotImplemented, "endpoint_not_supported", fmt.Sprintf("%s is not supported by the configured burst upstream", path), "invalid_request_error")
 }
 
 func copyResponseHeaders(dst, src http.Header) {
@@ -1341,18 +1050,18 @@ type localFirstByteResult struct {
 	errAfterResponse bool
 }
 
-func startLocalFirstByteAttempt(ctx context.Context, endpoint localCapableEndpoint, body []byte, header http.Header) *localFirstByteAttempt {
+func startLocalFirstByteAttempt(ctx context.Context, post func(context.Context) (*http.Response, error)) *localFirstByteAttempt {
 	attempt := &localFirstByteAttempt{
 		done: make(chan localFirstByteResult, 1),
 	}
 	go func() {
-		attempt.done <- attempt.localResponseWithFirstByte(ctx, endpoint, body, header)
+		attempt.done <- attempt.localResponseWithFirstByte(ctx, post)
 	}()
 	return attempt
 }
 
-func (a *localFirstByteAttempt) localResponseWithFirstByte(ctx context.Context, endpoint localCapableEndpoint, body []byte, header http.Header) localFirstByteResult {
-	resp, err := endpoint.localPost(ctx, body, header)
+func (a *localFirstByteAttempt) localResponseWithFirstByte(ctx context.Context, post func(context.Context) (*http.Response, error)) localFirstByteResult {
+	resp, err := post(ctx)
 	if err != nil {
 		return localFirstByteResult{err: err}
 	}
@@ -1489,7 +1198,7 @@ func logSlowFirstByteReadCloser(body io.ReadCloser, timeout time.Duration, model
 		select {
 		case <-wrapped.done:
 		default:
-			log.Printf("allrouter local: forced local first byte exceeded %s for model=%s; waiting for local", timeout, model)
+			logf("local: forced local first byte exceeded %s for model=%s; waiting for local", timeout, model)
 		}
 	})
 	return wrapped
@@ -1528,8 +1237,8 @@ func isJSONResponse(header http.Header) bool {
 }
 
 func setRouteHeaders(w http.ResponseWriter, route policy.Route, reason policy.Reason) {
-	w.Header().Set("X-AllRouter-Route", string(route))
-	w.Header().Set("X-AllRouter-Reason", string(reason))
+	w.Header().Set(brand.Header("Route"), string(route))
+	w.Header().Set(brand.Header("Reason"), string(reason))
 }
 
 func writeRoutedError(w http.ResponseWriter, route policy.Route, reason policy.Reason, status int, code, message, typ string) {
@@ -1567,7 +1276,7 @@ func writeError(w http.ResponseWriter, status int, code, message, typ string) {
 			"code":    code,
 			"message": message,
 			"type":    typ,
-			"source":  "allrouter",
+			"source":  brand.Active().Slug,
 		},
 	})
 }
@@ -1611,6 +1320,7 @@ type stats struct {
 	burstsFull            expvar.Int
 	burstsError           expvar.Int
 	burstsSlow            expvar.Int
+	burstsContext         expvar.Int
 	burstsSkippedUnmapped expvar.Int
 	forcedLocal           expvar.Int
 	forcedTR              expvar.Int
@@ -1624,6 +1334,19 @@ type stats struct {
 	messageRoutes         routeStats
 	responseRoutes        routeStats
 	recent                recentDecisions
+}
+
+func (s *stats) countBurst(reason policy.Reason) {
+	switch reason {
+	case policy.ReasonBurstFull:
+		s.burstsFull.Add(1)
+	case policy.ReasonBurstError:
+		s.burstsError.Add(1)
+	case policy.ReasonBurstSlow:
+		s.burstsSlow.Add(1)
+	case policy.ReasonBurstContext:
+		s.burstsContext.Add(1)
+	}
 }
 
 func newStats() *stats {
@@ -1672,6 +1395,7 @@ func (s *stats) snapshot() map[string]any {
 		"bursts_full":             s.burstsFull.Value(),
 		"bursts_error":            s.burstsError.Value(),
 		"bursts_slow":             s.burstsSlow.Value(),
+		"bursts_context":          s.burstsContext.Value(),
 		"bursts_skipped_unmapped": s.burstsSkippedUnmapped.Value(),
 		"forced_local":            s.forcedLocal.Value(),
 		"forced_tr":               s.forcedTR.Value(),
@@ -1738,16 +1462,16 @@ func (s *Server) cachedTrustedRouterModels(ctx context.Context) ([]map[string]an
 
 func (s *Server) fetchTrustedRouterModelMaps(ctx context.Context) ([]map[string]any, error) {
 	if s.tr != nil {
-		list, err := s.tr.Models(ctx)
+		models, err := s.tr.Models(ctx)
 		if err == nil {
-			return trustedModelsToMaps(list)
+			return models, nil
 		}
-		if !isTrustedRouterNotFound(err) {
+		if !errors.Is(err, upstream.ErrNoModelList) {
 			return nil, err
 		}
 	}
-	// The SDK default reaches TrustedRouter's attested API plane, where /v1/models
-	// can be absent; the public model catalog lives on the control plane.
+	// An upstream without a model list still gets prices from the public
+	// catalog, which needs no credentials and is sent none.
 	return s.fetchControlPlaneCatalog(ctx)
 }
 
@@ -1767,16 +1491,7 @@ func (s *Server) fetchControlPlaneCatalog(ctx context.Context) ([]map[string]any
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("trustedrouter catalog status %d", resp.StatusCode)
 	}
-	var payload struct {
-		Data []map[string]any `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	if payload.Data == nil {
-		return []map[string]any{}, nil
-	}
-	return payload.Data, nil
+	return upstream.DecodeModels(resp.Body)
 }
 
 func (s *Server) catalogClient() *http.Client {
@@ -1794,19 +1509,49 @@ func (s *Server) catalogModelsURL() string {
 	return baseURL + catalogModelsPath
 }
 
-func isTrustedRouterNotFound(err error) bool {
-	var notFound *trustedrouter.NotFoundError
-	if errors.As(err, &notFound) {
-		return true
+// localModels lists every local server's models, each both bare and with the
+// "local/" prefix that pins a request to local. An unreachable server is
+// skipped rather than failing the whole list.
+func (s *Server) localModels(ctx context.Context) []map[string]any {
+	perServer := make([][]map[string]any, len(s.pool.backends))
+	var wg sync.WaitGroup
+	for i, backend := range s.pool.backends {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			models, err := fetchLocalModels(ctx, backend.upstream)
+			if err == nil {
+				perServer[i] = models
+			}
+		}()
 	}
-	var trErr *trustedrouter.Error
-	return errors.As(err, &trErr) && trErr.StatusCode == http.StatusNotFound
+	wg.Wait()
+	seen := make(map[string]struct{})
+	var out []map[string]any
+	for _, models := range perServer {
+		for _, model := range models {
+			id, _ := model["id"].(string)
+			if _, dup := seen[id]; dup || id == "" {
+				continue
+			}
+			seen[id] = struct{}{}
+			bare := cloneModel(model)
+			bare["owned_by"] = "local"
+			if _, ok := bare["object"]; !ok {
+				bare["object"] = "model"
+			}
+			prefixed := cloneModel(bare)
+			prefixed["id"] = "local/" + id
+			out = append(out, bare, prefixed)
+		}
+	}
+	return out
 }
 
-func (s *Server) localModels(ctx context.Context) ([]map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+func fetchLocalModels(ctx context.Context, local *upstream.Local) ([]map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, localModelsTimeout)
 	defer cancel()
-	resp, err := s.local.Models(ctx)
+	resp, err := local.Models(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1814,29 +1559,21 @@ func (s *Server) localModels(ctx context.Context) ([]map[string]any, error) {
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("local models status %d", resp.StatusCode)
 	}
-	var payload struct {
-		Data []map[string]any `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	return upstream.DecodeModels(resp.Body)
+}
+
+func fetchLocalModelIDs(ctx context.Context, local *upstream.Local) ([]string, error) {
+	models, err := fetchLocalModels(ctx, local)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]map[string]any, 0, len(payload.Data)*2)
-	for _, model := range payload.Data {
-		id, _ := model["id"].(string)
-		if id == "" {
-			continue
+	ids := make([]string, 0, len(models))
+	for _, model := range models {
+		if id, _ := model["id"].(string); id != "" {
+			ids = append(ids, id)
 		}
-		bare := cloneModel(model)
-		bare["id"] = id
-		bare["owned_by"] = "local"
-		if _, ok := bare["object"]; !ok {
-			bare["object"] = "model"
-		}
-		prefixed := cloneModel(bare)
-		prefixed["id"] = "local/" + id
-		out = append(out, bare, prefixed)
 	}
-	return out, nil
+	return ids, nil
 }
 
 func aliasModels(aliases map[string]string) []map[string]any {
@@ -1853,32 +1590,13 @@ func aliasModels(aliases map[string]string) []map[string]any {
 		out = append(out, map[string]any{
 			"id":       key,
 			"object":   "model",
-			"owned_by": "allrouter-alias",
+			"owned_by": brand.Active().Slug + "-alias",
 			"metadata": map[string]any{
 				"local_target": aliases[key],
 			},
 		})
 	}
 	return out
-}
-
-func trustedModelsToMaps(list *trustedrouter.ModelList) ([]map[string]any, error) {
-	if list == nil {
-		return nil, nil
-	}
-	out := make([]map[string]any, 0, len(list.Data))
-	for _, model := range list.Data {
-		body, err := json.Marshal(model)
-		if err != nil {
-			return nil, err
-		}
-		var mapped map[string]any
-		if err := json.Unmarshal(body, &mapped); err != nil {
-			return nil, err
-		}
-		out = append(out, mapped)
-	}
-	return out, nil
 }
 
 func cloneModels(in []map[string]any) []map[string]any {

@@ -162,7 +162,7 @@ func TestBackupRouterPreset(t *testing.T) {
 	if cfg.Preset != PresetBackupRouter {
 		t.Fatalf("preset = %q", cfg.Preset)
 	}
-	if got, want := strings.Join(cfg.BackupModels, ","), "moonshotai/kimi-k3,z-ai/glm-5.2"; got != want {
+	if got, want := strings.Join(cfg.BackupModels, ","), "moonshotai/kimi-k3.1-pro,z-ai/glm-5.4,trustedrouter/auto"; got != want {
 		t.Fatalf("backup models = %q, want %q", got, want)
 	}
 

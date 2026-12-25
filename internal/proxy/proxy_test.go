@@ -2020,10 +2020,27 @@ func TestTrustedRouterOnlyUpstream404MapsTo501(t *testing.T) {
 			if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "policy" {
 				t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
 			}
-			if !bytes.Contains(body, []byte("endpoint_not_supported")) || !bytes.Contains(body, []byte("configured burst upstream")) {
+			wantShape := `"code":"endpoint_not_supported"`
+			if endpoint == messagesPath {
+				wantShape = `"type":"error"`
+			}
+			if !bytes.Contains(body, []byte(wantShape)) || !bytes.Contains(body, []byte("configured burst upstream")) {
 				t.Fatalf("body = %s", body)
 			}
 		})
+	}
+}
+
+func TestUnknownCloudModelIsReportedAsSuch(t *testing.T) {
+	tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"message": "model anthropic/claude-nope does not exist"}})
+	})
+	for _, endpoint := range []string{messagesPath, responsesPath} {
+		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
+		resp, body := postJSON(t, proxy, endpoint, `{"model":"anthropic/claude-nope","messages":[]}`, "")
+		if resp.StatusCode != http.StatusNotFound || !bytes.Contains(body, []byte("claude-nope does not exist")) {
+			t.Fatalf("%s status = %d body = %s", endpoint, resp.StatusCode, body)
+		}
 	}
 }
 
@@ -2740,11 +2757,11 @@ func TestRecommendedRouteProfilesUseOnlyAvailableChatModels(t *testing.T) {
 		"trustedrouter/cheap",
 		"trustedrouter/zdr",
 		"trustedrouter/e2e",
-		"trustedrouter/confidential",
-		"moonshotai/kimi-k3",
-		"z-ai/glm-5.2",
-		"openai/gpt-oss-120b",
-		"deepseek/deepseek-v4-flash",
+		"trustedrouter/trusted",
+		"moonshotai/kimi-k3.1-pro",
+		"z-ai/glm-5.4",
+		"z-ai/glm-5.3-flash",
+		"deepseek/deepseek-v4.1-flash-1214",
 	}
 	profiles := recommendedRouteProfiles(available)
 	if len(profiles) != 5 {
@@ -2758,14 +2775,20 @@ func TestRecommendedRouteProfilesUseOnlyAvailableChatModels(t *testing.T) {
 		if !known[profile.PrimaryModel] || !known[profile.SmallModel] {
 			t.Fatalf("profile references unavailable role model: %#v", profile)
 		}
+		if len(profile.BackupModels) == 0 {
+			t.Fatalf("profile has no backup: %#v", profile)
+		}
 		for _, backup := range profile.BackupModels {
 			if !known[backup] {
 				t.Fatalf("profile references unavailable backup %q: %#v", backup, profile)
 			}
 		}
 	}
+	// The backup must be a different pool that is at least as private.
+	// "trustedrouter/confidential" is another name for "trustedrouter/e2e", and
+	// "trustedrouter/trusted" is the stricter confidential-compute pool.
 	e2e := profiles[len(profiles)-1]
-	if e2e.ID != "e2e" || !reflect.DeepEqual(e2e.BackupModels, []string{"trustedrouter/confidential"}) {
+	if e2e.ID != "e2e" || !reflect.DeepEqual(e2e.BackupModels, []string{"trustedrouter/trusted"}) {
 		t.Fatalf("e2e profile = %#v", e2e)
 	}
 
@@ -3725,11 +3748,10 @@ func newProxyWithTransports(t *testing.T, cfg config.Config, localTransport, trT
 		if err != nil {
 			t.Fatalf("NewLocalWithHTTPClient() error = %v", err)
 		}
-		server.local = local
-		server.localSlots = make(chan struct{}, cfg.LocalMaxConcurrency)
+		server.pool = newLocalPool(cfg.LocalMaxConcurrency, local)
 	}
 	if cfg.TRAPIKey != "" {
-		tr, err := upstream.NewTrustedRouterWithHTTPClient(cfg.TRAPIKey, cfg.TRBaseURL, &http.Client{Transport: trTransport})
+		tr, err := upstream.NewTrustedRouterWithHTTPClient(cfg.TRAPIKey, cfg.TRBaseURL, cfg.TRBaseURL, &http.Client{Transport: trTransport})
 		if err != nil {
 			t.Fatalf("NewTrustedRouterWithHTTPClient() error = %v", err)
 		}

@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 	trustedrouter "github.com/Lore-Hex/trusted-router-go"
 )
 
@@ -40,6 +43,9 @@ const (
 	envSSEBatchMaxBytes    = "ALLROUTER_SSE_BATCH_MAX_BYTES"
 )
 
+// DefaultListen only accepts connections from this computer.
+const DefaultListen = "127.0.0.1:8383"
+
 // DefaultTRCatalogURL is the public TrustedRouter control-plane catalog base URL.
 const DefaultTRCatalogURL = "https://trustedrouter.com/v1"
 
@@ -54,14 +60,15 @@ const (
 // defaultBackupModels follow the Claude model requested by Claude Code when
 // BackupRouter mode is enabled.
 var defaultBackupModels = []string{
-	"moonshotai/kimi-k3",
-	"z-ai/glm-5.2",
+	"moonshotai/kimi-k3.1-pro",
+	"z-ai/glm-5.4",
+	"trustedrouter/auto",
 }
 
 // MaxBackupModels bounds the configured failover chain and its request size.
 const MaxBackupModels = 16
 
-// CloudMode controls when AllRouter may send traffic to the cloud upstream.
+// CloudMode controls when the proxy may send traffic to the cloud upstream.
 type CloudMode string
 
 const (
@@ -70,9 +77,10 @@ const (
 	CloudOff      CloudMode = "off"
 )
 
-// Config is the complete runtime configuration for an AllRouter process.
+// Config is the complete runtime configuration for one proxy process.
 type Config struct {
-	Listen               string
+	Listen string
+	// LocalURL is one local server, or several separated by commas.
 	LocalURL             string
 	TRAPIKey             string
 	TRBaseURL            string
@@ -95,12 +103,25 @@ type Config struct {
 	SSEBatchMaxBytes     int
 	NoAutodetect         bool
 	PrintVersion         bool
+	InsecureNoAuth       bool
 	backupModelsExplicit bool
 }
 
 // HasLocal reports whether local upstream routing is configured.
 func (c Config) HasLocal() bool {
-	return strings.TrimSpace(c.LocalURL) != ""
+	return len(c.LocalURLs()) > 0
+}
+
+// LocalURLs lists the configured local servers without repeats.
+func (c Config) LocalURLs() []string {
+	var urls []string
+	for _, url := range strings.Split(c.LocalURL, ",") {
+		url = strings.TrimSpace(url)
+		if url != "" && !slices.Contains(urls, url) {
+			urls = append(urls, url)
+		}
+	}
+	return urls
 }
 
 // HasTrustedRouter reports whether TrustedRouter routing is configured.
@@ -111,27 +132,29 @@ func (c Config) HasTrustedRouter() bool {
 // Parse parses flags with environment-variable fallbacks. Flag values win over
 // environment values because env/default values are installed as flag defaults.
 func Parse(args []string, lookupEnv func(string) (string, bool), output io.Writer) (Config, error) {
+	rawLookup := lookupEnv
+	lookupEnv = func(name string) (string, bool) { return rawLookup(brand.Env(name)) }
 	cfg, err := defaultsFromEnv(lookupEnv)
 	if err != nil {
 		return Config{}, err
 	}
 
-	fs := flag.NewFlagSet("allrouter", flag.ContinueOnError)
+	fs := flag.NewFlagSet(brand.Active().Slug, flag.ContinueOnError)
 	fs.SetOutput(output)
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "bind address")
-	fs.StringVar(&cfg.LocalURL, "local-url", cfg.LocalURL, "local OpenAI-compatible base URL")
+	fs.Var(&urlListValue{value: &cfg.LocalURL}, "local-url", "local OpenAI-compatible server; repeat or separate with commas to use several")
 	fs.StringVar(&cfg.TRAPIKey, "tr-api-key", cfg.TRAPIKey, "TrustedRouter API key")
 	fs.StringVar(&cfg.TRBaseURL, "tr-base-url", cfg.TRBaseURL, "TrustedRouter OpenAI-compatible base URL")
 	fs.StringVar(&cfg.TRCatalogURL, "tr-catalog-url", cfg.TRCatalogURL, "TrustedRouter public catalog base URL")
-	fs.IntVar(&cfg.LocalMaxConcurrency, "local-max-concurrency", cfg.LocalMaxConcurrency, "in-flight cap on local upstream")
+	fs.IntVar(&cfg.LocalMaxConcurrency, "local-max-concurrency", cfg.LocalMaxConcurrency, "requests each local server handles at once")
 	fs.DurationVar(&cfg.LocalQueueWait, "local-queue-wait", cfg.LocalQueueWait, "how long to wait for a local slot before bursting")
-	fs.DurationVar(&cfg.LocalSlowAfter, "local-slow-after", cfg.LocalSlowAfter, "burst when local response body does not produce its first byte within this duration; 0 disables")
+	fs.DurationVar(&cfg.LocalSlowAfter, "local-slow-after", cfg.LocalSlowAfter, "move to the cloud when a local server has not produced its first byte within this duration; 0 disables")
 	fs.BoolVar(&cfg.BurstOnError, "burst-on-error", cfg.BurstOnError, "burst to TrustedRouter on local connect error/timeout/429/5xx/404-model")
 	fs.StringVar(&cfg.BurstFallbackModel, "burst-fallback-model", cfg.BurstFallbackModel, "TrustedRouter model to use when bursting an unmapped local-native model")
 	fs.Var(presetValue{value: &cfg.Preset}, "preset", "routing preset: backuprouter")
 	fs.Var(&modelListValue{values: &cfg.BackupModels, explicit: &cfg.backupModelsExplicit}, "backup-model", "TrustedRouter fallback model after the requested model; repeatable")
-	fs.StringVar(&cfg.Token, "token", cfg.Token, "optional inbound bearer token")
-	fs.Var(aliasMapValue{values: cfg.Aliases}, "alias", "model alias CLOUD-id=LOCAL-model; repeatable")
+	fs.StringVar(&cfg.Token, "token", cfg.Token, "bearer token clients must send; required to listen beyond this computer")
+	fs.Var(aliasMapValue{values: cfg.Aliases}, "alias", "serve a cloud model id with a local model, CLOUD-ID=LOCAL-MODEL; a trailing * matches any ending; repeatable")
 	fs.StringVar(&cfg.SavingsReference, "savings-reference", cfg.SavingsReference, "TrustedRouter model id used as the counterfactual savings price when no alias/request price applies")
 	fs.StringVar(&cfg.StateFile, "state-file", cfg.StateFile, "state file path; empty disables persistence")
 	fs.StringVar(&cfg.ConfigFile, "config-file", cfg.ConfigFile, "runtime config file path; empty disables UI persistence")
@@ -140,35 +163,9 @@ func Parse(args []string, lookupEnv func(string) (string, bool), output io.Write
 	fs.DurationVar(&cfg.SSEBatchWindow, "sse-batch-window", cfg.SSEBatchWindow, "coalesce streamed chat SSE content chunks within this window to cut egress bytes (useful when exposed over ngrok/WAN); 0 disables")
 	fs.IntVar(&cfg.SSEBatchMaxBytes, "sse-batch-max-bytes", cfg.SSEBatchMaxBytes, "max buffered content bytes before a coalesced SSE chunk is flushed")
 	fs.BoolVar(&cfg.NoAutodetect, "no-autodetect", cfg.NoAutodetect, "disable local server autodetection when -local-url is unset")
+	fs.BoolVar(&cfg.InsecureNoAuth, "insecure-no-auth", cfg.InsecureNoAuth, "allow listening beyond this computer without a token")
 	fs.BoolVar(&cfg.PrintVersion, "version", cfg.PrintVersion, "print version and exit")
-	fs.Usage = func() {
-		fmt.Fprintln(output, "Usage: allrouter [flags]")
-		fmt.Fprintln(output)
-		fmt.Fprintln(output, "Flags:")
-		fmt.Fprintln(output, "  -listen                    env ALLROUTER_LISTEN                  default :8383")
-		fmt.Fprintln(output, "  -local-url                 env ALLROUTER_LOCAL_URL               default \"\"")
-		fmt.Fprintln(output, "  -tr-api-key                env TRUSTEDROUTER_API_KEY          default \"\"")
-		fmt.Fprintf(output, "  -tr-base-url               env ALLROUTER_TR_BASE_URL             default %s\n", trustedrouter.DefaultAPIBaseURL)
-		fmt.Fprintf(output, "  -tr-catalog-url            env ALLROUTER_TR_CATALOG_URL          default %s\n", DefaultTRCatalogURL)
-		fmt.Fprintln(output, "  -local-max-concurrency     env ALLROUTER_LOCAL_MAX_CONCURRENCY   default 4")
-		fmt.Fprintln(output, "  -local-queue-wait          env ALLROUTER_LOCAL_QUEUE_WAIT        default 0s")
-		fmt.Fprintln(output, "  -local-slow-after          env ALLROUTER_LOCAL_SLOW_AFTER        default 0s")
-		fmt.Fprintln(output, "  -burst-on-error            env ALLROUTER_BURST_ON_ERROR          default true")
-		fmt.Fprintln(output, "  -burst-fallback-model      env ALLROUTER_BURST_FALLBACK_MODEL    default \"\"")
-		fmt.Fprintln(output, "  -preset                    env ALLROUTER_PRESET                  default \"\"")
-		fmt.Fprintln(output, "  -backup-model              env ALLROUTER_BACKUP_MODELS           repeatable; BackupRouter defaults to Kimi K3, GLM 5.2")
-		fmt.Fprintln(output, "  -token                     env ALLROUTER_TOKEN                   default \"\"")
-		fmt.Fprintln(output, "  -alias                     env ALLROUTER_ALIASES                 default \"\"")
-		fmt.Fprintln(output, "  -savings-reference         env ALLROUTER_SAVINGS_REFERENCE       default \"\"")
-		fmt.Fprintln(output, "  -state-file                env ALLROUTER_STATE_FILE              default $XDG_STATE_HOME/allrouter/state.json or ~/.allrouter/state.json")
-		fmt.Fprintln(output, "  -config-file               env ALLROUTER_CONFIG_FILE             default $XDG_CONFIG_HOME/allrouter/config.json or ~/.config/allrouter/config.json")
-		fmt.Fprintln(output, "  -cloud                     env ALLROUTER_CLOUD                   default auto")
-		fmt.Fprintln(output, "  -max-cloud-spend           env ALLROUTER_MAX_CLOUD_SPEND         default 0")
-		fmt.Fprintln(output, "  -sse-batch-window          env ALLROUTER_SSE_BATCH_WINDOW        default 0s")
-		fmt.Fprintln(output, "  -sse-batch-max-bytes       env ALLROUTER_SSE_BATCH_MAX_BYTES     default 4096")
-		fmt.Fprintln(output, "  -no-autodetect             env none                           default false")
-		fmt.Fprintln(output, "  -version                   env none                           default false")
-	}
+	fs.Usage = func() { printUsage(output, fs) }
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -190,7 +187,7 @@ func Parse(args []string, lookupEnv func(string) (string, bool), output io.Write
 
 func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 	cfg := Config{
-		Listen:              ":8383",
+		Listen:              DefaultListen,
 		TRBaseURL:           trustedrouter.DefaultAPIBaseURL,
 		TRCatalogURL:        DefaultTRCatalogURL,
 		LocalMaxConcurrency: 4,
@@ -315,6 +312,9 @@ func validate(cfg Config) error {
 	if strings.TrimSpace(cfg.Listen) == "" {
 		return errors.New("-listen must not be empty")
 	}
+	if cfg.Token == "" && !cfg.InsecureNoAuth && !isLoopback(cfg.Listen) {
+		return fmt.Errorf("-listen %s accepts connections from other computers, which could then spend your credit: set %s (or -token), listen on %s, or pass -insecure-no-auth", cfg.Listen, brand.Env(envToken), DefaultListen)
+	}
 	if cfg.LocalMaxConcurrency < 1 {
 		return errors.New("-local-max-concurrency must be at least 1")
 	}
@@ -360,25 +360,37 @@ func ValidateRuntime(cfg Config) error {
 	return errors.New("no local OpenAI-compatible server found and TRUSTEDROUTER_API_KEY is unset: start Ollama, LM Studio, llama.cpp, or vLLM; pass -local-url; or set TRUSTEDROUTER_API_KEY for cloud passthrough")
 }
 
+func isLoopback(listen string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func defaultStateFile(lookupEnv func(string) (string, bool)) string {
 	if stateHome, ok := lookupEnv("XDG_STATE_HOME"); ok && strings.TrimSpace(stateHome) != "" {
-		return filepath.Join(stateHome, "allrouter", "state.json")
+		return filepath.Join(stateHome, brand.Active().DataDir, "state.json")
 	}
 	if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".allrouter", "state.json")
+		return filepath.Join(home, "."+brand.Active().DataDir, "state.json")
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".allrouter", "state.json")
+		return filepath.Join(home, "."+brand.Active().DataDir, "state.json")
 	}
 	return ""
 }
 
 func defaultConfigFile(lookupEnv func(string) (string, bool)) string {
 	if configHome, ok := lookupEnv("XDG_CONFIG_HOME"); ok && strings.TrimSpace(configHome) != "" {
-		return filepath.Join(configHome, "allrouter", "config.json")
+		return filepath.Join(configHome, brand.Active().DataDir, "config.json")
 	}
 	if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".config", "allrouter", "config.json")
+		return filepath.Join(home, ".config", brand.Active().DataDir, "config.json")
 	}
 	return ""
 }
@@ -387,6 +399,29 @@ func applyPreset(cfg *Config) {
 	if cfg.Preset == PresetBackupRouter && len(cfg.BackupModels) == 0 {
 		cfg.BackupModels = append([]string(nil), defaultBackupModels...)
 	}
+}
+
+// urlListValue collects -local-url flags. The first flag replaces any value
+// from the environment and later ones add to it.
+type urlListValue struct {
+	value *string
+	seen  bool
+}
+
+func (v *urlListValue) String() string {
+	if v == nil || v.value == nil {
+		return ""
+	}
+	return *v.value
+}
+
+func (v *urlListValue) Set(value string) error {
+	if v.seen && *v.value != "" {
+		value = *v.value + "," + value
+	}
+	*v.value = value
+	v.seen = true
+	return nil
 }
 
 type presetValue struct {

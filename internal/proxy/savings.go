@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -115,9 +114,9 @@ func (m *savingsMeter) load() {
 	data, err := os.ReadFile(m.file)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			log.Printf("allrouter savings: state file %s missing; starting fresh", m.file)
+			logf("savings: state file %s missing; starting fresh", m.file)
 		} else {
-			log.Printf("allrouter savings: read state file %s failed: %v; starting fresh", m.file, err)
+			logf("savings: read state file %s failed: %v; starting fresh", m.file, err)
 		}
 		m.state = fresh
 		m.currentSavedMicro.Store(0)
@@ -125,7 +124,7 @@ func (m *savingsMeter) load() {
 	}
 	var loaded persistedSavingsState
 	if err := json.Unmarshal(data, &loaded); err != nil {
-		log.Printf("allrouter savings: state file %s is corrupt: %v; starting fresh", m.file, err)
+		logf("savings: state file %s is corrupt: %v; starting fresh", m.file, err)
 		m.state = fresh
 		m.currentSavedMicro.Store(0)
 		return
@@ -149,11 +148,11 @@ func (m *savingsMeter) flushLoop() {
 		select {
 		case <-ticker.C:
 			if err := m.FlushIfDirty(); err != nil {
-				log.Printf("allrouter savings: write state file %s failed: %v", m.file, err)
+				logf("savings: write state file %s failed: %v", m.file, err)
 			}
 		case <-m.stop:
 			if err := m.FlushIfDirty(); err != nil {
-				log.Printf("allrouter savings: write state file %s failed: %v", m.file, err)
+				logf("savings: write state file %s failed: %v", m.file, err)
 			}
 			return
 		}

@@ -53,10 +53,6 @@ func TestMain(m *testing.M) {
 	}
 	cmd := exec.Command("go", "build", "-o", binary, "./cmd/allrouter")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(),
-		"GOCACHE="+filepath.Join(tmp, "gocache"),
-		"GOTMPDIR="+tmp,
-	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "go build ./cmd/allrouter: %v\n%s\n", err, out)
@@ -623,7 +619,7 @@ func TestBinaryBackupRouterClaudeCodeRequestAddsOrderedFallbacks(t *testing.T) {
 	if forwarded.Model != "anthropic/claude-sonnet-5" {
 		t.Fatalf("primary model = %q", forwarded.Model)
 	}
-	if got, want := strings.Join(forwarded.Models, ","), "moonshotai/kimi-k3,z-ai/glm-5.2"; got != want {
+	if got, want := strings.Join(forwarded.Models, ","), "moonshotai/kimi-k3.1-pro,z-ai/glm-5.4,trustedrouter/auto"; got != want {
 		t.Fatalf("fallback models = %q, want %q", got, want)
 	}
 }
@@ -1573,8 +1569,14 @@ func TestBinaryTrustedRouterOnlyUpstream404MapsTo501(t *testing.T) {
 			t.Fatalf("%s status = %d body=%s", tt.path, resp.StatusCode, body)
 		}
 		assertRoute(t, resp, "trustedrouter", "policy")
-		assertErrorEnvelope(t, body)
-		if !bytes.Contains(body, []byte("endpoint_not_supported")) {
+		if tt.path == "/v1/messages" {
+			if !bytes.Contains(body, []byte(`"type":"error"`)) {
+				t.Fatalf("not an Anthropic error: %s", body)
+			}
+		} else {
+			assertErrorEnvelope(t, body)
+		}
+		if !bytes.Contains(body, []byte("is not supported by the configured burst upstream")) {
 			t.Fatalf("%s body = %s", tt.path, body)
 		}
 	}

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/Lore-Hex/AllRouter/internal/brand"
 )
 
 type savingsMetrics struct {
@@ -27,38 +29,40 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 func (s *Server) metricsText() string {
 	var b strings.Builder
 
-	writePromHelpType(&b, "allrouter_requests_total", "Total routed requests accepted by AllRouter.", "counter")
-	writePromInt(&b, "allrouter_requests_total", "", s.stats.requestsTotal.Value())
+	writePromHelpType(&b, brand.Metric("requests_total"), "Total routed requests accepted by "+brand.Active().Name+".", "counter")
+	writePromInt(&b, brand.Metric("requests_total"), "", s.stats.requestsTotal.Value())
 
-	writePromHelpType(&b, "allrouter_in_flight_local", "Current requests occupying local upstream slots.", "gauge")
-	writePromInt(&b, "allrouter_in_flight_local", "", s.stats.inFlightLocal.Value())
+	writePromHelpType(&b, brand.Metric("in_flight_local"), "Current requests occupying local upstream slots.", "gauge")
+	writePromInt(&b, brand.Metric("in_flight_local"), "", s.stats.inFlightLocal.Value())
 
-	writePromHelpType(&b, "allrouter_route_total", "Total completed upstream responses by route.", "counter")
-	writePromInt(&b, "allrouter_route_total", `{route="local"}`, s.stats.routes.local.Value())
-	writePromInt(&b, "allrouter_route_total", `{route="trustedrouter"}`, s.stats.routes.tr.Value())
+	writePromHelpType(&b, brand.Metric("route_total"), "Total completed upstream responses by route.", "counter")
+	writePromInt(&b, brand.Metric("route_total"), `{route="local"}`, s.stats.routes.local.Value())
+	writePromInt(&b, brand.Metric("route_total"), `{route="trustedrouter"}`, s.stats.routes.tr.Value())
 
-	writePromHelpType(&b, "allrouter_bursts_total", "Total burst outcomes by reason.", "counter")
-	writePromInt(&b, "allrouter_bursts_total", `{reason="full"}`, s.stats.burstsFull.Value())
-	writePromInt(&b, "allrouter_bursts_total", `{reason="error"}`, s.stats.burstsError.Value())
-	writePromInt(&b, "allrouter_bursts_total", `{reason="skipped_unmapped"}`, s.stats.burstsSkippedUnmapped.Value())
+	writePromHelpType(&b, brand.Metric("bursts_total"), "Total burst outcomes by reason.", "counter")
+	writePromInt(&b, brand.Metric("bursts_total"), `{reason="full"}`, s.stats.burstsFull.Value())
+	writePromInt(&b, brand.Metric("bursts_total"), `{reason="error"}`, s.stats.burstsError.Value())
+	writePromInt(&b, brand.Metric("bursts_total"), `{reason="slow"}`, s.stats.burstsSlow.Value())
+	writePromInt(&b, brand.Metric("bursts_total"), `{reason="context"}`, s.stats.burstsContext.Value())
+	writePromInt(&b, brand.Metric("bursts_total"), `{reason="skipped_unmapped"}`, s.stats.burstsSkippedUnmapped.Value())
 
 	savings := collectSavingsMetrics(s.savings)
-	writePromHelpType(&b, "allrouter_saved_usd_total", "Estimated cumulative USD saved by local routing.", "counter")
-	writePromFloat(&b, "allrouter_saved_usd_total", "", savings.savedUSD)
+	writePromHelpType(&b, brand.Metric("saved_usd_total"), "Estimated cumulative USD saved by local routing.", "counter")
+	writePromFloat(&b, brand.Metric("saved_usd_total"), "", savings.savedUSD)
 
-	writePromHelpType(&b, "allrouter_cloud_spend_usd_total", "Estimated cumulative USD spent on cloud routing.", "counter")
-	writePromFloat(&b, "allrouter_cloud_spend_usd_total", "", savings.cloudSpendUSD)
+	writePromHelpType(&b, brand.Metric("cloud_spend_usd_total"), "Estimated cumulative USD spent on cloud routing.", "counter")
+	writePromFloat(&b, brand.Metric("cloud_spend_usd_total"), "", savings.cloudSpendUSD)
 
-	writePromHelpType(&b, "allrouter_local_tokens_total", "Total local tokens by usage kind.", "counter")
-	writePromInt(&b, "allrouter_local_tokens_total", `{kind="prompt"}`, savings.localPromptTokens)
-	writePromInt(&b, "allrouter_local_tokens_total", `{kind="completion"}`, savings.localCompletionTokens)
+	writePromHelpType(&b, brand.Metric("local_tokens_total"), "Total local tokens by usage kind.", "counter")
+	writePromInt(&b, brand.Metric("local_tokens_total"), `{kind="prompt"}`, savings.localPromptTokens)
+	writePromInt(&b, brand.Metric("local_tokens_total"), `{kind="completion"}`, savings.localCompletionTokens)
 
-	writePromHelpType(&b, "allrouter_usage_unknown_total", "Total responses where token usage was unavailable.", "counter")
-	writePromInt(&b, "allrouter_usage_unknown_total", "", savings.usageUnknownTotal)
+	writePromHelpType(&b, brand.Metric("usage_unknown_total"), "Total responses where token usage was unavailable.", "counter")
+	writePromInt(&b, brand.Metric("usage_unknown_total"), "", savings.usageUnknownTotal)
 
-	writePromHelpType(&b, "allrouter_cloud_blocked_total", "Total cloud sends blocked by reason.", "counter")
-	writePromInt(&b, "allrouter_cloud_blocked_total", `{reason="budget"}`, s.stats.cloudBlockedBudget.Value())
-	writePromInt(&b, "allrouter_cloud_blocked_total", `{reason="mode"}`, s.stats.cloudBlockedMode.Value())
+	writePromHelpType(&b, brand.Metric("cloud_blocked_total"), "Total cloud sends blocked by reason.", "counter")
+	writePromInt(&b, brand.Metric("cloud_blocked_total"), `{reason="budget"}`, s.stats.cloudBlockedBudget.Value())
+	writePromInt(&b, brand.Metric("cloud_blocked_total"), `{reason="mode"}`, s.stats.cloudBlockedMode.Value())
 
 	return b.String()
 }
