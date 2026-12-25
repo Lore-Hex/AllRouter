@@ -8,6 +8,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/Lore-Hex/AllRouter/internal/policy"
 )
 
 const (
@@ -398,7 +400,7 @@ func chunkErrorMessage(raw json.RawMessage) (code, msg string, hasErr bool) {
 	if decodeArgumentsRaw(raw) == "" {
 		return "", "", false
 	}
-	if isContextOverflow(string(raw)) {
+	if policy.MentionsContextOverflow(string(raw)) {
 		code = "context_length_exceeded"
 	}
 	var obj struct{ Message string }

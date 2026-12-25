@@ -7,6 +7,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/Lore-Hex/AllRouter/internal/policy"
 )
 
 type chatPayload struct {
@@ -111,7 +113,7 @@ func buildResponseObject(state *State, p responseParams) map[string]any {
 	if p.errMsg != "" {
 		code := p.errCode
 		if code == "" {
-			if isContextOverflow(p.errMsg) {
+			if policy.MentionsContextOverflow(p.errMsg) {
 				code = "context_length_exceeded"
 			} else {
 				code = "server_error"
@@ -253,29 +255,6 @@ func parseToolSearchArguments(rawArgs string) map[string]any {
 		return m
 	}
 	return map[string]any{}
-}
-
-var contextOverflowPhrases = []string{
-	"exceed_context_size_error",
-	"context_length_exceeded",
-	"available context size",
-	"maximum context length",
-	"greater than the context length",
-	"exceeds the context window",
-	"exceeds the model's context",
-	"longer than the model's context",
-	"prompt is too long",
-	"input is too long",
-}
-
-func isContextOverflow(text string) bool {
-	lower := strings.ToLower(text)
-	for _, phrase := range contextOverflowPhrases {
-		if strings.Contains(lower, phrase) {
-			return true
-		}
-	}
-	return false
 }
 
 func rawJSONString(raw json.RawMessage) (string, bool) {

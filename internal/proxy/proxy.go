@@ -1347,7 +1347,9 @@ func connectionHeaderTokens(header http.Header) map[string]struct{} {
 	return out
 }
 
-const maxStreamSniffBytes = 64 << 10
+// maxStreamSniffBytes leaves room for a response.created event that repeats a
+// coding agent's long list of tools.
+const maxStreamSniffBytes = 1 << 20
 
 type localFirstByteAttempt struct {
 	done chan localFirstByteResult
@@ -1361,12 +1363,12 @@ type localFirstByteResult struct {
 	errAfterResponse bool
 }
 
+// afterResponseError is a failure after the server had answered, so the server
+// itself can be reached and must not be left to rest.
 type afterResponseError struct{ err error }
 
 func (e *afterResponseError) Error() string { return e.err.Error() }
 func (e *afterResponseError) Unwrap() error { return e.err }
-
-type inspectedStreamBody struct{ io.ReadCloser }
 
 func startLocalFirstByteAttempt(ctx context.Context, post func(context.Context) (*http.Response, func() usageCapture, error)) *localFirstByteAttempt {
 	attempt := &localFirstByteAttempt{
@@ -1392,9 +1394,6 @@ func runLocalAttempt(ctx context.Context, post func(context.Context) (*http.Resp
 	}
 	if serverUsage != nil {
 		// Translated streams were already inspected before translation.
-		return localFirstByteResult{resp: resp, serverUsage: serverUsage}
-	}
-	if _, ok := resp.Body.(inspectedStreamBody); ok {
 		return localFirstByteResult{resp: resp, serverUsage: serverUsage}
 	}
 	if err := inspectEventStream(ctx, resp, nil); err != nil {
@@ -1440,7 +1439,7 @@ const (
 
 // inspectEventStream holds back leading no-op SSE events (comments, ping,
 // message_start, response.created, response.in_progress, and role-only chat
-// chunks) up to 64 KiB until an event says something or fails. If an error
+// chunks) up to maxStreamSniffBytes until an event says something or fails. If an error
 // arrives first, resp is rewritten in place to an HTTP 400 (context overflow)
 // or 502 JSON error response so existing failover and error formatting run.
 func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(eventType string, data []byte, verdict sseVerdict) bool) error {
@@ -1463,7 +1462,7 @@ func inspectEventStream(ctx context.Context, resp *http.Response, onEvent func(e
 	}
 
 	var held []byte
-	buf := make([]byte, 4096)
+	buf := make([]byte, 32<<10)
 	offset := 0
 	for len(held) < maxStreamSniffBytes {
 		chunk := buf

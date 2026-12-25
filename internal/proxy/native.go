@@ -191,7 +191,6 @@ func checkNativeState(ctx context.Context, resp *http.Response, check func([]byt
 				return errorResponse(cerr), nil
 			}
 		}
-		resp.Body = inspectedStreamBody{ReadCloser: resp.Body}
 		return resp, nil
 	}
 	raw, err := readBoundedBody(resp.Body, maxUpstreamJSONBytes)

@@ -738,7 +738,7 @@ func TestStreamOpeningErrorFailsOverAndFormatsPerAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("stops holding back once buffered preamble reaches 64 KiB", func(t *testing.T) {
+	t.Run("stops holding back when nothing meaningful comes for too long", func(t *testing.T) {
 		bigComment := ":" + strings.Repeat("x", maxStreamSniffBytes+256) + "\n\n"
 		sse := bigComment + overflowSSE
 		var cloudCalls atomic.Int64
