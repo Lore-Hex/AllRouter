@@ -34,6 +34,9 @@ type reply struct {
 
 // translation lets a server that only has chat completions answer another API.
 type translation struct {
+	// needed reports whether a request uses something that local servers
+	// accept in their own version of the API and then silently ignore.
+	needed func(body []byte) bool
 	// request converts a request body to chat completions and returns the
 	// reply translators for that request.
 	request func(body []byte) ([]byte, reply, error)
@@ -41,12 +44,13 @@ type translation struct {
 
 // nativeFirst asks a local server in the API the client speaks, because the
 // server knows its own features best. It translates to chat completions when
-// the server does not have that API or refuses this request.
+// the server does not have that API, refuses this request, or would ignore a
+// part of it.
 func nativeFirst(family endpointFamily, path string, t translation, decision policy.Decision) localPost {
 	model := localModelName(decision)
 	return func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
 		var refused *http.Response
-		if backend.speaks(family) {
+		if backend.speaks(family) && !t.needed(body) {
 			resp, err := backend.upstream.Post(ctx, path, body, header)
 			if err != nil {
 				return nil, nil, err

@@ -8,6 +8,7 @@ import (
 )
 
 var messagesTranslation = translation{
+	needed: anthropic.NeedsChat,
 	request: func(body []byte) ([]byte, reply, error) {
 		chat, err := anthropic.TranslateRequest(body)
 		if err != nil {
@@ -38,6 +39,7 @@ func anthropicUsageCapture(u anthropic.Usage) usageCapture {
 }
 
 var responsesTranslation = translation{
+	needed: responses.NeedsChat,
 	request: func(body []byte) ([]byte, reply, error) {
 		chat, state, err := responses.TranslateRequest(body)
 		if err != nil {

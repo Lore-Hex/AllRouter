@@ -499,6 +499,7 @@ func TestTranslatedLocalAnswersCountServerUsageInSavings(t *testing.T) {
 		}}
 		proxy := newProxyWithHandlers(t, config.Config{LocalSlowAfter: time.Minute}, allEndpoints{server}, nil)
 		custom := translation{
+			needed: func([]byte) bool { return false },
 			request: func(body []byte) ([]byte, reply, error) {
 				return body, reply{
 					response: func(body []byte, _ string) ([]byte, usageCapture, error) {
