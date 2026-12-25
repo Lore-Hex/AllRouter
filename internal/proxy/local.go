@@ -140,6 +140,10 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 			pool.refreshModels(localModelsMinAge, fetchLocalModelIDs)(r.Context())
 			continue
 		}
+		if slot == localSlotFull {
+			// Another server may have the model by now. This request doesn't wait to see.
+			pool.refreshModels(localModelsMinAge, fetchLocalModelIDs)
+		}
 		if slot != localSlotAcquired {
 			s.finishLocal(w, r, decision, ep, failure, slot, &cloudTried)
 			return

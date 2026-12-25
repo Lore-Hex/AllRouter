@@ -16,8 +16,8 @@ const (
 	breakerBaseDelay = 2 * time.Second
 	breakerMaxDelay  = 30 * time.Second
 	localModelsTTL   = 30 * time.Second
-	// localModelsMinAge keeps repeated requests for an unknown model from
-	// asking every server for its list each time.
+	// localModelsMinAge keeps repeated requests for an unknown model, or while
+	// the servers are full, from asking every server for its list each time.
 	localModelsMinAge = 2 * time.Second
 )
 
