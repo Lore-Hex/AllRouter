@@ -161,9 +161,15 @@ func (e *tokenEstimator) addJSON(v any) {
 	}
 }
 
-// estimateAnthropicInputTokens estimates input tokens conservatively for
-// compaction checks: 1 token per 3.5 ASCII bytes, 1 per 1.5 non-ASCII runes,
-// 4 per message, and a fixed 1600 per image without counting base64 payloads.
+// total is a conservative estimate: 1 token per 3.5 ASCII bytes, 1 per 1.5
+// non-ASCII runes, 4 per message, and a fixed 1600 per image.
+func (e *tokenEstimator) total() int64 {
+	textTokens := float64(e.asciiBytes)/3.5 + float64(e.nonASCIIChars)/1.5
+	return int64(math.Ceil(textTokens)) + e.messages*perMessageTokenOverhead + e.images*imageTokenEstimate
+}
+
+// estimateAnthropicInputTokens estimates the input tokens of a Messages
+// request, for compaction checks and cut-off cloud answers.
 func estimateAnthropicInputTokens(raw []byte) int64 {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -191,8 +197,7 @@ func estimateAnthropicInputTokens(raw []byte) int64 {
 			}
 		}
 	}
-	textTokens := float64(est.asciiBytes)/3.5 + float64(est.nonASCIIChars)/1.5
-	return int64(math.Ceil(textTokens)) + est.messages*perMessageTokenOverhead + est.images*imageTokenEstimate
+	return est.total()
 }
 
 func (e *tokenEstimator) addContent(v any) {

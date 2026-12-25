@@ -1177,7 +1177,7 @@ func TestBinaryStreamingSavingsAndLocalBodySplice(t *testing.T) {
 	}
 }
 
-func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
+func TestBinaryStreamOptionsRequestedOnCloudBurstAndHiddenFromClient(t *testing.T) {
 	enteredLocal := make(chan struct{})
 	releaseLocal := make(chan struct{})
 	var enterOnce sync.Once
@@ -1201,6 +1201,8 @@ func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
 	tr := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		trLog.add(r)
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.0005}}\n\n"))
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	}))
 	defer tr.Close()
@@ -1230,8 +1232,9 @@ func TestBinaryStreamOptionsNotSplicedIntoBurstBody(t *testing.T) {
 		t.Fatalf("burst status = %d body=%s", resp.StatusCode, body)
 	}
 	assertRoute(t, resp, "trustedrouter", "burst-full")
-	if bytes.Contains(trLog.last(t).Body, []byte("stream_options")) {
-		t.Fatalf("trustedrouter body contains local stream_options: %s", trLog.last(t).Body)
+	assertTopLevelBool(t, trLog.last(t).Body, "stream_options", "include_usage", true)
+	if bytes.Contains(body, []byte(`"usage"`)) {
+		t.Fatalf("client saw injected empty-choices usage event: %s", body)
 	}
 
 	release()

@@ -1,6 +1,10 @@
 package proxy
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
 
 func TestStreamUsageScannerIgnoresTrailingZeroUsage(t *testing.T) {
 	t.Parallel()
@@ -38,5 +42,68 @@ func TestExtractUsageAndModelInputOutputFallback(t *testing.T) {
 	}
 	if got.Usage.PromptTokens != 11 || got.Usage.CompletionTokens != 4 {
 		t.Fatalf("usage = %+v, want prompt 11 completion 4", got.Usage)
+	}
+}
+
+func TestStreamUsageScannerHandlesLargeLineWithoutRetainingBuffer(t *testing.T) {
+	t.Parallel()
+
+	var scanner streamUsageScanner
+	big := `data: {"type":"response.completed","response":{"model":"openai/gpt-5","text":"` + strings.Repeat("x", 2<<20) + `","usage":{"input_tokens":10,"output_tokens":20,"cost":0.0099}}}` + "\n"
+	scanner.Feed([]byte(big))
+	if cap(scanner.line) > maxRetainedSSELineBytes {
+		t.Fatalf("scanner retained %d-byte line buffer after large event, want <= %d", cap(scanner.line), maxRetainedSSELineBytes)
+	}
+	got := scanner.Finish()
+	if !got.HasUsage || !got.Usage.Charged || got.Usage.ChargedMicro != 9900 || got.Model != "openai/gpt-5" {
+		t.Fatalf("got = %+v, want charged 9900 model openai/gpt-5", got)
+	}
+
+	// Lines over 16 MiB are bounded/discarded without retaining the buffer, and
+	// subsequent lines still parse.
+	var bounded streamUsageScanner
+	huge := append([]byte("data: "), bytes.Repeat([]byte("y"), maxSSELineBytes+128)...)
+	huge = append(huge, '\n')
+	bounded.Feed(huge)
+	if cap(bounded.line) > maxRetainedSSELineBytes {
+		t.Fatalf("scanner retained %d-byte buffer after oversized line", cap(bounded.line))
+	}
+	bounded.Feed([]byte(`data: {"model":"m2","usage":{"prompt_tokens":4,"completion_tokens":6}}` + "\n"))
+	got = bounded.Finish()
+	if !got.HasUsage || got.Usage.PromptTokens != 4 || got.Usage.CompletionTokens != 6 || got.Model != "m2" {
+		t.Fatalf("after oversized line got = %+v", got)
+	}
+}
+
+func TestSSEUsageFilterHandlesOversizedEventAndSplitCRLF(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	scanner := &streamUsageScanner{}
+	filter := &sseUsageFilter{dst: &out, scanner: scanner}
+
+	// Oversized content event (>64 KiB) followed by a split \r\n\r\n boundary
+	// and an injected empty-choices usage chunk.
+	bigContent := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("z", maxFilterEventBytes+100) + `"}}]}`
+	usageChunk := "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"cost\":0.0011}}\r\n\r\n"
+	doneChunk := "data: [DONE]\r\n\r\n"
+
+	for _, part := range []string{bigContent + "\r\n\r", "\n" + usageChunk, doneChunk} {
+		if _, err := filter.Write([]byte(part)); err != nil {
+			t.Fatalf("Write() error = %v", err)
+		}
+	}
+	if err := filter.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	got := scanner.Finish()
+	if !got.Usage.Charged || got.Usage.ChargedMicro != 1100 {
+		t.Fatalf("usage = %+v, want charged 1100", got)
+	}
+	if bytes.Contains(out.Bytes(), []byte(`"usage"`)) {
+		t.Fatalf("empty-choices usage chunk leaked after oversized event")
+	}
+	if !bytes.Contains(out.Bytes(), []byte(bigContent)) || !bytes.Contains(out.Bytes(), []byte(doneChunk)) {
+		t.Fatalf("oversized content or [DONE] missing from output")
 	}
 }

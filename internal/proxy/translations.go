@@ -50,7 +50,7 @@ var responsesTranslation = translation{
 			},
 			stream: func(r io.Reader, w io.Writer, visibleModel string) (usageCapture, error) {
 				var scanner streamUsageScanner
-				err := responses.TranslateStream(io.TeeReader(r, usageScanningWriter{dst: io.Discard, scanner: &scanner}), w, visibleModel, state)
+				err := responses.TranslateStream(io.TeeReader(r, &sseUsageFilter{dst: io.Discard, scanner: &scanner, passAll: true}), w, visibleModel, state)
 				return scanner.Finish(), err
 			},
 		}, nil

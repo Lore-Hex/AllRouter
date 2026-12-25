@@ -398,6 +398,7 @@ func TestTranslatedLocalAnswersCountServerUsageInSavings(t *testing.T) {
 
 	readLocalTokens := func(t *testing.T, proxy *Server) (prompt, completion int64) {
 		t.Helper()
+		proxy.pricer.wait() // tokens are counted once their price is known
 		resp, body := get(t, proxy, "/stats", "")
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("stats status=%d body=%s", resp.StatusCode, body)

@@ -27,7 +27,7 @@ func (s *Server) respondLocalMessages(w http.ResponseWriter, r *http.Request, re
 	if resp.StatusCode >= 400 {
 		normalizeLocalAnthropicErrorResponse(resp)
 	}
-	s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, endpointMessages, decision, serverUsage)
+	s.serveResponse(w, r, resp, policy.RouteLocal, decision.Reason, endpointMessages, decision, answerMeta{serverUsage: serverUsage})
 }
 
 func normalizeLocalAnthropicErrorResponse(resp *http.Response) {

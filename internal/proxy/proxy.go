@@ -27,20 +27,21 @@ import (
 )
 
 const (
-	chatCompletionsPath = "/v1/chat/completions"
-	embeddingsPath      = "/v1/embeddings"
-	messagesPath        = "/v1/messages"
-	responsesPath       = "/v1/responses"
-	modelsPath          = "/v1/models"
-	catalogModelsPath   = "/models"
-	trChatPath          = "/chat/completions"
-	trEmbeddingsPath    = "/embeddings"
-	trMessagesPath      = "/messages"
-	trResponsesPath     = "/responses"
-	maxInboundBodyBytes = 32 << 20
-	max404SniffBytes    = 64 << 10
-	catalogTimeout      = 5 * time.Second
-	localModelsTimeout  = 5 * time.Second
+	chatCompletionsPath  = "/v1/chat/completions"
+	embeddingsPath       = "/v1/embeddings"
+	messagesPath         = "/v1/messages"
+	responsesPath        = "/v1/responses"
+	modelsPath           = "/v1/models"
+	catalogModelsPath    = "/models"
+	trChatPath           = "/chat/completions"
+	trEmbeddingsPath     = "/embeddings"
+	trMessagesPath       = "/messages"
+	trResponsesPath      = "/responses"
+	maxInboundBodyBytes  = 32 << 20
+	maxUpstreamJSONBytes = 64 << 20
+	max404SniffBytes     = 64 << 10
+	catalogTimeout       = 5 * time.Second
+	localModelsTimeout   = 5 * time.Second
 )
 
 type endpointFamily string
@@ -69,8 +70,11 @@ type Server struct {
 	tr             *upstream.TrustedRouter
 	stats          *stats
 	models         modelsCache
+	priceCatalog   modelsCache
 	catalog        *http.Client
+	catalogTimeout time.Duration
 	savings        *savingsMeter
+	pricer         asyncPricer
 	cloud          *cloudControl
 	runtime        runtimeSettings
 	warmRetryDelay time.Duration
@@ -140,18 +144,30 @@ func New(cfg config.Config) (*Server, error) {
 // Callers run it in a goroutine; it is not started inside New so tests can
 // swap the catalog client without racing a background fetch.
 func (s *Server) WarmPricingCatalog() {
+	if s.cloudMode() == config.CloudOff {
+		return
+	}
 	if s.cfg.SavingsReference == "" && len(s.cfg.Aliases) == 0 {
 		return
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), catalogTimeout)
-		_, err := s.cachedTrustedRouterModels(ctx)
+		if s.cloudMode() == config.CloudOff {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), s.catalogRequestTimeout())
+		models, fromPublic, err := s.cachedTrustedRouterModelsWithSource(ctx)
 		cancel()
 		if err == nil {
+			if !fromPublic && s.tr != nil && !modelsHavePrices(models) && s.cloudMode() != config.CloudOff {
+				pctx, pcancel := context.WithTimeout(context.Background(), s.catalogRequestTimeout())
+				_, _, _ = s.cachedPublicPriceCatalog(pctx)
+				pcancel()
+			}
 			return
 		}
 		if attempt == 0 {
 			time.Sleep(s.warmRetryDelay)
+			s.models.clearFailure()
 			continue
 		}
 		logf("savings: pricing catalog warm failed: %v", err)
@@ -204,6 +220,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.authorized(w, r) {
 			return
 		}
+		var afterPrice func()
+		defer func() {
+			if afterPrice != nil {
+				afterPrice()
+			}
+		}()
+		r = r.WithContext(context.WithValue(r.Context(), afterPriceKey{}, &afterPrice))
 		w = &recentDecisionWriter{ResponseWriter: w, stats: s.stats, path: r.URL.Path}
 	}
 
@@ -264,7 +287,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.MaxCloudSpendMicro > 0 {
 		remaining := s.cfg.MaxCloudSpendMicro
 		if s.savings != nil {
-			remaining -= s.savings.TodayCloudSpendMicro(time.Now().UTC())
+			remaining -= s.savings.TodayCloudSpendMicro(s.now().UTC())
 		}
 		if remaining < 0 {
 			remaining = 0
@@ -370,7 +393,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.serveLocal(w, r, decision, nativeBody, localEndpoint{
 			family:  endpointMessages,
 			trPath:  trMessagesPath,
-			post:    nativeFirst(endpointMessages, "/messages", t, decision),
+			post:    bufferNonStreamedLocal(nativeFirst(endpointMessages, "/messages", t, decision), decision.View.Stream),
 			respond: s.respondLocalMessages,
 		})
 	case policy.RouteTrustedRouter:
@@ -419,6 +442,7 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 		if endpoint.family == endpointResponses {
 			endpoint.post = nativeFirst(endpointResponses, "/responses", responsesTranslation, decision)
 		}
+		endpoint.post = bufferNonStreamedLocal(endpoint.post, decision.View.Stream)
 		s.serveLocal(w, r, decision, decision.LocalBody, endpoint)
 	case policy.RouteTrustedRouter:
 		s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, decision.Reason, endpoint.family, decision)
@@ -429,14 +453,22 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 
 func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision, func() usageCapture) {
 	return func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision, serverUsage func() usageCapture) {
-		s.serveUpstreamResponse(w, r, resp, policy.RouteLocal, decision.Reason, decision.View.Stream, family, decision, serverUsage)
+		s.serveResponse(w, r, resp, policy.RouteLocal, decision.Reason, family, decision, answerMeta{serverUsage: serverUsage})
 	}
 }
 
+// answerMeta is what the request side knows that the answer side needs.
+type answerMeta struct {
+	cloudBody       []byte // the request as sent to the cloud
+	cloudModel      string
+	stripUsageEvent bool // the client did not ask for the usage event
+	// serverUsage reads a translated answer's own token counts.
+	serverUsage func() usageCapture
+}
+
 func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision) {
-	explicit := reason == policy.ReasonForced || endpointMayBeMissing(endpoint)
 	writeErr := errorsFor(endpoint)
-	if s.writeCloudModeBlockIfNeeded(w, reason, explicit, writeErr) {
+	if s.writeCloudModeBlockIfNeeded(w, reason, writeErr) {
 		return
 	}
 	if s.writeCloudBudgetBlockIfNeeded(w, reason, writeErr) {
@@ -459,6 +491,16 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 	}
+	stripUsageEvent := false
+	if endpoint == endpointChatCompletions && requestStream {
+		var err error
+		cloudBody, stripUsageEvent, err = ensureCloudStreamUsage(cloudBody)
+		if err != nil {
+			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
+			return
+		}
+	}
+	cloudModel := requestModel(cloudBody, decision.View.Model)
 	resp, err := s.tr.RawPost(r.Context(), path, cloudBody, r.Header)
 	if err != nil {
 		if passthroughEndpointNotFound(endpoint, err) {
@@ -472,22 +514,65 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 	defer resp.Body.Close()
 	if endpointMayBeMissing(endpoint) && resp.StatusCode == http.StatusNotFound {
 		// A 404 about the model is the caller's to fix; any other 404 means the
-		// upstream has no such endpoint.
-		body, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		cloudModel := decision.TRModel
-		if cloudModel == "" {
-			cloudModel = decision.View.Model
-		}
-		if err != nil || cloudModel == "" || !bodyMentionsModelNotFound(body, cloudModel) {
+		// upstream has no such endpoint. Count any reported cloud usage before
+		// replacing the 404 with a 501.
+		sniffed, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
+		if err != nil || cloudModel == "" || !bodyMentionsModelNotFound(sniffed, cloudModel) {
+			if capture := extractUsageAndModel(sniffed); capture.HasUsage {
+				scheduleAfterReply(r, s.finishUsage(usageOutcome{
+					route:         policy.RouteTrustedRouter,
+					reason:        reason,
+					decision:      decision,
+					fallbackModel: cloudModel,
+					capture:       capture,
+				}, nil))
+			}
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
 			return
 		}
-		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(body), resp.Body), Closer: resp.Body}
+		resp.Body = readCloser{Reader: io.MultiReader(bytes.NewReader(sniffed), resp.Body), Closer: resp.Body}
 	}
-	s.serveUpstreamResponse(w, r, resp, policy.RouteTrustedRouter, reason, requestStream, endpoint, decision, nil)
+	s.serveResponse(w, r, resp, policy.RouteTrustedRouter, reason, endpoint, decision, answerMeta{
+		cloudBody:       cloudBody,
+		cloudModel:      cloudModel,
+		stripUsageEvent: stripUsageEvent,
+	})
 }
 
-func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, explicit bool, writeErr errorWriter) bool {
+// ensureCloudStreamUsage asks the cloud for usage on streamed chat completions
+// while keeping any other client stream_options and leaving the rest of the
+// body byte-for-byte unchanged. stripUsageEvent is true when the client did not
+// already ask for include_usage: true.
+func ensureCloudStreamUsage(body []byte) ([]byte, bool, error) {
+	var req struct {
+		StreamOptions json.RawMessage `json:"stream_options"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, false, err
+	}
+	trimmed := bytes.TrimSpace(req.StreamOptions)
+	if !hasJSONValue(trimmed) {
+		updated, err := policy.InjectTopLevelObject(body, "stream_options", []byte(`{"include_usage":true}`))
+		return updated, true, err
+	}
+	if trimmed[0] != '{' {
+		return body, false, nil
+	}
+	var rawOpts map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawOpts); err == nil {
+		if val, ok := rawOpts["include_usage"]; ok && bytes.Equal(bytes.TrimSpace(val), []byte("true")) {
+			return body, false, nil
+		}
+	}
+	updatedOpts, err := policy.InjectTopLevelObject(trimmed, "include_usage", []byte("true"))
+	if err != nil {
+		return body, false, nil
+	}
+	updated, err := policy.InjectTopLevelObject(body, "stream_options", updatedOpts)
+	return updated, true, err
+}
+
+func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason policy.Reason, writeErr errorWriter) bool {
 	if s.cloud == nil {
 		return false
 	}
@@ -496,7 +581,7 @@ func (s *Server) writeCloudModeBlockIfNeeded(w http.ResponseWriter, reason polic
 	case config.CloudAuto:
 		return false
 	case config.CloudExplicit:
-		if explicit {
+		if reason == policy.ReasonForced {
 			return false
 		}
 		s.stats.cloudBlockedMode.Add(1)
@@ -515,7 +600,10 @@ func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason pol
 	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
 		return false
 	}
-	now := time.Now().UTC()
+	// The cost of an earlier answer may still be waiting for a price. Lookups
+	// are time-limited, and TrustedRouter's answers name their cost anyway.
+	s.pricer.wait()
+	now := s.now().UTC()
 	if !s.savings.BudgetExhausted(s.cfg.MaxCloudSpendMicro, now) {
 		return false
 	}
@@ -535,8 +623,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	s.stats.requestsTotal.Add(1)
 
+	cloudEnabled := s.tr != nil && s.cloudMode() != config.CloudOff
 	merged := make([]map[string]any, 0)
-	if s.tr != nil {
+	if cloudEnabled {
 		if models, err := s.cachedTrustedRouterModels(r.Context()); err == nil {
 			merged = append(merged, models...)
 		}
@@ -547,7 +636,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	merged = append(merged, aliasModels(s.cfg.Aliases)...)
 
 	route := policy.RouteLocal
-	if s.tr != nil {
+	if cloudEnabled {
 		route = policy.RouteTrustedRouter
 	}
 	setRouteHeaders(w, route, policy.ReasonPolicy)
@@ -574,6 +663,7 @@ func (s *Server) defaultRoute() policy.Route {
 // Close flushes persistent savings state and stops background proxy goroutines.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
+		s.pricer.wait()
 		if s.logStop != nil {
 			close(s.logStop)
 			<-s.logDone
@@ -635,7 +725,14 @@ func (s *Server) cloudBudgetExhausted() bool {
 	if s.savings == nil || s.cfg.MaxCloudSpendMicro <= 0 {
 		return false
 	}
-	return s.savings.BudgetExhausted(s.cfg.MaxCloudSpendMicro, time.Now().UTC())
+	return s.savings.BudgetExhausted(s.cfg.MaxCloudSpendMicro, s.now().UTC())
+}
+
+func (s *Server) now() time.Time {
+	if s.savings != nil && s.savings.now != nil {
+		return s.savings.now()
+	}
+	return time.Now()
 }
 
 func bodyMentionsModelNotFound(body []byte, model string) bool {
@@ -674,7 +771,43 @@ func modelCandidates(model string) []string {
 	return []string{model}
 }
 
-func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, route policy.Route, reason policy.Reason, requestStream bool, endpoint endpointFamily, decision policy.Decision, serverUsage func() usageCapture) {
+type afterPriceKey struct{}
+
+func scheduleAfterReply(r *http.Request, fn func()) {
+	if fn == nil {
+		return
+	}
+	if slot, ok := r.Context().Value(afterPriceKey{}).(*func()); ok {
+		*slot = fn
+		return
+	}
+	fn()
+}
+
+// bufferNonStreamedLocal reads a successful non-streamed local answer before
+// anything is written to the client, so a body that breaks off mid-read fails
+// the attempt and lets serveLocal try the next server or burst to the cloud.
+func bufferNonStreamedLocal(post localPost, requestStream bool) localPost {
+	return func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, func() usageCapture, error) {
+		resp, serverUsage, err := post(ctx, backend, body, header)
+		if err != nil {
+			return nil, nil, err
+		}
+		isStream := isEventStream(resp.Header) || requestStream && !isJSONResponse(resp.Header)
+		if isStream || resp.StatusCode >= 300 {
+			return resp, serverUsage, nil
+		}
+		raw, err := readBoundedBody(resp.Body, maxUpstreamJSONBytes)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return resp, serverUsage, nil
+	}
+}
+
+func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, route policy.Route, reason policy.Reason, endpoint endpointFamily, decision policy.Decision, meta answerMeta) {
 	s.stats.countEndpointRoute(endpoint, route)
 	if route == policy.RouteTrustedRouter && resp.Header.Get(brand.Header("Cloud-Verified")) == "true" {
 		s.stats.cloudVerified.Add(1)
@@ -682,33 +815,45 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 	copyResponseHeaders(w.Header(), resp.Header)
 	setRouteHeaders(w, route, reason)
 
-	// An error to a streaming request is still a plain JSON body.
-	streaming := isEventStream(resp.Header) || requestStream && resp.StatusCode < 400
-	isMessagesErr := endpoint == endpointMessages && resp.StatusCode >= 400
-	if !streaming && (isJSONResponse(resp.Header) || isMessagesErr) {
-		src := io.Reader(resp.Body)
+	fallbackModel := meta.cloudModel
+	if fallbackModel == "" {
+		fallbackModel = decision.View.Model
+	}
+	eventStream := isEventStream(resp.Header)
+	isMessagesErr := endpoint == endpointMessages && resp.StatusCode >= 400 && !eventStream
+
+	// Go by the response's content type: a JSON answer to a stream:true request
+	// is still JSON and must be read as JSON so its usage and cost are counted.
+	if isMessagesErr || isJSONResponse(resp.Header) {
+		var (
+			body []byte
+			err  error
+		)
 		if isMessagesErr {
-			src = io.LimitReader(resp.Body, maxLocalErrorBodyBytes)
+			body, err = io.ReadAll(io.LimitReader(resp.Body, maxLocalErrorBodyBytes))
+		} else {
+			body, err = readBoundedBody(resp.Body, maxUpstreamJSONBytes)
 		}
-		body, err := io.ReadAll(src)
 		if err != nil {
 			w.Header().Del("Content-Length")
 			w.Header().Del("Content-Encoding")
 			errorsFor(endpoint)(w, route, reason, http.StatusBadGateway, "upstream_read_error", err.Error(), "api_error")
 			return
 		}
-		capture := usageCapture{}
-		record := savingsRecord{}
-		if shouldCaptureUsage(resp) {
-			if serverUsage != nil {
-				capture = serverUsage()
-			} else {
-				capture = extractUsageAndModel(body)
+		if shouldCaptureUsage(route, resp) {
+			// An exact charge is counted now, before the answer; one that needs
+			// a price lookup is counted after it.
+			capture := extractUsageAndModel(body)
+			if meta.serverUsage != nil {
+				capture = meta.serverUsage()
 			}
-			record = s.recordResponseUsage(r.Context(), route, decision, capture, false)
-		}
-		if route == policy.RouteTrustedRouter {
-			s.logCloudCompletion(reason, decision, capture, record)
+			scheduleAfterReply(r, s.finishUsage(usageOutcome{
+				route:         route,
+				reason:        reason,
+				decision:      decision,
+				fallbackModel: fallbackModel,
+				capture:       capture,
+			}, nil))
 		}
 		if isMessagesErr {
 			body = anthropicErrorBody(resp.StatusCode, body)
@@ -716,8 +861,7 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 			w.Header().Del("Content-Encoding")
 		}
 		if len(bytes.TrimSpace(body)) > 0 {
-			injected, err := injectRouteBlock(body, route, reason)
-			if err == nil {
+			if injected, err := injectRouteBlock(body, route, reason); err == nil {
 				body = injected
 				w.Header().Del("Content-Encoding")
 				w.Header().Set("Content-Length", fmt.Sprint(len(body)))
@@ -732,51 +876,114 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 	}
 
 	w.Header().Del("Content-Length")
-	var scanner *streamUsageScanner
-	if shouldCaptureUsage(resp) && serverUsage == nil {
-		scanner = &streamUsageScanner{}
+	capturing := shouldCaptureUsage(route, resp) && (eventStream || meta.serverUsage != nil)
+	var (
+		scanner      *streamUsageScanner
+		liveRecorder *cloudStreamRecorder
+	)
+	if capturing && meta.serverUsage == nil {
+		scanner = &streamUsageScanner{
+			trackOutput: route == policy.RouteTrustedRouter && resp.StatusCode >= 200 && resp.StatusCode < 300,
+		}
+		if route == policy.RouteTrustedRouter && s.savings != nil {
+			liveRecorder = &cloudStreamRecorder{savings: s.savings}
+			scanner.onCharged = liveRecorder.recordExact
+		}
 	}
 	// Coalescing applies only to OpenAI chat.completions SSE; the shape check in
 	// the coalescer also fails open on anything else, but gating here avoids the
 	// buffering path entirely for other families.
 	batchWindow := time.Duration(0)
-	if endpoint == endpointChatCompletions {
+	if endpoint == endpointChatCompletions && eventStream {
 		batchWindow = s.cfg.SSEBatchWindow
 	}
-	streamBody(w, resp, scanner, batchWindow, s.cfg.SSEBatchMaxBytes)
-	capture := usageCapture{}
-	record := savingsRecord{}
-	if shouldCaptureUsage(resp) {
-		if serverUsage != nil {
-			capture = serverUsage()
-			record = s.recordResponseUsage(r.Context(), route, decision, capture, true)
-		} else if scanner != nil {
-			capture = scanner.Finish()
-			record = s.recordResponseUsage(r.Context(), route, decision, capture, true)
+	stripUsage := meta.stripUsageEvent && eventStream && resp.StatusCode >= 200 && resp.StatusCode < 300
+	readErr, writeErr := streamBody(w, resp, scanner, stripUsage, batchWindow, s.cfg.SSEBatchMaxBytes)
+	aborted := readErr != nil && r.Context().Err() == nil
+	if capturing {
+		out := usageOutcome{
+			route:         route,
+			reason:        reason,
+			decision:      decision,
+			fallbackModel: fallbackModel,
+			streaming:     true,
 		}
+		if scanner != nil {
+			out.capture = scanner.Finish()
+		} else {
+			out.capture = meta.serverUsage()
+		}
+		cutOff := readErr != nil || writeErr != nil || r.Context().Err() != nil
+		if cutOff && scanner != nil && scanner.trackOutput && (liveRecorder == nil || !liveRecorder.recordedExact) {
+			out.cutOffEstimate = true
+			if out.capture.Usage.PromptTokens == 0 {
+				out.estPrompt = estimateRequestTokens(endpoint, meta.cloudBody)
+			}
+			out.estCompletion = scanner.StreamedTokens()
+		}
+		scheduleAfterReply(r, s.finishUsage(out, liveRecorder))
+	} else if route == policy.RouteTrustedRouter {
+		s.logCloudCompletion(reason, fallbackModel, usageCapture{}, savingsRecord{})
 	}
-	if route == policy.RouteTrustedRouter {
-		s.logCloudCompletion(reason, decision, capture, record)
+	if aborted {
+		// Upstream broke after headers/bytes went out; abort so the client
+		// sees a broken stream instead of a normal EOF.
+		panic(http.ErrAbortHandler)
 	}
 }
 
-func streamBody(w http.ResponseWriter, resp *http.Response, scanner *streamUsageScanner, batchWindow time.Duration, batchMaxBytes int) {
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("upstream response exceeded %d bytes", limit)
+	}
+	return body, nil
+}
+
+func streamBody(w http.ResponseWriter, resp *http.Response, scanner *streamUsageScanner, stripUsage bool, batchWindow time.Duration, batchMaxBytes int) (readErr, writeErr error) {
 	flusher, _ := w.(http.Flusher)
 	w.WriteHeader(resp.StatusCode)
 	if flusher != nil {
 		flusher.Flush()
 	}
-	buf := make([]byte, 32*1024)
 	writer := io.Writer(flushWriter{w: w, flusher: flusher})
-	if scanner != nil {
-		writer = usageScanningWriter{dst: writer, scanner: scanner}
+	var filter *sseUsageFilter
+	if stripUsage || scanner != nil {
+		filter = &sseUsageFilter{dst: writer, scanner: scanner, passAll: !stripUsage}
+		writer = filter
 	}
 	// The coalescer sits closest to the source so the usage scanner still sees
 	// the (non-mergeable) usage chunk intact. A zero window makes it a
 	// transparent pass-through.
 	coalescer := newSSEBatchWriter(writer, batchWindow, batchMaxBytes)
-	_, _ = io.CopyBuffer(coalescer, resp.Body, buf)
-	_ = coalescer.Close()
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := coalescer.Write(buf[:n]); werr != nil {
+				writeErr = werr
+				break
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				readErr = rerr
+			}
+			break
+		}
+	}
+	if err := coalescer.Close(); err != nil && writeErr == nil {
+		writeErr = err
+	}
+	if filter != nil {
+		if err := filter.Close(); err != nil && writeErr == nil {
+			writeErr = err
+		}
+	}
+	return readErr, writeErr
 }
 
 type flushWriter struct {
@@ -835,29 +1042,132 @@ func injectRouteBlock(body []byte, route policy.Route, reason policy.Reason) ([]
 	return policy.InjectTopLevelObject(body, brand.Active().BodyKey, payload)
 }
 
-func (s *Server) recordResponseUsage(ctx context.Context, route policy.Route, decision policy.Decision, capture usageCapture, streaming bool) savingsRecord {
-	if s.savings == nil {
-		return savingsRecord{}
+// cloudStreamRecorder adds exact cloud charges as soon as a stream reports
+// them, before the event that ends the stream reaches the client.
+type cloudStreamRecorder struct {
+	savings          *savingsMeter
+	recordedExact    bool
+	recordedCost     int64
+	recordedPrompt   int64
+	recordedComplete int64
+}
+
+func (r *cloudStreamRecorder) recordExact(usage tokenUsage) {
+	if r == nil || r.savings == nil || !usage.Charged {
+		return
 	}
-	if !capture.HasUsage {
-		if streaming {
+	delta := tokenUsage{
+		PromptTokens:     max(0, usage.PromptTokens-r.recordedPrompt),
+		CompletionTokens: max(0, usage.CompletionTokens-r.recordedComplete),
+		ChargedMicro:     max(0, usage.ChargedMicro-r.recordedCost),
+		Charged:          true,
+	}
+	if !r.recordedExact || delta.PromptTokens > 0 || delta.CompletionTokens > 0 || delta.ChargedMicro > 0 {
+		r.savings.RecordCloudUsage(delta, priceQuote{})
+	}
+	r.recordedExact = true
+	r.recordedCost = max(r.recordedCost, usage.ChargedMicro)
+	r.recordedPrompt = max(r.recordedPrompt, usage.PromptTokens)
+	r.recordedComplete = max(r.recordedComplete, usage.CompletionTokens)
+}
+
+func (r *cloudStreamRecorder) finishExact(usage tokenUsage) savingsRecord {
+	r.recordExact(tokenUsage{
+		PromptTokens:     usage.PromptTokens,
+		CompletionTokens: usage.CompletionTokens,
+		ChargedMicro:     r.recordedCost,
+		Charged:          true,
+	})
+	return savingsRecord{CostMicro: r.recordedCost, Exact: true, Priced: true}
+}
+
+type usageOutcome struct {
+	route          policy.Route
+	reason         policy.Reason
+	decision       policy.Decision
+	fallbackModel  string
+	capture        usageCapture
+	streaming      bool
+	cutOffEstimate bool
+	estPrompt      int64
+	estCompletion  int64
+}
+
+// finishUsage is the single path that counts usage and logs cloud completions.
+// When a catalog fetch is needed, it returns a callback to schedule after the
+// reply is written and any local slot has been released.
+func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder) func() {
+	if s.savings == nil {
+		if out.route == policy.RouteTrustedRouter {
+			s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, savingsRecord{})
+		}
+		return nil
+	}
+	if liveRecorder != nil && liveRecorder.recordedExact {
+		s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, liveRecorder.finishExact(out.capture.Usage))
+		return nil
+	}
+	if out.route == policy.RouteTrustedRouter && out.capture.HasUsage && out.capture.Usage.Charged {
+		record := s.savings.RecordCloudUsage(out.capture.Usage, priceQuote{})
+		s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, record)
+		return nil
+	}
+	if !out.capture.HasUsage && !out.cutOffEstimate {
+		if out.streaming {
 			s.savings.RecordUnknownUsage()
 		}
-		return savingsRecord{}
+		if out.route == policy.RouteTrustedRouter {
+			s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, savingsRecord{})
+		}
+		return nil
 	}
-	switch route {
-	case policy.RouteLocal:
-		return s.savings.RecordLocalUsage(capture.Usage, s.localSavingsPrice(ctx, decision))
-	case policy.RouteTrustedRouter:
-		model := responseModel(capture, decision.View.Model)
-		return s.savings.RecordCloudUsage(capture.Usage, s.cloudSavingsPrice(ctx, model))
-	default:
-		return savingsRecord{}
+
+	apply := func(quote priceQuote) {
+		switch out.route {
+		case policy.RouteLocal:
+			s.savings.RecordLocalUsage(out.capture.Usage, quote)
+		case policy.RouteTrustedRouter:
+			capture := out.capture
+			if out.cutOffEstimate && quote.Priced {
+				prompt := capture.Usage.PromptTokens
+				if prompt == 0 {
+					prompt = out.estPrompt
+				}
+				est := tokenUsage{
+					PromptTokens:     prompt,
+					CompletionTokens: max(capture.Usage.CompletionTokens, out.estCompletion),
+				}
+				if est != (tokenUsage{}) {
+					capture.Usage, capture.HasUsage = est, true
+				}
+			}
+			var record savingsRecord
+			if capture.HasUsage {
+				record = s.savings.RecordCloudUsage(capture.Usage, quote)
+			} else if out.streaming {
+				s.savings.RecordUnknownUsage()
+			}
+			s.logCloudCompletion(out.reason, out.fallbackModel, capture, record)
+		}
+	}
+
+	models := s.pricingCandidates(out.route, out.decision, responseModel(out.capture, out.fallbackModel))
+	if quote, ready := s.resolveQuote(context.Background(), models, false); ready {
+		apply(quote)
+		return nil
+	}
+	return func() {
+		if !s.pricer.enqueue(func() {
+			quote, _ := s.resolveQuote(context.Background(), models, true)
+			apply(quote)
+		}) {
+			apply(priceQuote{})
+		}
 	}
 }
 
-func (s *Server) logCloudCompletion(reason policy.Reason, decision policy.Decision, capture usageCapture, record savingsRecord) {
-	model := responseModel(capture, decision.View.Model)
+func (s *Server) logCloudCompletion(reason policy.Reason, fallbackModel string, capture usageCapture, record savingsRecord) {
+	model := responseModel(capture, fallbackModel)
 	if model == "" {
 		model = "unknown"
 	}
@@ -1306,7 +1616,7 @@ func writeError(w http.ResponseWriter, status int, code, message, typ string) {
 			"code":    code,
 			"message": message,
 			"type":    typ,
-			"source":  brand.Active().Slug,
+			"source":  brand.Active().BodyKey,
 		},
 	})
 }
@@ -1456,59 +1766,167 @@ func (s *stats) localShare() float64 {
 	return float64(local) / float64(total)
 }
 
+var errCloudDisabled = errors.New("cloud disabled by -cloud=off")
+
+type cacheState int
+
+const (
+	cacheMiss cacheState = iota
+	cacheHit
+	cacheFailed
+)
+
 type modelsCache struct {
-	mu      sync.Mutex
-	expires time.Time
-	data    []map[string]any
-	hasData bool
+	mu                sync.Mutex
+	expires           time.Time
+	failedUntil       time.Time
+	lastErr           error
+	data              []map[string]any
+	hasData           bool
+	fromPublicCatalog bool
+	fetching          chan struct{}
+}
+
+func (c *modelsCache) peek(now time.Time, cloudOff bool) ([]map[string]any, bool, cacheState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hasData && now.Before(c.expires) {
+		return cloneModels(c.data), c.fromPublicCatalog, cacheHit
+	}
+	if cloudOff || now.Before(c.failedUntil) {
+		if c.hasData {
+			return cloneModels(c.data), c.fromPublicCatalog, cacheFailed
+		}
+		return nil, false, cacheFailed
+	}
+	return nil, false, cacheMiss
+}
+
+func (c *modelsCache) clearFailure() {
+	c.mu.Lock()
+	c.failedUntil = time.Time{}
+	c.lastErr = nil
+	c.mu.Unlock()
+}
+
+func (s *Server) catalogRequestTimeout() time.Duration {
+	if s.catalogTimeout > 0 {
+		return s.catalogTimeout
+	}
+	return catalogTimeout
 }
 
 func (s *Server) cachedTrustedRouterModels(ctx context.Context) ([]map[string]any, error) {
-	now := time.Now()
-	s.models.mu.Lock()
-	if s.models.hasData && now.Before(s.models.expires) {
-		data := cloneModels(s.models.data)
-		s.models.mu.Unlock()
-		return data, nil
-	}
-	stale := cloneModels(s.models.data)
-	hasStale := s.models.hasData
-	s.models.mu.Unlock()
-
-	data, err := s.fetchTrustedRouterModelMaps(ctx)
-	if err != nil {
-		s.stats.catalogErrors.Add(1)
-		if hasStale {
-			return stale, nil
-		}
-		return nil, err
-	}
-
-	s.models.mu.Lock()
-	s.models.data = cloneModels(data)
-	s.models.expires = now.Add(60 * time.Second)
-	s.models.hasData = true
-	s.models.mu.Unlock()
-	return data, nil
+	models, _, err := s.cachedTrustedRouterModelsWithSource(ctx)
+	return models, err
 }
 
-func (s *Server) fetchTrustedRouterModelMaps(ctx context.Context) ([]map[string]any, error) {
+func (s *Server) cachedTrustedRouterModelsWithSource(ctx context.Context) ([]map[string]any, bool, error) {
+	return s.cachedModelList(ctx, &s.models, s.fetchTrustedRouterModelMaps)
+}
+
+func (s *Server) cachedPublicPriceCatalog(ctx context.Context) ([]map[string]any, bool, error) {
+	return s.cachedModelList(ctx, &s.priceCatalog, func(ctx context.Context) ([]map[string]any, bool, error) {
+		models, err := s.fetchControlPlaneCatalog(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		return models, true, nil
+	})
+}
+
+func (s *Server) cachedModelList(ctx context.Context, cache *modelsCache, fetch func(context.Context) ([]map[string]any, bool, error)) ([]map[string]any, bool, error) {
+	for {
+		now := s.now()
+		cache.mu.Lock()
+		if cache.hasData && now.Before(cache.expires) {
+			data, fromPublic := cloneModels(cache.data), cache.fromPublicCatalog
+			cache.mu.Unlock()
+			return data, fromPublic, nil
+		}
+		if s.cloudMode() == config.CloudOff {
+			data, hasData, fromPublic := cloneModels(cache.data), cache.hasData, cache.fromPublicCatalog
+			cache.mu.Unlock()
+			if hasData {
+				return data, fromPublic, nil
+			}
+			return nil, false, errCloudDisabled
+		}
+		if now.Before(cache.failedUntil) {
+			data, hasData, fromPublic, lastErr := cloneModels(cache.data), cache.hasData, cache.fromPublicCatalog, cache.lastErr
+			cache.mu.Unlock()
+			if hasData {
+				return data, fromPublic, nil
+			}
+			return nil, false, lastErr
+		}
+		if wait := cache.fetching; wait != nil {
+			cache.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}
+		wait := make(chan struct{})
+		cache.fetching = wait
+		stale, hasStale, staleFromPublic := cloneModels(cache.data), cache.hasData, cache.fromPublicCatalog
+		cache.mu.Unlock()
+
+		fetchCtx, cancel := context.WithTimeout(ctx, s.catalogRequestTimeout())
+		data, fromPublic, err := fetch(fetchCtx)
+		cancel()
+
+		cache.mu.Lock()
+		cache.fetching = nil
+		close(wait)
+		if err != nil {
+			if ctx.Err() == nil {
+				cache.failedUntil = s.now().Add(time.Minute)
+				cache.lastErr = err
+			}
+			cache.mu.Unlock()
+			if s.stats != nil {
+				s.stats.catalogErrors.Add(1)
+			}
+			if hasStale {
+				return stale, staleFromPublic, nil
+			}
+			return nil, false, err
+		}
+		cache.data = cloneModels(data)
+		cache.expires = s.now().Add(time.Minute)
+		cache.failedUntil = time.Time{}
+		cache.lastErr = nil
+		cache.hasData = true
+		cache.fromPublicCatalog = fromPublic
+		cache.mu.Unlock()
+		return data, fromPublic, nil
+	}
+}
+
+func (s *Server) fetchTrustedRouterModelMaps(ctx context.Context) ([]map[string]any, bool, error) {
 	if s.tr != nil {
 		models, err := s.tr.Models(ctx)
 		if err == nil {
-			return models, nil
+			return models, false, nil
 		}
 		if !errors.Is(err, upstream.ErrNoModelList) {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	// An upstream without a model list still gets prices from the public
 	// catalog, which needs no credentials and is sent none.
-	return s.fetchControlPlaneCatalog(ctx)
+	models, err := s.fetchControlPlaneCatalog(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return models, true, nil
 }
 
 func (s *Server) fetchControlPlaneCatalog(ctx context.Context) ([]map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.catalogRequestTimeout())
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.catalogModelsURL(), nil)
@@ -1521,6 +1939,7 @@ func (s *Server) fetchControlPlaneCatalog(ctx context.Context) ([]map[string]any
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("trustedrouter catalog status %d", resp.StatusCode)
 	}
 	return upstream.DecodeModels(resp.Body)
@@ -1622,7 +2041,7 @@ func aliasModels(aliases map[string]string) []map[string]any {
 		out = append(out, map[string]any{
 			"id":       key,
 			"object":   "model",
-			"owned_by": brand.Active().Slug + "-alias",
+			"owned_by": brand.Active().BodyKey + "-alias",
 			"metadata": map[string]any{
 				"local_target": aliases[key],
 			},

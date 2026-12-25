@@ -3352,6 +3352,7 @@ func TestFirstRequestAfterStartupIsPriced(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 	}
+	proxy.pricer.wait()
 	statsResp, statsBody := get(t, proxy, "/stats", "")
 	if statsResp.StatusCode != http.StatusOK {
 		t.Fatalf("stats status = %d body=%s", statsResp.StatusCode, statsBody)
@@ -3734,6 +3735,7 @@ func newProxyWithTransports(t *testing.T, cfg config.Config, localTransport, trT
 	}
 
 	server := &Server{cfg: cfg, stats: newStats(), savings: newSavingsMeter(""), cloud: newCloudControl(cfg.Cloud)}
+	t.Cleanup(server.pricer.wait)
 	if cfg.LocalURL != "" {
 		local, err := upstream.NewLocalWithHTTPClient(cfg.LocalURL, &http.Client{Transport: localTransport})
 		if err != nil {
@@ -4156,6 +4158,15 @@ func openHandlerResponseWithDone(req *http.Request, handler http.Handler) (*http
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					rw.finish(io.ErrUnexpectedEOF)
+					return
+				}
+				panic(v)
+			}
+		}()
 		handler.ServeHTTP(rw, req)
 		rw.finish(nil)
 	}()

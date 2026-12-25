@@ -4,147 +4,188 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/policy"
 )
 
-func (s *Server) localSavingsPrice(ctx context.Context, decision policy.Decision) priceQuote {
-	for _, model := range s.localPricingCandidates(decision) {
-		if quote, ok := s.catalogPrice(ctx, model); ok {
-			return quote
-		}
-	}
-	return priceQuote{}
+const (
+	// Reject catalog prices above $1M/token (or negative/NaN/Inf) so broken
+	// catalog data cannot saturate or drive the spend accumulator negative.
+	maxTokenPriceUSD  = 1e6
+	maxPendingPricing = 256
+)
+
+// asyncPricer runs background price lookups serially so answers and local slots
+// never wait on catalog fetches, while bounding queued work.
+type asyncPricer struct {
+	mu      sync.Mutex
+	queue   []func()
+	running bool
+	done    chan struct{}
 }
 
-func (s *Server) localPricingCandidates(decision policy.Decision) []string {
-	var candidates []string
-	add := func(model string) {
-		model = strings.TrimSpace(model)
-		if model == "" {
+func (p *asyncPricer) enqueue(fn func()) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.queue) >= maxPendingPricing {
+		return false
+	}
+	p.queue = append(p.queue, fn)
+	if !p.running {
+		p.running, p.done = true, make(chan struct{})
+		go p.run()
+	}
+	return true
+}
+
+func (p *asyncPricer) run() {
+	for {
+		p.mu.Lock()
+		if len(p.queue) == 0 {
+			p.running, p.queue = false, nil
+			close(p.done)
+			p.mu.Unlock()
 			return
 		}
-		for _, existing := range candidates {
-			if existing == model {
-				return
-			}
-		}
-		candidates = append(candidates, model)
+		fn := p.queue[0]
+		p.queue[0], p.queue = nil, p.queue[1:]
+		p.mu.Unlock()
+		fn()
 	}
-	if decision.AliasKey != "" {
-		add(decision.AliasKey)
-	}
-	if trustedRouterModelCandidate(decision.View.Model) {
-		add(decision.View.Model)
-	}
-	if s.cfg.SavingsReference != "" {
-		add(s.cfg.SavingsReference)
-	}
-	return candidates
 }
 
-func trustedRouterModelCandidate(model string) bool {
-	model = strings.TrimSpace(model)
-	return model != "" && !strings.HasPrefix(model, "local/")
+func (p *asyncPricer) wait() {
+	p.mu.Lock()
+	done := p.done
+	p.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
-func (s *Server) cloudSavingsPrice(ctx context.Context, model string) priceQuote {
-	quote, _ := s.catalogPrice(ctx, model)
+func (s *Server) localSavingsPrice(ctx context.Context, decision policy.Decision) priceQuote {
+	quote, _ := s.resolveQuote(ctx, s.pricingCandidates(policy.RouteLocal, decision, ""), true)
 	return quote
 }
 
-func (s *Server) catalogPrice(ctx context.Context, model string) (priceQuote, bool) {
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return priceQuote{}, false
-	}
-	// Pricing runs after the response has been served, when the request context
-	// is often already canceled (the client is gone). Detach from cancellation
-	// so the catalog fetch still succeeds, with its own timeout so a record can
-	// never hang the handler.
-	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), catalogTimeout)
-	defer cancel()
-	models, err := s.cachedTrustedRouterModels(fetchCtx)
-	if err != nil {
-		return priceQuote{}, false
-	}
-	for _, entry := range models {
-		id, _ := entry["id"].(string)
-		if id != model {
-			continue
+func (s *Server) pricingCandidates(route policy.Route, decision policy.Decision, cloudModel string) []string {
+	if route == policy.RouteTrustedRouter {
+		if model := strings.TrimSpace(cloudModel); model != "" {
+			return []string{model}
 		}
-		quote, ok := priceFromModel(entry)
-		if !ok {
+		return nil
+	}
+	var out []string
+	for _, model := range []string{decision.AliasKey, decision.View.Model, s.cfg.SavingsReference} {
+		model = strings.TrimSpace(model)
+		if model != "" && !strings.HasPrefix(model, "local/") && !slices.Contains(out, model) {
+			out = append(out, model)
+		}
+	}
+	return out
+}
+
+// resolveQuote returns the first priced model in models. When fetch is false it
+// checks only in-memory caches and returns ready=false if a lookup is needed.
+func (s *Server) resolveQuote(ctx context.Context, models []string, fetch bool) (priceQuote, bool) {
+	for _, model := range models {
+		quote, ready := s.modelQuote(ctx, model, fetch)
+		if !ready {
 			return priceQuote{}, false
 		}
-		quote.Reference = id
+		if quote.Priced {
+			return quote, true
+		}
+	}
+	return priceQuote{}, true
+}
+
+func (s *Server) modelQuote(ctx context.Context, model string, fetch bool) (priceQuote, bool) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return priceQuote{}, true
+	}
+	now, cloudOff := s.now(), s.cloudMode() == config.CloudOff
+	get := func(c *modelsCache, load func(context.Context) ([]map[string]any, bool, error)) ([]map[string]any, bool, bool) {
+		if !fetch {
+			models, fromPublic, state := c.peek(now, cloudOff)
+			return models, fromPublic, state != cacheMiss
+		}
+		models, fromPublic, _ := load(context.WithoutCancel(ctx))
+		return models, fromPublic, true
+	}
+	models, fromPublic, ready := get(&s.models, s.cachedTrustedRouterModelsWithSource)
+	if !ready {
+		return priceQuote{}, false
+	}
+	if quote, ok := findModelPrice(models, model); ok {
 		return quote, true
+	}
+	if fromPublic || s.tr == nil {
+		return priceQuote{}, true
+	}
+	publicModels, _, ready := get(&s.priceCatalog, s.cachedPublicPriceCatalog)
+	if !ready {
+		return priceQuote{}, false
+	}
+	quote, _ := findModelPrice(publicModels, model)
+	return quote, true
+}
+
+func findModelPrice(models []map[string]any, model string) (priceQuote, bool) {
+	for _, entry := range models {
+		if id, _ := entry["id"].(string); id == model {
+			if quote, ok := priceFromModel(entry); ok {
+				quote.Reference = id
+				return quote, true
+			}
+			return priceQuote{}, false
+		}
 	}
 	return priceQuote{}, false
 }
 
-func priceFromModel(entry map[string]any) (priceQuote, bool) {
-	pricing, _ := entry["pricing"].(map[string]any)
-	prompt, promptOK := priceMicroPerToken(pricing, entry, "prompt", "prompt_max", "prompt_usd_per_mtok", "input_usd_per_mtok", "input_price_per_mtok")
-	completion, completionOK := priceMicroPerToken(pricing, entry, "completion", "completion_max", "completion_usd_per_mtok", "output_usd_per_mtok", "output_price_per_mtok")
-	if !promptOK || !completionOK {
-		return priceQuote{}, false
-	}
-	return priceQuote{
-		PromptMicroPerToken:     prompt,
-		CompletionMicroPerToken: completion,
-		Priced:                  true,
-	}, true
+func modelsHavePrices(models []map[string]any) bool {
+	return slices.ContainsFunc(models, func(entry map[string]any) bool {
+		_, ok := priceFromModel(entry)
+		return ok
+	})
 }
 
-func priceMicroPerToken(pricing map[string]any, entry map[string]any, tokenPriceKey, maxTokenPriceKey string, perMTokKeys ...string) (float64, bool) {
+func priceFromModel(entry map[string]any) (priceQuote, bool) {
+	pricing, _ := entry["pricing"].(map[string]any)
+	prompt, pOK := priceMicroPerToken(pricing, entry, "prompt", "prompt_max", "prompt_usd_per_mtok", "input_usd_per_mtok", "input_price_per_mtok")
+	completion, cOK := priceMicroPerToken(pricing, entry, "completion", "completion_max", "completion_usd_per_mtok", "output_usd_per_mtok", "output_price_per_mtok")
+	if !pOK || !cOK {
+		return priceQuote{}, false
+	}
+	return priceQuote{PromptMicroPerToken: prompt, CompletionMicroPerToken: completion, Priced: true}, true
+}
+
+func priceMicroPerToken(pricing, entry map[string]any, tokenKey, maxTokenKey string, perMTokKeys ...string) (float64, bool) {
 	for _, key := range perMTokKeys {
-		if value, ok := numericField(pricing, key); ok {
-			return value, true
+		if v, ok := numericField(pricing, key); ok {
+			return v, true
 		}
-		if value, ok := numericField(entry, key); ok {
-			return value, true
+		if v, ok := numericField(entry, key); ok {
+			return v, true
 		}
 	}
-	if value, ok := numericField(pricing, tokenPriceKey); ok {
-		return value * 1_000_000, true
-	}
-	if value, ok := numericField(pricing, maxTokenPriceKey); ok {
-		return value * 1_000_000, true
+	for _, key := range []string{tokenKey, maxTokenKey} {
+		if v, ok := numericField(pricing, key); ok {
+			return v * 1_000_000, true
+		}
 	}
 	return 0, false
 }
 
-// usableTokenPrice rejects a per-token price that cannot be spent against.
-//
-// Prices arrive from the model catalog over HTTP, so they are untrusted input.
-// strconv.ParseFloat accepts "NaN", "Inf" and hex-float forms, and Go's
-// float64->int64 conversion SATURATES rather than erroring, so a hostile or
-// merely broken catalog value reaches the spend accumulator as either
-// math.MaxInt64 or a negative number.
-//
-// Both break -max-cloud-spend, which is the one hard egress-cost control this
-// proxy ships: a negative price makes the day's accumulated spend go DOWN on
-// every request, so the cap never trips, and the poisoned total is persisted
-// to disk and survives a restart. Reject instead, and fall back to "unknown
-// price" — the caller already handles that.
-// maxTokenPriceUSD is a sanity ceiling, not a business rule. A per-token price
-// above a million dollars is a broken catalog, not an expensive model, and
-// admitting one lets the int64 microdollar accumulator saturate: ParseFloat
-// accepts hex-float forms like "0x1p1000" (1.07e+301), which multiplied by a
-// token count and converted to int64 pins spend at math.MaxInt64 on a single
-// request. That trips the cap permanently rather than disabling it — fail
-// closed rather than open, but still wrong, and still driven by a value the
-// catalog chose.
-const maxTokenPriceUSD = 1e6
-
 func usableTokenPrice(value float64) (float64, bool) {
-	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-		return 0, false
-	}
-	if value > maxTokenPriceUSD {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > maxTokenPriceUSD {
 		return 0, false
 	}
 	return value, true
@@ -154,26 +195,24 @@ func numericField(fields map[string]any, key string) (float64, bool) {
 	if fields == nil {
 		return 0, false
 	}
-	switch value := fields[key].(type) {
+	var raw string
+	switch v := fields[key].(type) {
 	case float64:
-		return usableTokenPrice(value)
+		return usableTokenPrice(v)
 	case int:
-		return usableTokenPrice(float64(value))
+		return usableTokenPrice(float64(v))
 	case int64:
-		return usableTokenPrice(float64(value))
+		return usableTokenPrice(float64(v))
 	case json.Number:
-		parsed, err := strconv.ParseFloat(string(value), 64)
-		if err != nil {
-			return 0, false
-		}
-		return usableTokenPrice(parsed)
+		raw = string(v)
 	case string:
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		if err != nil {
-			return 0, false
-		}
-		return usableTokenPrice(parsed)
+		raw = v
 	default:
 		return 0, false
 	}
+	parsed, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, false
+	}
+	return usableTokenPrice(parsed)
 }

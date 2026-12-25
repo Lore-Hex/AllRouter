@@ -19,7 +19,10 @@ func TestBurstyRouterNeverSaysAllRouter(t *testing.T) {
 		brand.Use(brand.AllRouter)
 		brandedUI = original
 	})
-	proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, jsonHandler(200, okChat, nil), jsonHandler(200, okChat, nil))
+	proxy := newProxyWithHandlers(t, config.Config{
+		BurstOnError: true,
+		Aliases:      map[string]string{"gpt-4o": "llama3"},
+	}, jsonHandler(200, okChat, nil), jsonHandler(200, okChat, nil))
 
 	check := func(what string, resp *http.Response, body []byte) {
 		t.Helper()
@@ -44,6 +47,12 @@ func TestBurstyRouterNeverSaysAllRouter(t *testing.T) {
 		check(path, resp, body)
 		if path == "/metrics" && !strings.Contains(string(body), "bursty_requests_total") {
 			t.Errorf("/metrics lost the bursty_ names:\n%.300s", body)
+		}
+		if path == "/nope" && !strings.Contains(string(body), `"source":"bursty"`) {
+			t.Errorf("/nope error.source must be bursty, got %s", body)
+		}
+		if path == "/v1/models" && !strings.Contains(string(body), `"owned_by":"bursty-alias"`) {
+			t.Errorf("/v1/models alias owned_by must be bursty-alias, got %s", body)
 		}
 	}
 }
