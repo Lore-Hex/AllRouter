@@ -690,17 +690,23 @@ func TestStateFileRefusesReservedLauncherNames(t *testing.T) {
 	for _, bad := range []struct {
 		name, path, want string
 	}{
-		{"claude.log bare", "claude.log", "claude.log"},
-		{"claude.log nested", "/tmp/allrouter/claude.log", "claude.log"},
-		{"codex.log relative", "./codex.log", "codex.log"},
-		{"last-models.json", "/var/lib/allrouter/last-models.json", "last-models.json"},
-		{"uppercase case-insensitive", "/tmp/CLAUDE.LOG", "claude.log"},
-		{"mixed case last-models", "/tmp/Last-Models.JSON", "last-models.json"},
+		{"claude.log bare", "allrouter-claude.log", "allrouter-claude.log"},
+		{"claude.log nested", "/tmp/allrouter/allrouter-claude.log", "allrouter-claude.log"},
+		{"codex.log relative", "./allrouter-codex.log", "allrouter-codex.log"},
+		{"last-models.json", "/var/lib/allrouter/allrouter-last-models.json", "allrouter-last-models.json"},
+		{"uppercase case-insensitive", "/tmp/ALLROUTER-CLAUDE.LOG", "allrouter-claude.log"},
+		{"mixed case last-models", "/tmp/AllRouter-Last-Models.JSON", "allrouter-last-models.json"},
 	} {
 		t.Run("flag/"+bad.name, func(t *testing.T) {
 			_, err := Parse([]string{"-state-file", bad.path}, envLookup(nil), &bytes.Buffer{})
 			if err == nil || !strings.Contains(err.Error(), bad.want) {
 				t.Fatalf("Parse(-state-file %q) err = %v, want error naming %q", bad.path, err, bad.want)
+			}
+		})
+		t.Run("config file/"+bad.name, func(t *testing.T) {
+			_, err := Parse([]string{"-config-file", bad.path}, envLookup(nil), &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), "-config-file cannot be named "+bad.want) {
+				t.Fatalf("Parse(-config-file %q) err = %v, want error naming %q", bad.path, err, bad.want)
 			}
 		})
 		t.Run("env/"+bad.name, func(t *testing.T) {
@@ -713,11 +719,11 @@ func TestStateFileRefusesReservedLauncherNames(t *testing.T) {
 
 	brand.Use(brand.BurstyRouter)
 	t.Cleanup(func() { brand.Use(brand.AllRouter) })
-	if _, err := Parse(nil, envLookup(map[string]string{"BURSTY_STATE_FILE": "/tmp/codex.log"}), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "codex.log") {
-		t.Fatalf("BURSTY_STATE_FILE=/tmp/codex.log err = %v, want refusal", err)
+	if _, err := Parse(nil, envLookup(map[string]string{"BURSTY_STATE_FILE": "/tmp/burstyrouter-codex.log"}), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "burstyrouter-codex.log") {
+		t.Fatalf("BURSTY_STATE_FILE=/tmp/burstyrouter-codex.log err = %v, want refusal", err)
 	}
 
-	for _, allowed := range []string{"", "/tmp/state.json", "/tmp/claude.log/state.json", "/tmp/my-claude.log"} {
+	for _, allowed := range []string{"", "/tmp/state.json", "/tmp/allrouter-claude.log/state.json", "/tmp/claude.log"} {
 		if _, err := Parse([]string{"-state-file", allowed}, envLookup(nil), &bytes.Buffer{}); err != nil {
 			t.Errorf("Parse(-state-file %q) unexpected error = %v", allowed, err)
 		}

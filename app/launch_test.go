@@ -710,7 +710,7 @@ func TestModelSelectionAllBranches(t *testing.T) {
 			t.Fatalf("prompt should list tool-capable models first and mark non-tool last:\n%s", h1.stderr.String())
 		}
 		// Verify state file saved in folder next to state.json with mode 0600.
-		lastInfo, err := os.Stat(filepath.Join(filepath.Dir(stateFile), "last-models.json"))
+		lastInfo, err := os.Stat(filepath.Join(filepath.Dir(stateFile), "allrouter-last-models.json"))
 		if err != nil {
 			t.Fatalf("last-models.json not created next to state.json: %v", err)
 		}
@@ -1191,14 +1191,25 @@ func TestProxyLogFileModesReplacementCapAndReporting(t *testing.T) {
 
 	t.Run("writes 0600 log replaced on restart and stays quiet on clean exit", func(t *testing.T) {
 		stateFile := filepath.Join(t.TempDir(), "state.json")
-		logFile := filepath.Join(filepath.Dir(stateFile), "claude.log")
+		logFile := filepath.Join(filepath.Dir(stateFile), "allrouter-claude.log")
 		if err := os.WriteFile(logFile, []byte("STALE_OLD_RUN_MARKER\n"), 0o644); err != nil {
 			t.Fatal(err)
+		}
+		foreign := []string{"claude.log", "last-models.json"} // someone else's files in that folder
+		for _, name := range foreign {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(stateFile), name), []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		h := newTestHarness(t, map[string]string{"ALLROUTER_STATE_FILE": stateFile}, rt)
 		if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
 			t.Fatalf("err = %v", err)
+		}
+		for _, name := range foreign {
+			if data, err := os.ReadFile(filepath.Join(filepath.Dir(stateFile), name)); err != nil || string(data) != "keep" {
+				t.Errorf("%s = %q, %v, want it untouched", name, data, err)
+			}
 		}
 		info, err := os.Stat(logFile)
 		if err != nil {
@@ -1224,7 +1235,7 @@ func TestProxyLogFileModesReplacementCapAndReporting(t *testing.T) {
 
 	t.Run("names log file on non-zero tool exit", func(t *testing.T) {
 		stateFile := filepath.Join(t.TempDir(), "state.json")
-		logFile := filepath.Join(filepath.Dir(stateFile), "codex.log")
+		logFile := filepath.Join(filepath.Dir(stateFile), "allrouter-codex.log")
 		h := newTestHarness(t, map[string]string{"ALLROUTER_STATE_FILE": stateFile}, rt)
 		h.exitCode = 2
 		err := runWithDeps([]string{"codex"}, "v1", h.deps)
@@ -1239,7 +1250,7 @@ func TestProxyLogFileModesReplacementCapAndReporting(t *testing.T) {
 
 	t.Run("names log file when proxy requests failed even if tool exits 0", func(t *testing.T) {
 		stateFile := filepath.Join(t.TempDir(), "state.json")
-		logFile := filepath.Join(filepath.Dir(stateFile), "claude.log")
+		logFile := filepath.Join(filepath.Dir(stateFile), "allrouter-claude.log")
 		pl := newPipeListener(45699)
 
 		h := newTestHarness(t, map[string]string{"ALLROUTER_STATE_FILE": stateFile}, rt)

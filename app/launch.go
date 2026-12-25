@@ -34,8 +34,8 @@ const minRecommendedContext = 32768
 type toolSpec struct{ name, installPage, logFile string }
 
 var (
-	toolClaude = toolSpec{"claude", "https://code.claude.com/docs/en/setup", config.ClaudeLogFileName}
-	toolCodex  = toolSpec{"codex", "https://developers.openai.com/codex/cli", config.CodexLogFileName}
+	toolClaude = toolSpec{"claude", "https://code.claude.com/docs/en/setup", config.ClaudeLogFile}
+	toolCodex  = toolSpec{"codex", "https://developers.openai.com/codex/cli", config.CodexLogFile}
 )
 
 // toolInvocation describes one child tool process to execute.

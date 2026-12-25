@@ -5,7 +5,7 @@
 
 Run your coding agent on your own hardware, and only pay for the cloud when your hardware can't keep up.
 
-AllRouter is one address for all your models. Your tools talk to it; it sends each request to Ollama, LM Studio, llama.cpp or vLLM on your machine, and moves a request to the cloud when the local model is busy, slow, down, or too small for the prompt.
+AllRouter is one address for all your models. Your tools talk to it; it sends each request to Ollama, LM Studio, llama.cpp or vLLM on your machine, and moves a request to the cloud when the local model is busy, down, too small for the prompt, or slower than you allow.
 
 ```bash
 go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest
@@ -80,4 +80,4 @@ AllRouter itself has no analytics and doesn't phone home. It fetches public mode
 - [Setup skill](skills/allrouter-setup/SKILL.md): lets your coding agent do the setup for you.
 - [BurstyRouter](https://github.com/Lore-Hex/BurstyRouter) is the same program under its original name.
 
-Elastic License 2.0: use, change and share it freely; don't sell it as a hosted service.
+Elastic License 2.0: use, change and share it freely; don't offer it to others as a hosted service.

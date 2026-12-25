@@ -55,18 +55,16 @@ const DefaultListen = "127.0.0.1:8383"
 // DefaultTRCatalogURL is the public TrustedRouter control-plane catalog base URL.
 const DefaultTRCatalogURL = "https://trustedrouter.com/v1"
 
-// Launcher file names stored in the same folder as the state file.
+// Files that the launcher keeps in the folder of the state file.
 const (
-	ClaudeLogFileName  = "claude.log"
-	CodexLogFileName   = "codex.log"
-	LastModelsFileName = "last-models.json"
+	ClaudeLogFile  = "claude.log"
+	CodexLogFile   = "codex.log"
+	LastModelsFile = "last-models.json"
 )
 
-var reservedStateFileNames = []string{
-	ClaudeLogFileName,
-	CodexLogFileName,
-	LastModelsFileName,
-}
+// LauncherFileName puts the program's name in front of one of these, because
+// the user may have chosen a folder that holds other files, too.
+func LauncherFileName(file string) string { return brand.Active().Slug + "-" + file }
 
 // Preset enables a coherent routing policy without hiding its controls.
 type Preset string
@@ -513,11 +511,11 @@ func validate(cfg Config, allowInsecureListen bool) error {
 	if cfg.Preset == PresetBackupRouter && cfg.Cloud != CloudAuto {
 		return errors.New("-preset=backuprouter requires -cloud=auto")
 	}
-	if s := strings.TrimSpace(cfg.StateFile); s != "" {
-		base := filepath.Base(filepath.Clean(s))
-		for _, reserved := range reservedStateFileNames {
-			if strings.EqualFold(base, reserved) {
-				return fmt.Errorf("-state-file cannot be named %s because the launcher uses that file in the same folder", reserved)
+	for _, file := range []string{ClaudeLogFile, CodexLogFile, LastModelsFile} {
+		reserved := LauncherFileName(file)
+		for name, path := range map[string]string{"-state-file": cfg.StateFile, "-config-file": cfg.ConfigFile} {
+			if strings.EqualFold(filepath.Base(strings.TrimSpace(path)), reserved) {
+				return fmt.Errorf("%s cannot be named %s because the launcher uses that name", name, reserved)
 			}
 		}
 	}

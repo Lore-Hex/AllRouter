@@ -17,19 +17,20 @@ const (
 	maxProxyLogBytes   = 10 << 20
 )
 
-func stateSibling(stateFile, name string) string {
+// stateSibling is the path of a launcher file next to stateFile.
+func stateSibling(stateFile, file string) string {
 	if stateFile = strings.TrimSpace(stateFile); stateFile == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(stateFile), name)
+	return filepath.Join(filepath.Dir(stateFile), config.LauncherFileName(file))
 }
 
 func loadLastModel(stateFile, tool string) string {
-	return strings.TrimSpace(loadLastModels(stateSibling(stateFile, config.LastModelsFileName))[tool])
+	return strings.TrimSpace(loadLastModels(stateSibling(stateFile, config.LastModelsFile))[tool])
 }
 
 func saveLastModel(stateFile, tool, model string) error {
-	file := stateSibling(stateFile, config.LastModelsFileName)
+	file := stateSibling(stateFile, config.LastModelsFile)
 	if file == "" || strings.TrimSpace(model) == "" {
 		return nil
 	}
