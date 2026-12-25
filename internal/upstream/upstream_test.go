@@ -260,3 +260,35 @@ func TestModelsReportsAnUpstreamWithoutAList(t *testing.T) {
 		t.Fatalf("Models() = %v, %v, want ErrNoModelList", models, err)
 	}
 }
+
+// The SDK marks requests with X-Tr-Client while its telemetry is on.
+func TestNoTelemetryUnlessAsked(t *testing.T) {
+	if !telemetryRequested(func(string) string { return "1" }) {
+		t.Error("TRUSTEDROUTER_TELEMETRY=1 should turn telemetry on")
+	}
+	for _, value := range []string{"", "0"} {
+		t.Setenv("TRUSTEDROUTER_TELEMETRY", value)
+		var marked bool
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			marked = r.Header.Get("X-Tr-Client") != ""
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+				Request:    r,
+			}, nil
+		})
+		tr, err := NewTrustedRouterWithHTTPClient("key", "https://api.trustedrouter.com/v1", "https://trustedrouter.com/v1", &http.Client{Transport: transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.Chat(context.Background(), []byte(`{"model":"m"}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if marked {
+			t.Errorf("TRUSTEDROUTER_TELEMETRY=%q: telemetry is on", value)
+		}
+	}
+}

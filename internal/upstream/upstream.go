@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -139,11 +140,23 @@ func NewTrustedRouterWithHTTPClient(apiKey, baseURL, catalogURL string, httpClie
 		HTTPClient:     httpClient,
 		MaxRetries:     ptr(0),
 		Timeout:        ptr(time.Duration(0)),
+		Telemetry:      ptr(telemetryRequested(os.Getenv)),
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &TrustedRouter{client: client}, nil
+}
+
+// telemetryRequested turns the SDK's reliability telemetry into an opt-in.
+// It carries no prompts, but the SDK sends it unless told otherwise, and a tool
+// people run to keep work on their own computer should not report on its own.
+func telemetryRequested(getenv func(string) string) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv("TRUSTEDROUTER_TELEMETRY"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
 }
 
 // Chat forwards a verbatim JSON request body with SDK auth. Retries and SDK
