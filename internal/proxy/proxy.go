@@ -2088,10 +2088,12 @@ func messagesShouldUseCloudPassthrough(decision policy.Decision) bool {
 	if decision.Reason == policy.ReasonForced || decision.AliasKey != "" {
 		return false
 	}
-	return cloudClaudeModelID(decision.View.Model)
+	return IsCloudClaudeModel(decision.View.Model)
 }
 
-func cloudClaudeModelID(model string) bool {
+// IsCloudClaudeModel reports whether /v1/messages sends model to the cloud
+// unless an alias or the "local/" prefix says otherwise.
+func IsCloudClaudeModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
 	if model == "" || strings.HasPrefix(model, "local/") {
 		return false

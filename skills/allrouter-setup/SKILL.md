@@ -7,34 +7,29 @@ description: Set up AllRouter, a local proxy that runs coding agents and other A
 
 Do the setup for the user. Run the checks yourself instead of asking what you can find out. Explain in plain words, and show a command before you run it if it installs something or opens the machine to a network.
 
-## 1. Look at what is there
+## 1. Install and check
 
-```bash
-allrouter -help
-```
-
-- **It lists `allrouter doctor`:** run that.
-- **It prints an error about a setting:** fix the setting first.
-- **The command is missing, or `doctor` is not in the list** (then don't run `doctor`: an old version would start the server): install the new version. That needs Go 1.26, which Go 1.21 or newer fetches by itself unless `GOTOOLCHAIN=local` is set (https://go.dev/dl/).
+Install the newest version even if there is one already; older ones differ. It needs Go 1.26 (https://go.dev/dl/), which Go 1.21 or newer usually fetches by itself.
 
 ```bash
 go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest
 go env GOBIN GOPATH      # it is in the first, or else in bin/ of the second
 command -v allrouter     # must be the one just installed; if not, fix PATH
+allrouter doctor
 ```
 
-`doctor` names each problem with its fix. Work through them from the top. Exit code 0 means that nothing fails; read the warnings for the tool the user wants. `doctor -json` is easier to parse.
+If an older copy is still running as a server, restart it. `doctor` names each problem with its fix. Work through them from the top. Exit code 0 means that nothing fails; read the warnings for the tool the user wants. `doctor -json` is easier to parse.
 
 Common ones:
 
 - **No local server.** Offer Ollama (https://ollama.com). Pick a model that can call tools and fits in memory; ask before a large download.
 - **Context window too small.** Coding agents want 32k tokens or more. For Ollama, set `OLLAMA_CONTEXT_LENGTH=65536` where the server starts and restart it. A larger window needs more memory.
-- **No cloud key.** That is fine: the user's own models do all the work. Only mention the cloud if the user wants overflow.
+- **No cloud key.** That is fine: requests to the user's own models need none.
 
 ## 2. Ask at most two things
 
 1. Which tool will use it, if that isn't clear.
-2. Whether requests may go to the cloud when the local model can't take them. If yes, suggest a daily limit. If no, add `-cloud=off` to every command below; a missing key is not enough, because a copy that is already running may have one.
+2. Whether requests may go to the cloud when the local model can't take them. If yes, suggest a daily limit. If no, add `-cloud=off` to every command below; a missing key is not enough, because a copy that is already running may have one. Then also make sure that the local address is the model server itself, not another router that can use a cloud.
 
 For the cloud, the user sets `TRUSTEDROUTER_API_KEY` in their own shell. Never ask them to paste a key into the chat, and never write one into a file in a project.
 
@@ -45,10 +40,10 @@ For the cloud, the user sets `TRUSTEDROUTER_API_KEY` in their own shell. Never a
 | Claude Code | `allrouter claude` |
 | Codex | `allrouter codex` |
 | aider, SDKs, OpenCode, anything with an OpenAI base URL | start `allrouter`, use `http://127.0.0.1:8383/v1` and `ALLROUTER_TOKEN` as the key (any key if no token is set; apps in a browser need a token) |
-| Anthropic SDKs | start `allrouter`, use `http://127.0.0.1:8383` and the same key |
+| Anthropic SDKs and other apps with an Anthropic base URL | start `allrouter` with the `claude-*` aliases below, use `http://127.0.0.1:8383` and the same key. Without an alias, a Claude name goes straight to the cloud, not only when the local model can't take it. |
 | Cursor | needs a public address; see below |
 
-If `ALLROUTER_LISTEN` is set, use its port instead of 8383 here and below. Useful flags for all of them:
+If `ALLROUTER_LISTEN` is set, use the host and port that `allrouter` prints when it starts instead of `127.0.0.1:8383`, here and below, also for a tunnel. Useful flags for all of them:
 
 ```bash
 allrouter -burst-fallback-model z-ai/glm-5.4          # cloud model that stands in for local ones
@@ -65,16 +60,15 @@ The [guide](https://github.com/Lore-Hex/AllRouter/blob/main/docs/GUIDE.md) has t
 Cursor's servers call the model, so they need a public address. This opens the user's machine to the internet: say so, get a clear yes, and always set the token first.
 
 ```bash
-export ALLROUTER_TOKEN="$(openssl rand -hex 24)"
-allrouter
-ngrok http 8383        # in a second terminal
+ALLROUTER_TOKEN="$(openssl rand -hex 24)" && export ALLROUTER_TOKEN && allrouter
+ngrok http 127.0.0.1:8383        # in a second terminal, once allrouter runs
 ```
 
 In Cursor, under Settings > Models: base URL `https://<ngrok name>/v1`, API key = the token, and model names such as `local/<model>`.
 
 ## 4. Prove it works
 
-For Claude Code or Codex, ask one short question. `local/` keeps it on the user's own server, so an answer proves that this server works:
+For Claude Code or Codex, ask one short question in a Git project that the user trusts (Codex refuses other folders). `local/` keeps it on the user's own server, so an answer proves that this server works:
 
 ```bash
 allrouter claude -model local/<model> -- -p "Say hi"
@@ -89,4 +83,6 @@ curl -si http://127.0.0.1:8383/v1/chat/completions \
   -d '{"model":"local/<model>","messages":[{"role":"user","content":"Say hi"}]}'
 ```
 
-It works when the status is 200 and there is an answer. Then tell the user what is set up and how to start it again. While `allrouter` runs as a server, `http://127.0.0.1:8383/ui` shows savings.
+It works when the status is 200 and there is an answer. Then send one request from the app itself and look at `http://127.0.0.1:8383/ui`: it shows whether requests ran locally or in the cloud, and the savings.
+
+At the end, tell the user what is set up and how to start it again.

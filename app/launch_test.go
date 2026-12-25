@@ -1195,21 +1195,10 @@ func TestProxyLogFileModesReplacementCapAndReporting(t *testing.T) {
 		if err := os.WriteFile(logFile, []byte("STALE_OLD_RUN_MARKER\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		foreign := []string{"claude.log", "last-models.json"} // someone else's files in that folder
-		for _, name := range foreign {
-			if err := os.WriteFile(filepath.Join(filepath.Dir(stateFile), name), []byte("keep"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
 
 		h := newTestHarness(t, map[string]string{"ALLROUTER_STATE_FILE": stateFile}, rt)
 		if err := runWithDeps([]string{"claude"}, "v1", h.deps); err != nil {
 			t.Fatalf("err = %v", err)
-		}
-		for _, name := range foreign {
-			if data, err := os.ReadFile(filepath.Join(filepath.Dir(stateFile), name)); err != nil || string(data) != "keep" {
-				t.Errorf("%s = %q, %v, want it untouched", name, data, err)
-			}
 		}
 		info, err := os.Stat(logFile)
 		if err != nil {
@@ -2910,14 +2899,64 @@ func TestVersionNeedsNoValidSettings(t *testing.T) {
 	}
 }
 
-func TestPlainClaudeNameGetsNoFallbackHint(t *testing.T) {
-	h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"},
-		ollamaSingleModelRT("claude-sonnet-5", 65536, 131072, []string{"completion", "tools"}))
-	if err := runWithDeps([]string{"claude", "-model", "claude-sonnet-5"}, "v1", h.deps); err != nil {
-		t.Fatalf("runWithDeps() error = %v", err)
+func TestLocalModelWithAClaudeNameStaysLocal(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string // the model that the tool asks for
+	}{
+		{[]string{"claude"}, "local/claude-sonnet-5"},
+		{[]string{"claude", "-model", "claude-sonnet-5"}, "local/claude-sonnet-5"},
+		{[]string{"claude", "-model", "local/claude-sonnet-5"}, "local/claude-sonnet-5"},
+		{[]string{"claude", "-model", "claude-sonnet-5", "-alias", "claude-*=claude-sonnet-5"}, "claude-sonnet-5"},
+		{[]string{"codex"}, "claude-sonnet-5"}, // /v1/responses has no special names
+	} {
+		h := newTestHarness(t, map[string]string{"TRUSTEDROUTER_API_KEY": "tr_key"},
+			ollamaSingleModelRT("claude-sonnet-5", 65536, 131072, []string{"completion", "tools"}))
+		if err := runWithDeps(tc.args, "v1", h.deps); err != nil {
+			t.Fatalf("%q: runWithDeps() error = %v", tc.args, err)
+		}
+		got := envToMap(h.invoked.Env)["ANTHROPIC_MODEL"]
+		if tc.args[0] == "codex" {
+			for _, arg := range h.invoked.Args {
+				if name, ok := strings.CutPrefix(arg, "model="); ok {
+					got = strings.Trim(name, `"`)
+				}
+			}
+		}
+		if hint := strings.Contains(h.stderr.String(), "for claude-sonnet-5 use the cloud, pass -burst-fallback-model"); hint != (tc.args[0] == "codex") {
+			t.Errorf("%q: fallback hint = %v:\n%s", tc.args, hint, h.stderr.String())
+		}
+		if got != tc.want {
+			t.Errorf("%q: model = %q, want %q:\n%s", tc.args, got, tc.want, h.stderr.String())
+		}
 	}
-	if strings.Contains(h.stderr.String(), "burst-fallback-model") {
-		t.Fatalf("the model already goes to the cloud:\n%s", h.stderr.String())
+}
+
+func TestLauncherFilesHaveTheProgramsName(t *testing.T) {
+	for _, b := range []brand.Brand{brand.AllRouter, brand.BurstyRouter} {
+		brand.Use(b)
+		t.Cleanup(func() { brand.Use(brand.AllRouter) })
+		dir := t.TempDir()
+		foreign := []string{"claude.log", "codex.log", "last-models.json"} // someone else's
+		for _, name := range foreign {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tool := range []string{"claude", "codex"} {
+			h := newTestHarness(t, nil, ollamaSingleModelRT("qwen3:32b", 65536, 131072, []string{"completion", "tools"}))
+			if err := runWithDeps([]string{tool, "-state-file", filepath.Join(dir, "state.json")}, "v1", h.deps); err != nil {
+				t.Fatalf("%s %s: %v", b.Slug, tool, err)
+			}
+		}
+		for _, name := range foreign {
+			if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != "keep" {
+				t.Errorf("%s: %s = %q, %v, want it untouched", b.Slug, name, data, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, b.Slug+"-"+name)); err != nil {
+				t.Errorf("%s: %v", b.Slug, err)
+			}
+		}
 	}
 }
 

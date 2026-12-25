@@ -249,6 +249,9 @@ func TestFailingListenerExitsAndClosesProxy(t *testing.T) {
 	if err := <-done; !errors.Is(err, boom) {
 		t.Fatalf("runWithDeps() error = %v, want %v", err, boom)
 	}
+	if want := "Point your tools at http://127.0.0.1:45750/v1\n"; !strings.Contains(ready.buf.String(), want) {
+		t.Errorf("no %q for a port that the system chose:\n%s", want, ready.buf.String())
+	}
 	if !strings.Contains(logBuf.String(), "savings: served") {
 		t.Fatalf("proxy Close() did not run on listener failure:\n%s", logBuf.String())
 	}

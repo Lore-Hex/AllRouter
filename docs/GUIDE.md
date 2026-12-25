@@ -60,7 +60,7 @@ Local comes first whenever there is a local server. These change that for one re
 | `"model": "local/<name>"` or `"provider": {"only": ["local"]}` | Local, never the cloud |
 | `"provider": {"order": ["local"]}` | Local first, cloud if needed |
 | any other provider in `provider.only` or `provider.order` | Cloud |
-| `/v1/messages` with a Claude model that has no alias | Cloud |
+| `/v1/messages` with a Claude name that has no alias | Cloud, even if your server has a model with that name; ask for `local/<name>` or set an alias |
 
 A request can only move to the cloud if the cloud knows its model. A plain local name such as `llama3.2` has no cloud counterpart, so give it one of these:
 

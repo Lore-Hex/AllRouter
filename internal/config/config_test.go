@@ -687,15 +687,17 @@ func TestCloudKeyFingerprint(t *testing.T) {
 }
 
 func TestStateFileRefusesReservedLauncherNames(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
 	for _, bad := range []struct {
 		name, path, want string
 	}{
 		{"claude.log bare", "allrouter-claude.log", "allrouter-claude.log"},
-		{"claude.log nested", "/tmp/allrouter/allrouter-claude.log", "allrouter-claude.log"},
+		{"claude.log nested", filepath.Join(dir, "allrouter", "allrouter-claude.log"), "allrouter-claude.log"},
 		{"codex.log relative", "./allrouter-codex.log", "allrouter-codex.log"},
-		{"last-models.json", "/var/lib/allrouter/allrouter-last-models.json", "allrouter-last-models.json"},
-		{"uppercase case-insensitive", "/tmp/ALLROUTER-CLAUDE.LOG", "allrouter-claude.log"},
-		{"mixed case last-models", "/tmp/AllRouter-Last-Models.JSON", "allrouter-last-models.json"},
+		{"last-models.json", filepath.Join(dir, "allrouter-last-models.json"), "allrouter-last-models.json"},
+		{"uppercase case-insensitive", filepath.Join(dir, "ALLROUTER-CLAUDE.LOG"), "allrouter-claude.log"},
+		{"mixed case last-models", filepath.Join(dir, "AllRouter-Last-Models.JSON"), "allrouter-last-models.json"},
 	} {
 		t.Run("flag/"+bad.name, func(t *testing.T) {
 			_, err := Parse([]string{"-state-file", bad.path}, envLookup(nil), &bytes.Buffer{})
@@ -717,15 +719,22 @@ func TestStateFileRefusesReservedLauncherNames(t *testing.T) {
 		})
 	}
 
+	checkAllowed := func(names ...string) {
+		t.Helper()
+		for _, name := range append(names, "state.json", "claude.log", "codex.log", "last-models.json") {
+			if _, err := Parse([]string{"-state-file", filepath.Join(dir, name)}, envLookup(nil), &bytes.Buffer{}); err != nil {
+				t.Errorf("Parse(-state-file %q) unexpected error = %v", name, err)
+			}
+		}
+		if _, err := Parse([]string{"-state-file", ""}, envLookup(nil), &bytes.Buffer{}); err != nil {
+			t.Errorf("Parse(-state-file \"\") unexpected error = %v", err)
+		}
+	}
+	checkAllowed("allrouter-claude.log/state.json", "burstyrouter-claude.log")
 	brand.Use(brand.BurstyRouter)
 	t.Cleanup(func() { brand.Use(brand.AllRouter) })
+	checkAllowed("burstyrouter-claude.log/state.json", "allrouter-claude.log")
 	if _, err := Parse(nil, envLookup(map[string]string{"BURSTY_STATE_FILE": "/tmp/burstyrouter-codex.log"}), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "burstyrouter-codex.log") {
 		t.Fatalf("BURSTY_STATE_FILE=/tmp/burstyrouter-codex.log err = %v, want refusal", err)
-	}
-
-	for _, allowed := range []string{"", "/tmp/state.json", "/tmp/allrouter-claude.log/state.json", "/tmp/claude.log"} {
-		if _, err := Parse([]string{"-state-file", allowed}, envLookup(nil), &bytes.Buffer{}); err != nil {
-			t.Errorf("Parse(-state-file %q) unexpected error = %v", allowed, err)
-		}
 	}
 }

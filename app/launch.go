@@ -166,6 +166,13 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 	if err != nil {
 		return err
 	}
+	// The user picked a model on their own server; without an alias, its Claude
+	// name alone would send the prompts to the cloud.
+	if tool.name == "claude" && choice.Model.Name != "" && proxy.IsCloudClaudeModel(choice.ToolModel) {
+		if _, aliased, _ := policy.ResolveModel(choice.ToolModel, policy.Options{Aliases: cfg.Aliases}); !aliased {
+			choice.ToolModel = "local/" + choice.ToolModel
+		}
+	}
 
 	// Ollama's effective default window depends on the host and OLLAMA_CONTEXT_LENGTH;
 	// loading the chosen model once lets /api/ps report the real value.
@@ -800,11 +807,10 @@ func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing b
 	}
 
 	var notes []string
-	// A running proxy may have its own aliases or -burst-fallback-model, and
-	// plain Claude names go to the cloud without one.
+	// A running proxy may have its own aliases or -burst-fallback-model.
 	if !reusing {
 		opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
-		if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud && !strings.HasPrefix(strings.ToLower(choice.ToolModel), "claude-") {
+		if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !hasLocalPrefix(choice.ToolModel) && !canCloud {
 			notes = append(notes, fmt.Sprintf("note: to let long or failed requests for %s use the cloud, pass -burst-fallback-model", choice.ToolModel))
 		}
 	}
