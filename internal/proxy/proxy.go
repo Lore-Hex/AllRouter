@@ -353,7 +353,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			logf("anthropic: unsupported message roles=%q", roles)
 		}
 		t := messagesTranslation
-		t.request = func([]byte) ([]byte, error) {
+		t.request = func([]byte) ([]byte, reply, error) {
 			return messagesTranslation.request(translateBody)
 		}
 		s.serveLocal(w, r, decision, nativeBody, localEndpoint{
