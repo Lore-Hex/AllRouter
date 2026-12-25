@@ -2928,7 +2928,11 @@ func TestLocalModelWithAClaudeNameStaysLocal(t *testing.T) {
 				}
 			}
 		}
-		if hint := strings.Contains(h.stderr.String(), "-burst-fallback-model"); got != tc.want || hint != tc.hint {
+		hint := strings.Contains(h.stderr.String(), "-burst-fallback-model")
+		if hint && !strings.Contains(h.stderr.String(), "requests for "+got+" use the cloud, pass -burst-fallback-model") {
+			t.Errorf("%q: the hint is not about %q:\n%s", tc.args, got, h.stderr.String())
+		}
+		if got != tc.want || hint != tc.hint {
 			t.Errorf("%q: model = %q, hint = %v, want %q, %v:\n%s", tc.args, got, hint, tc.want, tc.hint, h.stderr.String())
 		}
 	}
