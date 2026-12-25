@@ -218,7 +218,12 @@ AllRouter has no analytics. You can choose to send TrustedRouter reliability dat
 | `GET /v1/models` | Local and cloud models |
 | `GET /ui`, `/stats`, `/metrics`, `/healthz` | About AllRouter itself |
 
-For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that same API. If the server doesn't have it, or refuses the request, AllRouter translates to chat completions and back. Tools that only a cloud service can run, such as hosted web search, are left out of local requests.
+For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that same API. If the server doesn't have it, or refuses the request, AllRouter translates to chat completions and back. It also translates when it knows that the server would ignore a part of the request, such as a wanted JSON format.
+
+A local model can't do everything the cloud does, and AllRouter says so instead of pretending:
+
+- Tools that run on the maker's own servers, such as hosted web search, are left out of local requests. When a request is only about such a tool, as with Claude Code's web search, it gets a clear error, so the model can't invent results.
+- Text documents are passed on as text. In place of a PDF the model reads a note that it has to extract the text with a tool.
 
 ## All settings
 
