@@ -27,10 +27,15 @@ type chatChoiceRaw struct {
 
 type chatMessageRaw struct {
 	Content          json.RawMessage   `json:"content"`
+	Refusal          json.RawMessage   `json:"refusal"`
 	ReasoningContent json.RawMessage   `json:"reasoning_content"`
 	Reasoning        json.RawMessage   `json:"reasoning"`
 	Thinking         json.RawMessage   `json:"thinking"`
 	ToolCalls        []chatToolCallRaw `json:"tool_calls"`
+}
+
+func (m chatMessageRaw) text() string {
+	return extractContentText(m.Content) + extractContentText(m.Refusal)
 }
 
 func (m chatMessageRaw) reasoningText() string {
@@ -159,7 +164,7 @@ func TranslateResponse(chat []byte, visibleModel string, state *State) ([]byte, 
 	if reasoning != "" {
 		output = append(output, reasoningOutputItem("rs_"+suffix, "completed", reasoning))
 	}
-	text := extractContentText(choice.Message.Content)
+	text := choice.Message.text()
 	if text != "" || (reasoning == "" && len(choice.Message.ToolCalls) == 0) {
 		output = append(output, messageOutputItem("msg_"+suffix, "completed", text))
 	}
@@ -272,13 +277,17 @@ func extractContentText(raw json.RawMessage) string {
 	if s, ok := rawJSONString(raw); ok {
 		return s
 	}
-	var parts []struct{ Text string }
+	var parts []struct {
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
+	}
 	if json.Unmarshal(bytes.TrimSpace(raw), &parts) != nil {
 		return ""
 	}
 	var b strings.Builder
 	for _, p := range parts {
 		b.WriteString(p.Text)
+		b.WriteString(p.Refusal)
 	}
 	return b.String()
 }

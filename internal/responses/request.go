@@ -102,7 +102,7 @@ func TranslateRequest(raw []byte) ([]byte, *State, error) {
 			req[k] = v
 		}
 	}
-	for _, k := range []string{"temperature", "top_p", "seed", "stop", "top_logprobs"} {
+	for _, k := range []string{"temperature", "top_p", "seed", "stop"} {
 		setOpt(k, body[k])
 	}
 	if responseFormat != nil {
@@ -112,11 +112,6 @@ func TranslateRequest(raw []byte) ([]byte, *State, error) {
 	setOpt("user", stringVal(body["user"]))
 	rm, _ := body["reasoning"].(map[string]any)
 	setOpt("reasoning_effort", trimStr(rm["effort"]))
-	if n, ok := body["top_logprobs"].(json.Number); ok {
-		if f, err := n.Float64(); err == nil && f > 0 {
-			req["logprobs"] = true
-		}
-	}
 	if stream, _ := body["stream"].(bool); stream {
 		req["stream"] = true
 		req["stream_options"] = map[string]bool{"include_usage": true}
@@ -186,9 +181,6 @@ func buildState(body map[string]any, reg *toolRegistry, rawTools []any) *State {
 	}
 	if user := stringVal(body["user"]); user != "" {
 		base["user"] = user
-	}
-	if topLP := body["top_logprobs"]; topLP != nil {
-		base["top_logprobs"] = topLP
 	}
 	return &State{tools: reg, base: base}
 }

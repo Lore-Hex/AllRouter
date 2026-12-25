@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Lore-Hex/AllRouter/internal/sse"
 )
 
 func TestTranslateRequestGolden(t *testing.T) {
@@ -1559,4 +1561,177 @@ func TestTranslateStreamHoldsTextAndThinkingDuringOpenToolCall(t *testing.T) {
 			t.Fatalf("expected error event and no message_stop:\n%s", out.String())
 		}
 	})
+}
+
+func TestTranslateStreamToolNameInPieces(t *testing.T) {
+	t.Run("active and held calls join name pieces and ignore full repetition", func(t *testing.T) {
+		input := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"get_","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"set_","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{\"city\":\"NYC\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"temp","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"set_temp","arguments":"{\"c\":20}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		var out bytes.Buffer
+		if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+			t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		var names []string
+		for _, ev := range events {
+			if ev.name == "content_block_start" {
+				names = append(names, ev.data["content_block"].(map[string]any)["name"].(string))
+			}
+		}
+		if !slices.Equal(names, []string{"get_weather", "set_temp"}) {
+			t.Fatalf("tool names = %v, want [get_weather set_temp]", names)
+		}
+		partials := partialJSONByIndex(t, events)
+		if partials[0] != `{"city":"NYC"}` || partials[1] != `{"c":20}` {
+			t.Fatalf("partials = %#v", partials)
+		}
+	})
+
+	t.Run("no-argument calls announce full name on call end and stream end", func(t *testing.T) {
+		input := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"get_","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"time","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"ping_","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"now","arguments":""}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		var out bytes.Buffer
+		if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+			t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		var ids, names []string
+		for _, ev := range events {
+			if ev.name == "content_block_start" {
+				blk := ev.data["content_block"].(map[string]any)
+				ids = append(ids, blk["id"].(string))
+				names = append(names, blk["name"].(string))
+			}
+		}
+		if !slices.Equal(ids, []string{"c1", "c2"}) || !slices.Equal(names, []string{"get_time", "ping_now"}) {
+			t.Fatalf("ids=%v names=%v", ids, names)
+		}
+	})
+}
+
+func TestRefusalForwardedAsOrdinaryText(t *testing.T) {
+	t.Run("non-streaming message refusal", func(t *testing.T) {
+		raw := []byte(`{"model":"m","choices":[{"message":{"role":"assistant","content":null,"refusal":"I cannot assist with that."},"finish_reason":"stop"}]}`)
+		got, _, err := TranslateResponse(raw, "claude")
+		if err != nil {
+			t.Fatalf("TranslateResponse() error = %v", err)
+		}
+		var out struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(got, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(out.Content) != 1 || out.Content[0].Type != "text" || out.Content[0].Text != "I cannot assist with that." {
+			t.Fatalf("content = %+v", out.Content)
+		}
+	})
+
+	t.Run("streaming delta refusal emits ordinary text deltas", func(t *testing.T) {
+		input := strings.Join([]string{
+			`data: {"choices":[{"delta":{"role":"assistant","content":null,"refusal":"I cannot "}}]}`,
+			`data: {"choices":[{"delta":{"refusal":"help with that."},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		var out bytes.Buffer
+		if _, err := TranslateStream(strings.NewReader(input), &out, "claude"); err != nil {
+			t.Fatalf("TranslateStream() error = %v\n%s", err, out.String())
+		}
+		events := parseSSEEvents(t, out.String())
+		assertStrictSequentialBlocks(t, events)
+		for _, ev := range events {
+			if strings.Contains(ev.name, "refusal") {
+				t.Fatalf("unexpected refusal event: %q", ev.name)
+			}
+		}
+		if got := textByIndex(t, events)[0]; got != "I cannot help with that." {
+			t.Fatalf("text = %q, want %q", got, "I cannot help with that.")
+		}
+	})
+}
+
+func TestTranslateStreamOversizedEventFailsInsteadOfSkipping(t *testing.T) {
+	stream := "" +
+		`data: {"choices":[{"delta":{"content":"before"}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxStreamLineBytes+16) + `"}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":"after"},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	var out bytes.Buffer
+	_, err := TranslateStream(strings.NewReader(stream), &out, "claude")
+	if !errors.Is(err, sse.ErrEventTooLarge) {
+		t.Fatalf("TranslateStream err = %v, want sse.ErrEventTooLarge", err)
+	}
+	events := parseSSEEvents(t, out.String())
+	assertStrictSequentialBlocks(t, events)
+	if hasEvent(events, "message_stop") {
+		t.Fatalf("oversized event stream must not emit message_stop:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), `"after"`) {
+		t.Fatalf("events after oversized frame leaked into output:\n%s", out.String())
+	}
+	last := events[len(events)-1]
+	errObj, _ := last.data["error"].(map[string]any)
+	msg, _ := errObj["message"].(string)
+	if last.name != "error" || !strings.Contains(msg, "the local server sent an event larger than") {
+		t.Fatalf("last event = %+v", last)
+	}
+}
+
+func TestTranslateRequestToolStrict(t *testing.T) {
+	raw := []byte(`{
+		"model":"qwen3","max_tokens":64,
+		"tools":[
+			{"name":"strict_on","input_schema":{"type":"object"},"strict":true},
+			{"name":"strict_off","input_schema":{"type":"object"},"strict":false},
+			{"name":"strict_absent","input_schema":{"type":"object"}}
+		],
+		"messages":[{"role":"user","content":"hi"}]
+	}`)
+	got, err := prepareAndTranslate(raw)
+	if err != nil {
+		t.Fatalf("prepareAndTranslate() error = %v", err)
+	}
+	var payload struct {
+		Tools []struct {
+			Function map[string]any `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(got, &payload); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(payload.Tools) != 3 {
+		t.Fatalf("tools = %#v", payload.Tools)
+	}
+	if payload.Tools[0].Function["strict"] != true {
+		t.Fatalf("strict_on = %#v, want strict:true", payload.Tools[0].Function)
+	}
+	for _, i := range []int{1, 2} {
+		if _, ok := payload.Tools[i].Function["strict"]; ok {
+			t.Fatalf("tools[%d] = %#v, want strict omitted", i, payload.Tools[i].Function)
+		}
+	}
 }

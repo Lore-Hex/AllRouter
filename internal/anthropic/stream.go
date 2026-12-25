@@ -14,6 +14,7 @@ import (
 const (
 	maxStreamLineBytes = 1 << 20
 	maxHeldToolCalls   = 256
+	maxToolNameBytes   = 64 << 10
 )
 
 var (
@@ -152,7 +153,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 	}
 
 	var streamErr error
-	dec := sse.Decoder{MaxBytes: maxStreamLineBytes}
+	dec := sse.Decoder{MaxBytes: maxStreamLineBytes, FailOnOversized: true}
 	if err := dec.Read(r, func(data []byte) bool {
 		payload := bytes.TrimSpace(data)
 		if len(payload) == 0 {
@@ -178,7 +179,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		choice := chunk.Choices[0]
 		for _, part := range [2][2]string{
 			{"thinking", choice.Delta.reasoningText()},
-			{"text", responseContentText(choice.Delta.Content)},
+			{"text", choice.Delta.text()},
 		} {
 			if part[1] == "" {
 				continue
@@ -215,6 +216,10 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		}
 		return true
 	}); err != nil {
+		if errors.Is(err, sse.ErrEventTooLarge) {
+			msg := "the local server sent an event larger than 1 MiB"
+			return fail(msg, fmt.Errorf("%s: %w", msg, err))
+		}
 		return fail(fmt.Sprintf("read OpenAI stream: %v", err), err)
 	}
 	if streamErr != nil {
@@ -425,8 +430,12 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 		if call.id == "" {
 			call.id = deltaID
 		}
-		if call.name == "" {
-			call.name = deltaName
+		// Keep the name open until arguments arrive; skip chunks that repeat the full name so far.
+		if !call.started && call.args.Len() == 0 && deltaName != "" && deltaName != call.name {
+			if len(call.name)+len(deltaName) > maxToolNameBytes {
+				return errToolArgsLimit
+			}
+			call.name += deltaName
 		}
 	}
 
@@ -458,16 +467,13 @@ func (s *streamTranslator) startTool(call *streamToolCall) error {
 }
 
 func (s *streamTranslator) emitActiveTool(call *streamToolCall, args string) error {
+	if args == "" {
+		return nil
+	}
 	if !call.started {
-		if call.name == "" && args == "" {
-			return nil
-		}
 		if err := s.startTool(call); err != nil {
 			return err
 		}
-	}
-	if args == "" {
-		return nil
 	}
 	if call.argsBytes+len(args) > maxToolArgsBytes {
 		return errToolArgsLimit
