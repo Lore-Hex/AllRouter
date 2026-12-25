@@ -655,7 +655,7 @@ func TestDetectedLocalNeverSendsPromptsToAProxy(t *testing.T) {
 
 			// The model server stops, and a proxy starts at the same address.
 			isProxy.Store(true)
-			server.CloseClientConnections()
+			detected.client.CloseIdleConnections()
 			if err := send(detected); err == nil || !strings.Contains(err.Error(), "is now a proxy") || prompts.Load() != 1 {
 				t.Fatalf("proxy: err=%v prompts=%d", err, prompts.Load())
 			}
@@ -671,5 +671,36 @@ func TestDetectedLocalNeverSendsPromptsToAProxy(t *testing.T) {
 				t.Fatalf("model server again: err=%v prompts=%d", err, prompts.Load())
 			}
 		})
+	}
+}
+
+// Another program can listen at the address while old connections still lead to
+// the one from before.
+func TestDetectedLocalChecksOverANewConnection(t *testing.T) {
+	t.Parallel()
+
+	checks := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			checks <- r.RemoteAddr
+			return // without a body, so that the connection is ready for the next request
+		}
+		w.Header().Set("Connection", "close") // the next prompt needs a new connection
+	}))
+	defer server.Close()
+	local, err := NewDetectedLocal(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		resp, err := local.Chat(context.Background(), []byte(`{}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	if first, second := <-checks, <-checks; first == second {
+		t.Fatalf("both checks used the connection from %s", first)
 	}
 }

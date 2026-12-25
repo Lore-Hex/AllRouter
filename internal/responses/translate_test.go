@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1564,5 +1566,27 @@ func TestTranslateStreamOversizedEventFailsInsteadOfSkipping(t *testing.T) {
 	if last.Event != "response.failed" || resp["status"] != "failed" ||
 		!strings.Contains(stringVal(errObj["message"]), "the local server sent an event larger than") {
 		t.Fatalf("last = %q resp = %#v", last.Event, resp)
+	}
+}
+
+func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
+	t.Parallel()
+
+	events := runStream(t, []string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"first","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"arguments":"{\"x\":1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"second","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"third","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c3","function":{"name":"fourth","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "m", nil)
+	var got []string
+	for _, item := range finalStreamOutput(t, events) {
+		call := item.(map[string]any)
+		got = append(got, fmt.Sprint(call["name"], call["arguments"]))
+	}
+	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}"}; !slices.Equal(got, want) {
+		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }

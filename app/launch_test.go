@@ -2856,9 +2856,9 @@ func TestSmallestServerSetsTheContextWindow(t *testing.T) {
 }
 
 func TestRestoreLocalCredentialsKeepsUsersOfOneAddressApart(t *testing.T) {
-	configured := []string{"http://alice:pw1@127.0.0.1:8000", "http://bob:pw2@127.0.0.1:8000", "127.0.0.1:9000"}
+	configured := []string{"http://alice:pw1@127.0.0.1:8000", "http://alice:pw1@127.0.0.1:8000/v1", "http://bob:pw2@127.0.0.1:8000", "127.0.0.1:9000"}
 	probed := []string{"http://127.0.0.1:8000/v1", "http://127.0.0.1:8000/v1", "http://127.0.0.1:7000/v1"}
-	want := []string{configured[0], configured[1], probed[2]}
+	want := []string{configured[0], configured[2], probed[2]}
 	if got := restoreLocalCredentials(probed, configured); !slices.Equal(got, want) {
 		t.Fatalf("restoreLocalCredentials() = %q, want %q", got, want)
 	}
@@ -2881,5 +2881,53 @@ func TestPlainClaudeNameGetsNoFallbackHint(t *testing.T) {
 	}
 	if strings.Contains(h.stderr.String(), "burst-fallback-model") {
 		t.Fatalf("the model already goes to the cloud:\n%s", h.stderr.String())
+	}
+}
+
+func TestAliasTargetSetsTheContextWindow(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1/models" {
+			return fakeJSONResp(r, 404, `{}`, nil), nil
+		}
+		return fakeJSONResp(r, 200, `{"data":[{"id":"q:latest","owned_by":"vllm","max_model_len":65536},{"id":"small","owned_by":"vllm","max_model_len":4096}]}`, nil), nil
+	})
+	h := newTestHarness(t, nil, rt)
+	if err := runWithDeps([]string{"codex", "-model", "q", "-alias", "q=small", "-local-url", "127.0.0.1:8000"}, "v1", h.deps); err != nil {
+		t.Fatalf("runWithDeps() error = %v", err)
+	}
+	if !slices.Contains(h.invoked.Args, "model_context_window=4096") {
+		t.Fatalf("args = %q, want the window of the model that answers", h.invoked.Args)
+	}
+}
+
+func TestLoadedOllamaModelKeepsTheSmallestContextWindow(t *testing.T) {
+	loaded := false
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host + r.URL.Path {
+		case "127.0.0.1:11434/v1/models", "127.0.0.1:1234/v1/models":
+			return fakeJSONResp(r, 200, `{"data":[{"id":"q"}]}`, nil), nil
+		case "127.0.0.1:11434/api/tags":
+			return fakeJSONResp(r, 200, `{"models":[{"name":"q:latest"}]}`, nil), nil
+		case "127.0.0.1:11434/api/show":
+			return fakeJSONResp(r, 200, `{"capabilities":["completion","tools"],"model_info":{"qwen3.context_length":131072}}`, nil), nil
+		case "127.0.0.1:11434/api/generate":
+			loaded = true
+			return fakeJSONResp(r, 200, `{}`, nil), nil
+		case "127.0.0.1:11434/api/ps":
+			if loaded {
+				return fakeJSONResp(r, 200, `{"models":[{"name":"q:latest","context_length":65536}]}`, nil), nil
+			}
+			return fakeJSONResp(r, 200, `{"models":[]}`, nil), nil
+		case "127.0.0.1:1234/api/v0/models":
+			return fakeJSONResp(r, 200, `{"data":[{"id":"q","type":"llm","max_context_length":4096}]}`, nil), nil
+		}
+		return fakeJSONResp(r, 404, `{}`, nil), nil
+	})
+	h := newTestHarness(t, nil, rt)
+	if err := runWithDeps([]string{"codex", "-model", "q", "-local-url", "127.0.0.1:11434,127.0.0.1:1234"}, "v1", h.deps); err != nil {
+		t.Fatalf("runWithDeps() error = %v", err)
+	}
+	if !loaded || !slices.Contains(h.invoked.Args, "model_context_window=4096") {
+		t.Fatalf("loaded=%v args=%q, want LM Studio's 4096", loaded, h.invoked.Args)
 	}
 }

@@ -90,6 +90,9 @@ func TestDisplayURLStripsUserAndPassword(t *testing.T) {
 	t.Parallel()
 	cases := map[string]string{
 		"http://me:secret@host/v1":     "http://host/v1",
+		"http://me:secret/x@host":      "http://host",
+		"http://me:secret?x@host:bad":  "http://host:bad",
+		"me:secret#x@host":             "host",
 		"http://me@host:11434/v1":      "http://host:11434/v1",
 		"https://:secret@host/v1":      "https://host/v1",
 		"http://host:11434/v1":         "http://host:11434/v1",

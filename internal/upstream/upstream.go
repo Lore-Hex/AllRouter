@@ -47,8 +47,10 @@ func NewDetectedLocal(rawBaseURL string) (*Local, error) {
 		return nil, err
 	}
 	transport := local.client.Transport.(*http.Transport)
+	checkTransport := transport.Clone()
+	checkTransport.DisableKeepAlives = true // an old connection could lead to the program from before
 	check := &Local{baseURL: local.baseURL, client: &http.Client{
-		Transport:     transport.Clone(),
+		Transport:     checkTransport,
 		CheckRedirect: local.client.CheckRedirect,
 		Timeout:       detectedCheckTimeout,
 	}}

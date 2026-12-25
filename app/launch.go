@@ -168,7 +168,7 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 	// loading the chosen model once lets /api/ps report the real value.
 	if !choice.CloudOnly && choice.Model.Name != "" && isOllamaFlavor(choice.ServerKind) && choice.Model.ContextWindow == 0 {
 		if ctxLen, loadErr := localinfo.LoadOllamaContext(ctx, choice.ServerURL, choice.Model.Name, deps.httpClient); loadErr == nil && ctxLen > 0 {
-			choice.Model.ContextWindow = ctxLen
+			choice.Model.ContextWindow = smallestKnownContext(ctxLen, choice.Model.MaxContextWindow)
 		}
 	}
 
@@ -247,7 +247,13 @@ func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) e
 func restoreLocalCredentials(probed, configured []string) []string {
 	// One address can be listed twice with different users, in the same order on both sides.
 	byDisplay := make(map[string][]string, len(configured))
+	seen := make(map[string]bool, len(configured))
 	for _, raw := range configured {
+		full, err := autodetect.NormalizeBase(raw)
+		if err != nil || seen[full] {
+			continue // the proxy lists it once, too
+		}
+		seen[full] = true
 		display := normalizedDisplayURL(raw)
 		byDisplay[display] = append(byDisplay[display], raw)
 	}
@@ -390,13 +396,12 @@ func closestModelName(want string, models []discoveredModel) string {
 }
 
 func choiceForExplicitName(name string, aliases map[string]string, discovered []discoveredModel) modelChoice {
-	idx := findModelIndex(name, discovered)
-	if idx < 0 {
-		if target, aliased, _ := policy.ResolveModel(name, policy.Options{Aliases: aliases}); aliased {
-			idx = findModelIndex(stripLocalPrefix(target), discovered)
-		}
+	// The proxy replaces an alias before it looks for the model, so do the same.
+	served := name
+	if target, aliased, _ := policy.ResolveModel(name, policy.Options{Aliases: aliases}); aliased {
+		served = stripLocalPrefix(target)
 	}
-	if idx >= 0 {
+	if idx := findModelIndex(served, discovered); idx >= 0 {
 		return modelChoice{ToolModel: name, discoveredModel: discovered[idx]}
 	}
 	return modelChoice{ToolModel: name}

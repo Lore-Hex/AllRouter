@@ -290,8 +290,8 @@ func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, err
 	if td.Index != nil {
 		if tc, ok := s.toolByIndex[*td.Index]; ok {
 			// Some servers (older Ollama among them) send every parallel call with index 0.
-			differentID := td.ID != "" && td.ID != tc.upstreamID && (tc.upstreamID != "" || tc.added)
-			newAfterComplete := td.ID == "" && td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
+			differentID := td.ID != "" && tc.upstreamID != "" && td.ID != tc.upstreamID
+			newAfterComplete := (td.ID == "" || tc.upstreamID == "") && td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
 			if !differentID && !newAfterComplete {
 				return tc, nil
 			}
@@ -332,8 +332,8 @@ func (s *streamWriter) writeToolDelta(td chatToolCallRaw) error {
 		s.totalToolArgBytes += len(argChunk)
 		tc.rawArgs.WriteString(argChunk)
 	}
+	tc.upstreamID = firstNonEmpty(tc.upstreamID, td.ID)
 	if !tc.added {
-		tc.upstreamID = firstNonEmpty(tc.upstreamID, td.ID)
 		tc.rawName = td.Function.Name // servers send a name in one piece
 		if tc.rawName != "" {
 			s.openToolCall(tc)

@@ -50,7 +50,7 @@ Useful flags for all of them:
 ```bash
 allrouter -alias "anthropic/claude-*=<local model>"   # cloud names served locally, cloud as overflow
 allrouter -max-cloud-spend 5                          # dollars per day
-allrouter -local-slow-after 20s                       # move on when the first token is late
+allrouter -local-slow-after 20s                       # move to the cloud when the answer is late to start
 allrouter -cloud=off                                  # never leave this machine
 ```
 

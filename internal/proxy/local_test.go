@@ -2452,10 +2452,6 @@ func TestOneRequestAsksCloudAtMostOnce(t *testing.T) {
 	})
 }
 
-type funcReader func([]byte) (int, error)
-
-func (f funcReader) Read(p []byte) (int, error) { return f(p) }
-
 func TestStallingLocalErrorBodyBoundedFromHeadersThroughWrite(t *testing.T) {
 	t.Parallel()
 
@@ -2825,4 +2821,122 @@ func TestFoundServerThatBecameAProxyGetsNoPrompt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLocalAnswerIsNotLostWhileTheCloudModelListLoads(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			time.Sleep(21 * time.Second)
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": {jsonType}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Invalid temperature, please use [0,2]"}}`)),
+				Request:    r,
+			}, nil
+		})
+		cloud := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != modelsPath {
+				t.Error("the request moved to the cloud")
+			}
+			select {
+			case <-time.After(5 * time.Second):
+			case <-r.Context().Done():
+			}
+			return nil, errors.New("too late")
+		})
+		p := newSlowLocalProxy(t, local, cloud)
+
+		start := time.Now()
+		resp, body := postChat(t, p, `{"model":"openai/gpt-4o","stream":true,"temperature":9,"messages":[]}`, "")
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "Invalid temperature") {
+			t.Fatalf("status=%d route=%s body=%s", resp.StatusCode, route(resp), body)
+		}
+		if took := time.Since(start); took != 21*time.Second {
+			t.Fatalf("the answer took %s, want the local server's 21s", took)
+		}
+		if got := p.pool.backends[0].inFlight; got != 0 {
+			t.Fatalf("in flight = %d, want 0", got)
+		}
+	})
+}
+
+func TestSlowRequestThatMayNotMoveKeepsItsServer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var asked atomic.Int64
+		local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			asked.Add(1)
+			time.Sleep(30 * time.Second)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"from-local\"}}]}\n\ndata: [DONE]\n\n")),
+				Request:    r,
+			}, nil
+		})
+		cloud := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != modelsPath {
+				t.Error("the request moved to the cloud")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {jsonType}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"vendor/another"}]}`)),
+				Request:    r,
+			}, nil
+		})
+		p := newSlowLocalProxy(t, local, cloud)
+
+		resp, body := postChat(t, p, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+		if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || !strings.Contains(string(body), "from-local") || asked.Load() != 1 {
+			t.Fatalf("status=%d route=%s asked=%d body=%s", resp.StatusCode, route(resp), asked.Load(), body)
+		}
+	})
+}
+
+func TestRequestThatCouldNotMoveWaitsForItsServerAgain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var p *Server
+		var asked atomic.Int64
+		secondStarted, secondDone := make(chan struct{}), make(chan struct{})
+		local := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			switch {
+			case strings.Contains(string(body), `"second"`):
+				close(secondStarted)
+				time.Sleep(time.Minute)
+			case asked.Add(1) == 1:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {jsonType}},
+				Body:       io.NopCloser(strings.NewReader(okChat)),
+				Request:    r,
+			}, nil
+		})
+		cloud := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != modelsPath {
+				go func() {
+					defer close(secondDone)
+					if resp, body := postChat(t, p, `{"model":"local/q","messages":[{"role":"user","content":"second"}]}`, ""); resp.StatusCode != http.StatusOK {
+						t.Errorf("second: status=%d body=%s", resp.StatusCode, body)
+					}
+				}()
+				<-secondStarted
+			}
+			return nil, errors.New("connection reset by peer")
+		})
+		p = newSlowLocalProxy(t, local, cloud)
+		p.cfg.LocalQueueWait = 50 * time.Millisecond
+
+		resp, body := postChat(t, p, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+		<-secondDone
+		if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || asked.Load() != 2 {
+			t.Fatalf("status=%d route=%s asked=%d body=%s", resp.StatusCode, route(resp), asked.Load(), body)
+		}
+	})
 }

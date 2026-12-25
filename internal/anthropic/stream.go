@@ -87,7 +87,7 @@ func (t *jsonTracker) feed(s string) {
 }
 
 type streamToolCall struct {
-	id        string
+	id        string // what the server calls it; it may come late or never
 	name      string
 	args      strings.Builder // populated only while held
 	argsBytes int
@@ -449,13 +449,14 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 }
 
 func (s *streamTranslator) startTool(call *streamToolCall) error {
-	if call.id == "" {
-		call.id = makeToolCallID()
+	id := call.id
+	if id == "" {
+		id = makeToolCallID()
 	}
 	call.started = true
 	return s.openBlock("tool_use", toolUseBlock{
 		Type:  "tool_use",
-		ID:    call.id,
+		ID:    id,
 		Name:  call.name,
 		Input: map[string]any{},
 	})

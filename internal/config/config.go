@@ -596,19 +596,18 @@ func DisplayURL(raw string) string {
 	return stripRawUserInfo(trimmed)
 }
 
+// stripRawUserInfo handles an address that can't be parsed, where a password may
+// hold any character: everything up to the last @ goes.
 func stripRawUserInfo(raw string) string {
-	start := 0
-	if i := strings.Index(raw, "://"); i >= 0 {
-		start = i + 3
+	at := strings.LastIndexByte(raw, '@')
+	if at < 0 {
+		return raw
 	}
-	end := len(raw)
-	if i := strings.IndexAny(raw[start:], "/?#"); i >= 0 {
-		end = start + i
+	scheme, _, ok := strings.Cut(raw[:at], "://")
+	if !ok {
+		return raw[at+1:]
 	}
-	if at := strings.LastIndexByte(raw[start:end], '@'); at >= 0 {
-		return raw[:start] + raw[start+at+1:]
-	}
-	return raw
+	return scheme + "://" + raw[at+1:]
 }
 
 func applyPreset(cfg *Config) {

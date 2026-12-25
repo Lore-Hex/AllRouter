@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -113,6 +114,7 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 	var (
 		failure    *localFailure
 		relisted   bool
+		returned   bool
 		cloudTried bool
 		tried      = make(map[*localBackend]bool, len(pool.backends))
 		deadline   time.Time
@@ -123,7 +125,9 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 	for {
 		mayskip := !cloudTried && s.cfg.BurstOnError && s.canBurst(decision)
 		var wait time.Duration
-		if !deadline.IsZero() {
+		if returned {
+			wait = math.MaxInt64 // it had a server already, and there is nowhere else to go
+		} else if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
 		backend, slot := pool.acquire(r.Context(), decision.LocalModel, wait, tried, !mayskip)
@@ -145,6 +149,7 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, decision pol
 			return
 		}
 		if next == askLocalAgain {
+			returned = true
 			continue
 		}
 		if failurePriority(next) > failurePriority(failure) {
@@ -236,22 +241,17 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 		}
 	}
 	if result.slow {
-		if resolved, ok := s.allowBurst(r.Context(), decision, ep.family, cloudTried); ok {
-			select {
-			case result = <-attempt.done:
-			default:
-				// The request moves: this server stops working on it and gets its slot back.
-				cancel()
-				attempt.closeWhenDone()
-				release()
-				*cloudTried = true
-				if s.tryTrustedRouter(w, r, ep.trPath, resolved.TRBody, resolved.View.Stream, policy.ReasonBurstSlow, ep.family, resolved, true) {
-					return nil
-				}
-				return askLocalAgain
+		var move *policy.Decision
+		if result, move = s.waitOrMove(r.Context(), decision, ep.family, attempt); move != nil {
+			// This server stops working on the request and gets its slot back.
+			cancel()
+			attempt.closeWhenDone()
+			release()
+			*cloudTried = true
+			if s.tryTrustedRouter(w, r, ep.trPath, move.TRBody, move.View.Stream, policy.ReasonBurstSlow, ep.family, *move, true) {
+				return nil
 			}
-		} else {
-			result = attempt.wait()
+			return askLocalAgain
 		}
 	}
 	if r.Context().Err() != nil {
@@ -269,6 +269,36 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, pool *localPoo
 	defer func() { _ = result.resp.Body.Close() }()
 	ep.respond(w, r, result.resp, decision, result.serverUsage)
 	return nil
+}
+
+// waitOrMove returns the cloud request that a slow local request turns into, or
+// the local result if that comes first or the request has to stay. The check may
+// wait for the cloud's model list, so both run at once.
+func (s *Server) waitOrMove(ctx context.Context, decision policy.Decision, endpoint endpointFamily, attempt *localFirstByteAttempt) (localFirstByteResult, *policy.Decision) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	allowed := make(chan *policy.Decision, 1)
+	go func() {
+		if resolved, ok := s.allowBurst(ctx, decision, endpoint, nil); ok {
+			allowed <- &resolved
+		} else {
+			allowed <- nil
+		}
+	}()
+	select {
+	case result := <-attempt.done:
+		return result, nil
+	case move := <-allowed:
+		if move == nil {
+			return attempt.wait(), nil
+		}
+		select {
+		case result := <-attempt.done:
+			return result, nil
+		default:
+			return localFirstByteResult{}, move
+		}
+	}
 }
 
 // finishLocalAttempt evaluates a completed local attempt. It returns nil when

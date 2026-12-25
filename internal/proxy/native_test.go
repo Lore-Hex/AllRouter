@@ -275,7 +275,7 @@ func TestModelNotFound404ChecksRewrittenLocalAndCloudModels(t *testing.T) {
 	t.Run("rewritten cloud fallback model 404 stays 404 instead of 501", func(t *testing.T) {
 		t.Parallel()
 		local := allEndpoints{answerHandler(http.StatusServiceUnavailable, jsonType, `{"error":{"message":"busy"}}`)}
-		for _, message := range []string{"model 'anthropic/claude-sonnet-4' not found", "model: anthropic/claude-sonnet-4"} {
+		for _, message := range []string{"model 'anthropic/claude-sonnet-4' not found", "model: anthropic/claude-sonnet-4", "Not found: anthropic/claude-sonnet-4"} {
 			cloud := answerHandler(http.StatusNotFound, jsonType, `{"type":"error","error":{"type":"not_found_error","message":"`+message+`"}}`)
 			proxy := newProxyWithHandlers(t, config.Config{
 				TRAPIKey:           "tr-key",
@@ -1181,6 +1181,8 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 			for _, message := range []string{
 				"model qwen does not support the Responses API",
 				"The Responses API is not available for model qwen",
+				"For model qwen, the Responses API is not available",
+				"model: qwen does not support the Responses API",
 			} {
 				t.Run(http.StatusText(status)+" "+message, func(t *testing.T) {
 					t.Parallel()
@@ -1232,6 +1234,9 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 			{"vLLM", http.StatusNotFound, "x", `{"object":"error","message":"The model ` + "`x`" + ` does not exist.","type":"NotFoundError","code":404}`},
 			{"LM Studio", http.StatusNotFound, "x", `{"error":{"message":"Model \"x\" not found"}}`},
 			{"no such model", http.StatusBadRequest, "qwen", `{"error":{"message":"No Such Model: qwen"}}`},
+			{"tag added", http.StatusNotFound, "x", `{"error":{"message":"model 'x:latest' not found"}}`},
+			{"name last", http.StatusNotFound, "x", `{"error":{"message":"model not found: x"}}`},
+			{"cannot be found", http.StatusNotFound, "x", `{"error":{"message":"Model x cannot be found."}}`},
 			{"unknown model", http.StatusBadRequest, "qwen", `{"error":{"message":"UNKNOWN MODEL qwen"}}`},
 			{"not loaded", http.StatusBadRequest, "qwen", `{"error":{"message":"model qwen is not loaded"}}`},
 			{"not available", http.StatusUnprocessableEntity, "qwen", `{"error":{"message":"model qwen is not available"}}`},
@@ -1266,22 +1271,29 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 	t.Parallel()
 
 	for data, want := range map[string]sseVerdict{
-		`{"usage":{"prompt_tokens":1}}`:                                                                         sseIgnore,
-		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                          sseIgnore,
-		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                            sseIgnore,
-		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}`:                         sseIgnore,
-		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"status":"in_progress"}}`: sseIgnore,
-		`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}`:             sseIgnore,
-		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`:            sseIgnore,
-		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`:                                                     sseContent,
-		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":"no"}}`:                       sseContent,
-		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"text":"so"}]}}`:           sseContent,
-		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"so"}}`:          sseContent,
-		`{"type":"response.completed","response":{"output":[]}}`:                                                sseContent,
+		`{"usage":{"prompt_tokens":1}}`:                                                                                   sseIgnore,
+		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
+		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                                      sseIgnore,
+		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}`:                                   sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[],"status":"in_progress"}}`:           sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"message","content":[{"type":"output_text","text":""}]}}`:    sseIgnore,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"type":"summary_text","text":""}]}}`: sseIgnore,
+		`{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}`:                       sseIgnore,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`:                      sseIgnore,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`:                                                               sseContent,
+		`{"type":"response.content_part.added","part":{"type":"refusal","refusal":"no"}}`:                                 sseContent,
+		`{"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"text":"so"}]}}`:                     sseContent,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"so"}}`:                    sseContent,
+		`{"type":"response.completed","response":{"output":[]}}`:                                                          sseContent,
 		`{"type":"message_stop"}`: sseContent,
 	} {
-		if got, _, _ := classifySSEEvent([]byte("data: " + data + "\n\n")); got != want {
-			t.Errorf("%s: verdict = %v, want %v", data, got, want)
+		for _, event := range []string{"data: " + data + "\n\n", "event: message\ndata: " + data + "\n\n"} {
+			if strings.Contains(data, `"type"`) && strings.HasPrefix(event, "event:") {
+				continue
+			}
+			if got, _, _ := classifySSEEvent([]byte(event)); got != want {
+				t.Errorf("%s: verdict = %v, want %v", event, got, want)
+			}
 		}
 	}
 }

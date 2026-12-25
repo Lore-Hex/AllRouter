@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -825,21 +827,20 @@ func (s *Server) now() time.Time {
 	return time.Now()
 }
 
-func hasModelNotFoundCode(body []byte) bool {
+// missingAfter matches what follows a model's name (or the word "model") when an
+// error says that the model is missing, as in: model "x" not found; the model x
+// does not exist. "The Responses API is not available for model x" says no such thing.
+var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has|have|could|can)\W+)*(?:not|cannot)\s+(?:been\s+|be\s+)?(?:found|exist|loaded|available)\b`)
+
+func bodyMentionsModelNotFound(body []byte, model string) bool {
 	var payload struct {
 		Error struct {
 			Code any `json:"code"`
+			Type any `json:"type"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &payload) != nil {
-		return false
-	}
-	code, _ := payload.Error.Code.(string)
-	return strings.EqualFold(strings.TrimSpace(code), "model_not_found")
-}
-
-func bodyMentionsModelNotFound(body []byte, model string) bool {
-	if hasModelNotFoundCode(body) {
+	_ = json.Unmarshal(body, &payload)
+	if code, _ := payload.Error.Code.(string); strings.EqualFold(strings.TrimSpace(code), "model_not_found") {
 		return true
 	}
 	text, minLen := string(body), 3
@@ -850,15 +851,19 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 		return false
 	}
 	text = strings.ToLower(text)
-	// Anthropic's form: {"type":"not_found_error","message":"model: <id>"}.
-	if strings.HasPrefix(text, "model: ") || strings.Contains(text, "no such model") || strings.Contains(text, "unknown model") {
+	if payload.Error.Type == "not_found_error" || strings.Contains(text, "no such model") || strings.Contains(text, "unknown model") {
 		return true
 	}
-	// "model x not found" is about the model; "no such API found for model x" is not.
-	for _, phrase := range []string{"not found", "not exist", "not loaded", "not available"} {
-		if subject, _, ok := strings.Cut(text, phrase); ok &&
-			(strings.Contains(subject, "model") || containsModelCandidate(subject, model, minLen)) {
-			return true
+	for _, name := range append(modelCandidates(strings.ToLower(model)), "model") {
+		for rest := text; name != ""; {
+			_, after, ok := strings.Cut(rest, name)
+			if !ok {
+				break
+			}
+			if missingAfter.MatchString(after) {
+				return true
+			}
+			rest = after
 		}
 	}
 	return false
@@ -1818,14 +1823,11 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			Thinking string `json:"thinking"`
 		} `json:"content_block"`
 		Item *struct {
-			Type    string            `json:"type"`
-			Content []json.RawMessage `json:"content"`
-			Summary []json.RawMessage `json:"summary"`
+			Type    string        `json:"type"`
+			Content []ssePartText `json:"content"`
+			Summary []ssePartText `json:"summary"`
 		} `json:"item"`
-		Part *struct {
-			Text    string `json:"text"`
-			Refusal string `json:"refusal"`
-		} `json:"part"`
+		Part *ssePartText `json:"part"`
 	}
 	if json.Unmarshal(data, &payload) != nil {
 		return sseContent, eventType, data
@@ -1844,14 +1846,14 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			return sseIgnore, eventType, data
 		}
 	case "response.output_item.added":
-		if item := payload.Item; item != nil && (item.Type == "message" || item.Type == "reasoning") && len(item.Content) == 0 && len(item.Summary) == 0 {
+		if item := payload.Item; item != nil && (item.Type == "message" || item.Type == "reasoning") && !hasText(item.Content...) && !hasText(item.Summary...) {
 			return sseIgnore, eventType, data
 		}
 	case "response.content_part.added", "response.reasoning_summary_part.added":
-		if payload.Part != nil && payload.Part.Text == "" && payload.Part.Refusal == "" {
+		if payload.Part != nil && !hasText(*payload.Part) {
 			return sseIgnore, eventType, data
 		}
-	case "":
+	case "", "message": // "message" is what an event without a name is called
 		if payload.Choices == nil && len(payload.Usage) > 0 {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
@@ -1860,6 +1862,15 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		return sseIgnore, eventType, data
 	}
 	return sseContent, eventType, data
+}
+
+type ssePartText struct {
+	Text    string `json:"text"`
+	Refusal string `json:"refusal"`
+}
+
+func hasText(parts ...ssePartText) bool {
+	return slices.ContainsFunc(parts, func(p ssePartText) bool { return p.Text != "" || p.Refusal != "" })
 }
 
 func hasStreamErrorValue(raw json.RawMessage) bool {
