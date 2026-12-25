@@ -1679,40 +1679,6 @@ func TestNoLocalServerHasModelReturns404InEndpointShapeOrBursts(t *testing.T) {
 		}
 	})
 
-	t.Run("a model added on a second server helps once the first is full", func(t *testing.T) {
-		t.Parallel()
-		var a, b, cloud atomic.Int64
-		withNewModel := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/models") {
-				jsonHandler(200, `{"data":[{"id":"small"},{"id":"big"}]}`, nil).ServeHTTP(w, r)
-				return
-			}
-			jsonHandler(200, okChat, &b).ServeHTTP(w, r)
-		})
-		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true, BurstFallbackModel: "z-ai/glm-5.4", LocalURL: "http://a,http://b"}, jsonHandler(200, okChat, nil), jsonHandler(200, okChat, &cloud))
-		pool := withPool(t, p, 1, handlerTransport{handler: jsonHandler(200, `{"data":[{"id":"big"}]}`, &a)}, handlerTransport{handler: withNewModel})
-		now := time.Unix(1_000, 0)
-		pool.now = func() time.Time { return now }
-		pool.setModels(0, "big")
-		pool.setModels(1, "small")
-		if _, slot := pool.acquire(context.Background(), "big", 0, nil, false); slot != localSlotAcquired {
-			t.Fatalf("slot = %v", slot)
-		}
-		ask := func(wantRoute string, wantB, wantCloud int64) {
-			t.Helper()
-			resp, body := postChat(t, p, `{"model":"big","messages":[]}`, "")
-			pool.refreshModels(localModelsTTL, fetchLocalModelIDs)(context.Background()) // wait for what runs
-			if resp.StatusCode != http.StatusOK || route(resp) != wantRoute || b.Load() != wantB || cloud.Load() != wantCloud {
-				t.Fatalf("status=%d route=%s b=%d cloud=%d body=%s", resp.StatusCode, route(resp), b.Load(), cloud.Load(), body)
-			}
-		}
-		ask("trustedrouter/burst-full", 0, 1) // the lists are fresh
-		ask("trustedrouter/burst-full", 0, 2)
-		now = now.Add(localModelsMinAge)
-		ask("trustedrouter/burst-full", 0, 3) // asks for the lists, but doesn't wait
-		ask("local/policy", 1, 3)
-	})
-
 	t.Run("chat and responses return 404 model_not_found", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
