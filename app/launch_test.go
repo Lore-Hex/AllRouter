@@ -926,6 +926,20 @@ func TestHelpVersionAndRunSavingsFormatting(t *testing.T) {
 		t.Fatalf("-version stdout = %q, want v9.9.9", got)
 	}
 
+	for args, want := range map[string]string{"help": "allrouter claude", "version": "v9.9.9"} {
+		hWord := newTestHarness(t, nil, noNet)
+		if err := runWithDeps([]string{args}, "v9.9.9", hWord.deps); err != nil {
+			t.Fatalf("%s err = %v", args, err)
+		}
+		if out := hWord.stdout.String() + hWord.stderr.String(); !strings.Contains(out, want) {
+			t.Fatalf("%s printed %q, want %q in it", args, out, want)
+		}
+	}
+	hTypo := newTestHarness(t, nil, noNet)
+	if err := runWithDeps([]string{"cluade"}, "v9.9.9", hTypo.deps); err == nil || !strings.Contains(err.Error(), `unknown command "cluade"`) {
+		t.Fatalf("a mistyped command gave err = %v, want it named", err)
+	}
+
 	hHelp := newTestHarness(t, nil, noNet)
 	if err := runWithDeps([]string{"claude", "-h"}, "v9.9.9", hHelp.deps); err != nil {
 		t.Fatalf("claude -h err = %v", err)

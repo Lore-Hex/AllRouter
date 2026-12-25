@@ -162,12 +162,19 @@ func runWithDeps(args []string, version string, deps runtimeDeps) error {
 			return runLaunch(toolCodex, args[1:], version, deps)
 		case "doctor":
 			return runDoctor(args[1:], version, deps)
+		case "help":
+			args = []string{"-help"}
+		case "version":
+			args = []string{"-version"}
 		}
 	}
 
-	cfg, _, done, err := parseCommandConfig(args, version, deps, config.ParseOptions{})
+	cfg, rest, done, err := parseCommandConfig(args, version, deps, config.ParseOptions{})
 	if done || err != nil {
 		return err
+	}
+	if len(rest) > 0 {
+		return fmt.Errorf("unknown command %q: use claude, codex, doctor, or only flags to run the proxy (see %s help)", rest[0], brand.Active().Slug)
 	}
 
 	locals, _ := discoverLocalServers(context.Background(), &cfg, autodetect.DefaultProbeTimeout, false, deps)
