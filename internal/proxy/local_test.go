@@ -306,3 +306,33 @@ func TestOtherWebsitesCannotUseATokenlessProxy(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenlessProxyOnlyAnswersToLocalNames(t *testing.T) {
+	for host, want := range map[string]int{
+		"localhost:8383": 200, "127.0.0.1:8383": 200, "[::1]:8383": 200, "app.localhost": 200, "host.docker.internal:8383": 200,
+		"evil.test:8383": 403, "abc.ngrok.app": 403, "localhost.evil.test": 403, "192.168.1.9:8383": 403,
+	} {
+		for _, origin := range []string{"", "http://" + host} {
+			var hits atomic.Int64
+			proxy := newProxyWithHandlers(t, config.Config{Listen: config.DefaultListen}, jsonHandler(200, okChat, &hits), nil)
+			req := httptest.NewRequest(http.MethodPost, "http://"+host+chatCompletionsPath, strings.NewReader(`{"model":"m","messages":[]}`))
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			recorder := httptest.NewRecorder()
+			proxy.ServeHTTP(recorder, req)
+			if recorder.Code != want || (want != 200 && hits.Load() != 0) {
+				t.Errorf("Host %s, Origin %q: status = %d, want %d: %s", host, origin, recorder.Code, want, recorder.Body)
+			}
+
+			proxy.cfg.Token = "secret"
+			req = httptest.NewRequest(http.MethodPost, "http://"+host+chatCompletionsPath, strings.NewReader(`{"model":"m","messages":[]}`))
+			req.Header.Set("Authorization", "Bearer secret")
+			recorder = httptest.NewRecorder()
+			proxy.ServeHTTP(recorder, req)
+			if recorder.Code != 200 {
+				t.Errorf("Host %s with the token: status = %d", host, recorder.Code)
+			}
+		}
+	}
+}

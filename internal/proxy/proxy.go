@@ -9,6 +9,7 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -150,8 +151,8 @@ func (s *Server) WarmPricingCatalog() {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.blockedBrowserRequest(r) {
-		writeError(w, http.StatusForbidden, "cross_site_request", "requests from other websites are refused; set a token to allow a browser app", "permission_error")
+	if reason := s.refusedWithoutToken(r); reason != "" {
+		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusForbidden, "token_required", reason, "authentication_error")
 		return
 	}
 	if s.savings != nil {
@@ -824,23 +825,48 @@ func (s *Server) logCloudCompletion(reason policy.Reason, decision policy.Decisi
 	logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d", reason, model, promptTokens, completionTokens)
 }
 
-// blockedBrowserRequest refuses requests that another website makes through the
-// user's browser. Without a token, any page the user visits could otherwise
-// spend their credit or use their hardware through the local port.
-func (s *Server) blockedBrowserRequest(r *http.Request) bool {
+// refusedWithoutToken explains why a request must not be served when no token
+// is set, or returns "". Listening only on this computer is not enough by
+// itself: web pages and tunnels reach the port from here too, and could spend
+// the user's credit or use their hardware.
+func (s *Server) refusedWithoutToken(r *http.Request) string {
 	if s.cfg.Token != "" {
-		return false
+		return ""
 	}
+	token := brand.Env("ALLROUTER_TOKEN")
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "cross-site", "same-site":
+		return "another website may not use this proxy; set " + token + " and send it as the API key"
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(parsed.Host, r.Host) {
+			return "another website may not use this proxy; set " + token + " and send it as the API key"
+		}
+	}
+	// A site can point its own name at this computer, which makes its requests
+	// look same-origin. The name in Host still gives it away, and gives away a
+	// tunnel that was opened without a token.
+	if config.IsLoopback(s.cfg.Listen) && !localHostName(r.Host) {
+		return "this proxy was reached as " + strconv.Quote(r.Host) + "; set " + token + " to use it from outside this computer"
+	}
+	return ""
+}
+
+// localHostName reports whether a Host header names this computer, or names
+// it from inside a container.
+func localHostName(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	switch host {
+	case "", "localhost", "host.docker.internal", "host.containers.internal":
 		return true
 	}
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return false
-	}
-	parsed, err := url.Parse(origin)
-	return err != nil || !strings.EqualFold(parsed.Host, r.Host)
+	ip := net.ParseIP(host)
+	return strings.HasSuffix(host, ".localhost") || ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {

@@ -220,7 +220,7 @@ func TestNativeRequestReachesARealServer(t *testing.T) {
 		responsesPath: answer(200, "text/event-stream", "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"),
 	}})
 	defer server.Close()
-	proxy, err := New(config.Config{Listen: config.DefaultListen, LocalURL: server.URL, LocalMaxConcurrency: 1, Cloud: config.CloudAuto})
+	proxy, err := New(config.Config{Listen: ":0", LocalURL: server.URL, LocalMaxConcurrency: 1, Cloud: config.CloudAuto})
 	if err != nil {
 		t.Fatal(err)
 	}

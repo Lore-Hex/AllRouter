@@ -312,7 +312,7 @@ func validate(cfg Config) error {
 	if strings.TrimSpace(cfg.Listen) == "" {
 		return errors.New("-listen must not be empty")
 	}
-	if cfg.Token == "" && !cfg.InsecureNoAuth && !isLoopback(cfg.Listen) {
+	if cfg.Token == "" && !cfg.InsecureNoAuth && !IsLoopback(cfg.Listen) {
 		return fmt.Errorf("-listen %s accepts connections from other computers, which could then spend your credit: set %s (or -token), listen on %s, or pass -insecure-no-auth", cfg.Listen, brand.Env(envToken), DefaultListen)
 	}
 	if cfg.LocalMaxConcurrency < 1 {
@@ -360,7 +360,9 @@ func ValidateRuntime(cfg Config) error {
 	return errors.New("no local OpenAI-compatible server found and TRUSTEDROUTER_API_KEY is unset: start Ollama, LM Studio, llama.cpp, or vLLM; pass -local-url; or set TRUSTEDROUTER_API_KEY for cloud passthrough")
 }
 
-func isLoopback(listen string) bool {
+// IsLoopback reports whether a listen address only accepts connections from
+// this computer.
+func IsLoopback(listen string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))
 	if err != nil {
 		return false
