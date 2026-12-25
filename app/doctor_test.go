@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -599,4 +600,18 @@ func TestDoctorCloudKeyCheckAndSecretRedaction(t *testing.T) {
 			t.Fatalf("proxy check = %#v, want fail for another program", c)
 		}
 	})
+}
+
+func TestDoctorShowsTheFirstModelsAndCountsTheRest(t *testing.T) {
+	models := make([]discoveredModel, 7)
+	for i := range models {
+		models[i].Model.Name = fmt.Sprintf("model-%d", i)
+	}
+	got := formatDoctorModels(models)
+	if !strings.Contains(got, "model-4") || strings.Contains(got, "model-5") || !strings.HasSuffix(got, ", and 2 more") {
+		t.Fatalf("formatDoctorModels() = %q", got)
+	}
+	if got := formatDoctorModels(models[:5]); strings.Contains(got, "more") {
+		t.Fatalf("five models: %q", got)
+	}
 }

@@ -1530,6 +1530,20 @@ func TestLocalCredentialsNeverLeakInStatsLogsOrErrors(t *testing.T) {
 	}
 }
 
+func TestForcedLocalFailurePassesOnWhatTheServerSaid(t *testing.T) {
+	t.Parallel()
+	proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key", BurstOnError: true}, jsonHandler(500, `{"error":{"message":"model requires more memory"}}`, nil), jsonHandler(200, okChat, nil))
+	for path, body := range map[string]string{
+		chatCompletionsPath: `{"model":"local/m","messages":[]}`,
+		messagesPath:        `{"model":"local/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		resp, answer := postJSON(t, proxy, path, body, "")
+		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(answer), "local upstream returned status 500: model requires more memory") {
+			t.Fatalf("%s: status=%d body=%s", path, resp.StatusCode, answer)
+		}
+	}
+}
+
 func TestNoLocalServerHasModelReturns404InEndpointShapeOrBursts(t *testing.T) {
 	t.Parallel()
 

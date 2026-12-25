@@ -153,8 +153,11 @@ func (s *Server) finishLocal(w http.ResponseWriter, r *http.Request, decision po
 		return
 	}
 	if decision.Reason == policy.ReasonForced && failure.reason == policy.ReasonBurstError && failure.resp.StatusCode >= 500 {
+		// Say what the server said, such as that it ran out of memory.
+		said, _ := io.ReadAll(io.LimitReader(failure.resp.Body, maxFailureDiscardBytes))
+		message := fmt.Sprintf("%s: %s", failure.message, extractUpstreamErrorMessage(said, failure.resp.StatusCode))
 		failure.discard()
-		writeErr(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", failure.message, "api_error")
+		writeErr(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, "local_upstream_error", message, "api_error")
 		return
 	}
 	defer func() { _ = failure.resp.Body.Close() }()

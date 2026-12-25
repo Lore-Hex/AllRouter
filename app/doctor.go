@@ -208,8 +208,13 @@ func doctorCheckContext(usable []discoveredModel) doctorCheck {
 }
 
 func formatDoctorModels(models []discoveredModel) string {
-	parts := make([]string, 0, len(models))
-	for _, item := range models {
+	const shown = 5
+	parts := make([]string, 0, shown+1)
+	for i, item := range models {
+		if i == shown {
+			parts = append(parts, fmt.Sprintf("and %d more", len(models)-shown))
+			break
+		}
 		ctxStr := "context unknown"
 		if item.Model.ContextWindow > 0 {
 			ctxStr = fmt.Sprintf("context %d", item.Model.ContextWindow)
