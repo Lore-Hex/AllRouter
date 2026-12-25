@@ -1583,15 +1583,25 @@ func TestTranslateStreamLateToolIDKeepsOneCall(t *testing.T) {
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":3,"function":{"name":"seventh","arguments":""}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"c7","function":{"name":"","arguments":""}}]}}]}`,
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"c7","function":{"name":"eighth","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":4,"function":{"name":"ninth","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":4,"id":"c9","function":{"name":"","arguments":""}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c9","function":{"name":"tenth","arguments":"{\"x\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"id":"c9","function":{"arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":5,"id":"c9","function":{"name":"eleventh","arguments":"{}"}}]}}]}`,
 		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 		`data: [DONE]`,
 	}, "m", nil)
+	ids := map[any]bool{}
 	var got []string
 	for _, item := range finalStreamOutput(t, events) {
 		call := item.(map[string]any)
 		got = append(got, fmt.Sprint(call["name"], call["arguments"]))
+		if ids[call["call_id"]] {
+			t.Errorf("two calls have the ID %v", call["call_id"])
+		}
+		ids[call["call_id"]] = true
 	}
-	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}"}; !slices.Equal(got, want) {
+	if want := []string{`first{"x":1}`, "second{}", "third{}", "fourth{}", "fifth{}", "sixth{}", "seventh{}", "eighth{}", "ninth{}", `tenth{"x":1}`, "eleventh{}"}; !slices.Equal(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
 	}
 }

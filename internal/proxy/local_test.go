@@ -2900,6 +2900,30 @@ func TestModelListTimeoutIsCounted(t *testing.T) {
 	})
 }
 
+func TestWaitingRequestDoesNotMissAPauseThatEndsWhileItLooks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newSlowLocalProxy(t, silentTransport, silentTransport)
+		pool := withPool(t, p, 1, silentTransport, silentTransport)
+		pool.setModels(0, "q")
+		pool.setModels(1, "q")
+		busy, resting := pool.backends[0], pool.backends[1]
+		busy.inFlight = 1
+		start := time.Now()
+		resting.openUntil = start.Add(time.Microsecond)
+		reads := 0
+		pool.now = func() time.Time { // every look at the clock takes a while
+			reads++
+			return time.Now().Add(time.Duration(reads-1) * time.Millisecond)
+		}
+
+		got, _ := pool.acquire(t.Context(), "q", time.Hour, nil, false)
+		if took := time.Since(start); got != resting || took != time.Microsecond {
+			t.Fatalf("got the resting server = %v after %s, want it after 1µs", got == resting, took)
+		}
+	})
+}
+
 func TestWaitingRequestTakesAServerThatMayBeTriedAgain(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

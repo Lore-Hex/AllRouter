@@ -1185,6 +1185,7 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 				"model: qwen does not support the Responses API",
 				"The Responses API for model qwen is currently not available.",
 				"The endpoint for qwen does not exist",
+				"The Messages API for the requested model: 'qwen' is not available",
 				`","type":"not_found_error","message":"The Responses API is not available for model qwen`,
 			} {
 				t.Run(http.StatusText(status)+" "+message, func(t *testing.T) {
@@ -1242,6 +1243,8 @@ func TestModelNotFoundRequiresMissingPhraseWithoutCode(t *testing.T) {
 			{"cannot be found", http.StatusNotFound, "x", `{"error":{"message":"Model x cannot be found."}}`},
 			{"currently not", http.StatusNotFound, "x", `{"error":{"message":"Model 'x' is currently not available."}}`},
 			{"not currently", http.StatusNotFound, "x", `{"error":{"message":"Model 'x' is not currently loaded."}}`},
+			{"API error", http.StatusNotFound, "x", `{"error":{"message":"API error: model 'x' not found"}}`},
+			{"endpoint error", http.StatusNotFound, "x", `{"error":{"message":"The chat endpoint says: x does not exist"}}`},
 			{"unknown model", http.StatusBadRequest, "qwen", `{"error":{"message":"UNKNOWN MODEL qwen"}}`},
 			{"not loaded", http.StatusBadRequest, "qwen", `{"error":{"message":"model qwen is not loaded"}}`},
 			{"not available", http.StatusUnprocessableEntity, "qwen", `{"error":{"message":"model qwen is not available"}}`},
@@ -1279,6 +1282,7 @@ func TestOpeningEventsAreNotAnswers(t *testing.T) {
 		`{"usage":{"prompt_tokens":1}}`:                                                                                   sseIgnore,
 		`{"choices":null,"usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
 		`{"type":"usage","usage":{"prompt_tokens":1}}`:                                                                    sseIgnore,
+		`{"type":"message","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":1}}`:                        sseContent,
 		`{"type":"message","usage":{"prompt_tokens":1}}`:                                                                  sseIgnore,
 		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`:                         sseContent,
 		`{"choices":[],"usage":{"prompt_tokens":1}}`:                                                                      sseIgnore,

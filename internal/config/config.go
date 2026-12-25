@@ -573,15 +573,32 @@ func defaultConfigFile(lookupEnv func(string) (string, bool)) string {
 	return ""
 }
 
+// ParseURL reads the address of a server; http:// may be left out.
+func ParseURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	noScheme := !strings.Contains(raw, "://")
+	if noScheme {
+		raw = "http://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		// The parser's own message can repeat a password from the address.
+		return nil, errors.New("not a valid address like http://127.0.0.1:11434")
+	}
+	name := strings.ToLower(parsed.Hostname())
+	mistyped := name == "http" || name == "https" || noScheme && strings.HasSuffix(parsed.Host, ":") // as in http:/host
+	if parsed.Scheme == "" || parsed.Host == "" || mistyped {
+		return nil, errors.New("the address must include scheme and host, like http://127.0.0.1:11434")
+	}
+	return parsed, nil
+}
+
 // DisplayURL returns raw without any user or password so addresses shown in
 // logs, the start banner, /stats, and -help never expose credentials.
 func DisplayURL(raw string) string {
 	raw = strings.TrimSpace(raw)
-	candidate, hasScheme := raw, strings.Contains(raw, "://")
-	if !hasScheme {
-		candidate = "http://" + raw
-	}
-	if parsed, err := url.Parse(candidate); err == nil && parsed.Host != "" {
+	scheme, _, hasScheme := strings.Cut(raw, "://")
+	if parsed, err := ParseURL(raw); err == nil {
 		parsed.User = nil
 		if hasScheme {
 			return parsed.String()
@@ -591,7 +608,7 @@ func DisplayURL(raw string) string {
 	// Not a usable address, so a password may hold any character: keep only
 	// what follows the last @.
 	at := strings.LastIndexByte(raw, '@')
-	if scheme, _, ok := strings.Cut(raw, "://"); ok && at >= 0 && (scheme == "http" || scheme == "https") {
+	if at >= 0 && (scheme == "http" || scheme == "https") {
 		return scheme + "://" + raw[at+1:]
 	}
 	return raw[at+1:]

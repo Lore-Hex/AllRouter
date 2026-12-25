@@ -100,16 +100,9 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 	if rawBaseURL == "" {
 		return "", fmt.Errorf("local base URL is empty")
 	}
-	if !strings.Contains(rawBaseURL, "://") {
-		rawBaseURL = "http://" + rawBaseURL
-	}
-	parsed, err := url.Parse(rawBaseURL)
+	parsed, err := config.ParseURL(rawBaseURL)
 	if err != nil {
-		// The parser's own message can repeat a password from the address.
-		return "", errors.New("local base URL is not a valid address like http://127.0.0.1:11434")
-	}
-	if parsed.Scheme == "" || parsed.Host == "" {
-		return "", fmt.Errorf("local base URL must include scheme and host")
+		return "", fmt.Errorf("local base URL: %w", err)
 	}
 	parsed.Host = strings.ToLower(parsed.Host)
 	parsed.RawQuery, parsed.Fragment = "", ""

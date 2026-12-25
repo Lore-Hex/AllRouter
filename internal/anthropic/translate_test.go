@@ -1717,6 +1717,32 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 			`text`,
 			`{"index":0,"function":{"arguments":"1}"}}`,
 		}, []string{"first", "middle{}", `second{"x":1}`, "text"}},
+		"ID used twice while another call is open": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{}"}}`,
+			`{"index":1,"function":{"name":"first","arguments":""}}`,
+			`{"index":1,"id":"c1","function":{"name":"","arguments":""}}`,
+			`{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}`,
+			`text`,
+		}, []string{"lead{}", "first", "second{}", "text"}},
+		"text between complete calls": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"first","arguments":"{}"}}`,
+			`{"index":1,"id":"cx","function":{"name":"middle","arguments":"{}"}}`,
+			`text`,
+			`{"index":0,"id":"c1","function":{"name":"second","arguments":"{}"}}`,
+		}, []string{"first{}", "middle{}", "text", "second{}"}},
+		"text before the arguments end": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"first","arguments":"{\"x\":"}}`,
+			`text`,
+			`{"index":0,"function":{"arguments":"1}"}}`,
+			`{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}`,
+		}, []string{`first{"x":1}`, "text", "second{}"}},
+		"text after a replaced call without arguments": {[]string{
+			`{"index":0,"id":"c0","function":{"name":"lead","arguments":"{}"}}`,
+			`{"index":1,"function":{"name":"first","arguments":""}}`,
+			`{"index":1,"function":{"name":"second","arguments":"{}"}}`,
+			`text`,
+			`{"index":2,"id":"c3","function":{"name":"third","arguments":"{}"}}`,
+		}, []string{"lead{}", "first", "second{}", "text", "third{}"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1733,10 +1759,12 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []string
+			ids := map[string]bool{}
 			for line := range strings.Lines(out.String()) {
 				var event struct {
 					Type  string `json:"type"`
 					Block struct {
+						ID   string `json:"id"`
 						Name string `json:"name"`
 					} `json:"content_block"`
 					Delta struct {
@@ -1751,6 +1779,10 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 				switch event.Type {
 				case "content_block_start":
 					got = append(got, event.Block.Name)
+					if id := event.Block.ID; id != "" && ids[id] {
+						t.Errorf("two calls have the ID %s", id)
+					}
+					ids[event.Block.ID] = true
 				case "content_block_delta":
 					got[len(got)-1] += event.Delta.Args + event.Delta.Text
 				}
@@ -1759,5 +1791,35 @@ func TestTranslateStreamNamedCallsStayApartAndInOrder(t *testing.T) {
 				t.Fatalf("blocks = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTranslateStreamSendsTextOnceTheCallsAreComplete(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+	var beforeTheEnd string
+	reads := 0
+	in := funcReader(func(p []byte) (int, error) {
+		switch reads++; reads {
+		case 1:
+			return copy(p, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"first","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"second","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"content":"hello"}}]}
+
+`), nil
+		case 2:
+			beforeTheEnd = out.String()
+			return copy(p, "data: [DONE]\n\n"), nil
+		}
+		return 0, io.EOF
+	})
+	if _, err := TranslateStream(in, &out, "m"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(beforeTheEnd, "hello") {
+		t.Fatalf("the text waited for the end of the stream:\n%s", beforeTheEnd)
 	}
 }

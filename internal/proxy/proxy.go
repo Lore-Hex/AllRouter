@@ -832,8 +832,10 @@ func (s *Server) now() time.Time {
 // does not exist. "The Responses API is not available for model x" says no such thing.
 var missingAfter = regexp.MustCompile(`^(?::[\w.-]+)?\W*(?:(?:is|was|does|do|has|have|could|can|currently)\W+)*(?:not|cannot)\s+(?:been\s+|be\s+|currently\s+)?(?:found|exist|loaded|available)\b`)
 
-// namesAPI finds what is really missing in "the Messages API for model x is not available".
-var namesAPI = regexp.MustCompile(`\b(?:api|endpoint)\b`)
+// apiFor matches what comes before a model's name when an API is what is
+// missing, as in: the Messages API for model x is not available. An error that
+// only begins with "API error:" is about the model.
+var apiFor = regexp.MustCompile(`\b(?:api|endpoint)\s+(?:for|of|with|on)\W+(?:(?:the|this|requested|model)\W+)*$`)
 
 func bodyMentionsModelNotFound(body []byte, model string) bool {
 	var payload struct {
@@ -872,7 +874,7 @@ func bodyMentionsModelNotFound(body []byte, model string) bool {
 			}
 			start := end + i
 			end = start + len(name)
-			if missingAfter.MatchString(text[end:]) && !namesAPI.MatchString(text[:start]) {
+			if missingAfter.MatchString(text[end:]) && !apiFor.MatchString(text[:start]) {
 				return true
 			}
 		}
@@ -1831,6 +1833,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 		Error        json.RawMessage    `json:"error"`
 		Choices      *[]json.RawMessage `json:"choices"`
 		Usage        json.RawMessage    `json:"usage"`
+		Content      json.RawMessage    `json:"content"`
 		ContentBlock *struct {
 			Type     string `json:"type"`
 			Text     string `json:"text"`
@@ -1868,7 +1871,7 @@ func classifySSEEvent(block []byte) (sseVerdict, string, []byte) {
 			return sseIgnore, eventType, data
 		}
 	case "", "message", "usage":
-		if payload.Choices == nil && len(payload.Usage) > 0 {
+		if payload.Choices == nil && payload.Content == nil && len(payload.Usage) > 0 {
 			return sseIgnore, eventType, data // a chat chunk that only counts tokens
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,6 +72,7 @@ type streamWriter struct {
 	output      []any
 	text        [2]streamTextItem
 	toolByIndex map[int]*streamToolCall
+	usedCallIDs map[string]bool
 	toolOrder   []*streamToolCall
 	addedTools  []*streamToolCall
 	usage       *chatUsage
@@ -92,6 +94,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string, state *State
 		createdAt:   time.Now().Unix(),
 		model:       visibleModel,
 		toolByIndex: map[int]*streamToolCall{},
+		usedCallIDs: map[string]bool{},
 	}
 
 	var streamErr error
@@ -286,25 +289,33 @@ func (s *streamWriter) closeText(kind int, status string) {
 	s.finishOutputItem(st.index, spec.buildItem(st.id, status, text))
 }
 
+// isNewCall reports whether td begins another call although it reuses the
+// index or ID of tc. Some servers (older Ollama among them) send every parallel
+// call with index 0.
+func (tc *streamToolCall) isNewCall(td chatToolCallRaw) bool {
+	if td.Function.Name != "" && tc.rawName != "" && td.Function.Name != tc.rawName {
+		return true
+	}
+	if td.ID != "" && tc.upstreamID != "" {
+		return td.ID != tc.upstreamID
+	}
+	return td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
+}
+
 func (s *streamWriter) resolveToolSlot(td chatToolCallRaw) (*streamToolCall, error) {
+	var known *streamToolCall
 	if td.Index != nil {
-		if tc, ok := s.toolByIndex[*td.Index]; ok {
-			// Some servers (older Ollama among them) send every parallel call with index 0.
-			differentID := td.ID != "" && tc.upstreamID != "" && td.ID != tc.upstreamID
-			anotherName := td.Function.Name != "" && tc.rawName != "" && td.Function.Name != tc.rawName
-			newAfterComplete := (td.ID == "" || tc.upstreamID == "") && td.Function.Name != "" && json.Valid([]byte(tc.rawArgs.String()))
-			if !differentID && !anotherName && !newAfterComplete {
-				return tc, nil
+		known = s.toolByIndex[*td.Index]
+	} else {
+		for _, tc := range slices.Backward(s.toolOrder) {
+			if td.ID == "" && td.Function.Name == "" || td.ID != "" && td.ID == tc.upstreamID {
+				known = tc
+				break
 			}
 		}
-	} else if td.ID != "" {
-		for _, tc := range s.toolOrder {
-			if tc.upstreamID == td.ID {
-				return tc, nil
-			}
-		}
-	} else if td.Function.Name == "" && len(s.toolOrder) > 0 {
-		return s.toolOrder[len(s.toolOrder)-1], nil
+	}
+	if known != nil && !known.isNewCall(td) {
+		return known, nil
 	}
 	if len(s.toolOrder) >= maxStreamTools {
 		return nil, errors.New("upstream stream exceeded maximum tool calls")
@@ -351,7 +362,11 @@ func (s *streamWriter) openToolCall(tc *streamToolCall) {
 	tc.outputIndex = s.nextOutputIndex
 	s.nextOutputIndex++
 	tc.meta = s.state.tools.resolve(tc.rawName)
-	tc.callID = firstNonEmpty(tc.upstreamID, fmt.Sprintf("call_%s_%d", s.suffix, tc.outputIndex))
+	tc.callID = tc.upstreamID
+	if tc.callID == "" || s.usedCallIDs[tc.callID] {
+		tc.callID = fmt.Sprintf("call_%s_%d", s.suffix, tc.outputIndex)
+	}
+	s.usedCallIDs[tc.callID] = true
 	tc.itemID = toolItemID(tc.meta.kind, s.suffix, tc.outputIndex)
 	tc.added = true
 	s.addedTools = append(s.addedTools, tc)

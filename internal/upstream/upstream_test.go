@@ -42,7 +42,7 @@ func TestNormalizeOpenAIBase(t *testing.T) {
 			}
 		})
 	}
-	for _, invalid := range []string{"", "   ", "/only/path", "http://", "http://me:samplepw@127.0.0.1:bad", "http://me:samplepw/x@127.0.0.1", "http://me:samplepw@[::1"} {
+	for _, invalid := range []string{"", "   ", "/only/path", "http://", "http://me:samplepw@127.0.0.1:bad", "http://me:samplepw/x@127.0.0.1", "http://me:samplepw@[::1", "http:/samplepw@127.0.0.1", "https//samplepw@127.0.0.1", "htps:/samplepw@127.0.0.1"} {
 		got, err := NormalizeOpenAIBase(invalid)
 		if err == nil {
 			t.Fatalf("NormalizeOpenAIBase(%q) = %q, want error", invalid, got)

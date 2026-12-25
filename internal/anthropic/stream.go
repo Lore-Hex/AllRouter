@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/AllRouter/internal/sse"
@@ -124,6 +125,7 @@ type streamTranslator struct {
 	activeTool           *streamToolCall
 	toolsByIndex         map[int]*streamToolCall
 	heldTools            []*streamToolCall
+	usedToolIDs          map[string]bool
 	bufferedToolBytes    int
 	heldContent          []heldContent
 	bufferedContentBytes int
@@ -140,6 +142,7 @@ func TranslateStream(r io.Reader, w io.Writer, visibleModel string) (Usage, erro
 		w:            w,
 		visibleModel: visibleModel,
 		toolsByIndex: map[int]*streamToolCall{},
+		usedToolIDs:  map[string]bool{},
 	}
 	stopReason := "end_turn"
 	var stopSequence *string
@@ -332,10 +335,16 @@ func (s *streamTranslator) closeBlock() error {
 	return writeEvent(s.w, streamEvent{Type: "content_block_stop", Index: &idx})
 }
 
+// awaitsToolArgs reports whether a tool call may still receive arguments.
+func (s *streamTranslator) awaitsToolArgs() bool {
+	awaits := func(c *streamToolCall) bool { return !c.closed && !c.json.complete() }
+	return s.activeTool != nil && awaits(s.activeTool) || slices.ContainsFunc(s.heldTools, awaits)
+}
+
 func (s *streamTranslator) writeContentDelta(kind, text string) error {
 	// Keep text and thinking back while a tool call is still receiving arguments
 	// so the tool block is not closed early and the rest of its arguments dropped.
-	if len(s.heldTools) > 0 || s.openKind == "tool_use" && !s.activeTool.json.complete() {
+	if s.awaitsToolArgs() {
 		if s.bufferedContentBytes+len(text) > maxToolArgsBytes {
 			return errHeldContentLimit
 		}
@@ -399,13 +408,15 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 			if err := s.closeBlock(); err != nil {
 				return err
 			}
-			if len(s.heldTools) == 0 {
-				if err := s.flushHeldContent(); err != nil {
-					return err
-				}
-			}
 		}
+		call.closed = true
 		call = nil
+	}
+	if call == nil && !s.awaitsToolArgs() {
+		// Text that came before this call also goes out before it.
+		if err := s.flushHeldContent(); err != nil {
+			return err
+		}
 	}
 	if call != nil && call.closed {
 		return nil
@@ -453,9 +464,10 @@ func (s *streamTranslator) writeToolDelta(delta openAIStreamToolCallDelta) error
 
 func (s *streamTranslator) startTool(call *streamToolCall) error {
 	id := call.id
-	if id == "" {
+	if id == "" || s.usedToolIDs[id] {
 		id = makeToolCallID()
 	}
+	s.usedToolIDs[id] = true
 	call.started = true
 	return s.openBlock("tool_use", toolUseBlock{
 		Type:  "tool_use",
