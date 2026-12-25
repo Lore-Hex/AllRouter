@@ -63,13 +63,22 @@ func SaveRuntimeConfig(file string, models []string) error {
 	if err != nil {
 		return err
 	}
+	return WritePrivateJSON(file, persistedRuntimeConfig{
+		Version:      runtimeConfigVersion,
+		BackupModels: normalized,
+	})
+}
+
+// WritePrivateJSON atomically writes value as JSON to file with mode 0600,
+// creating parent directories with mode 0700.
+func WritePrivateJSON(file string, value any) error {
 	dir := filepath.Dir(file)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create runtime config directory: %w", err)
+		return fmt.Errorf("create directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(file)+"-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create runtime config temp file: %w", err)
+		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	cleanup := func() {
@@ -78,29 +87,26 @@ func SaveRuntimeConfig(file string, models []string) error {
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		cleanup()
-		return fmt.Errorf("protect runtime config temp file: %w", err)
+		return fmt.Errorf("protect temp file: %w", err)
 	}
-	if err := json.NewEncoder(tmp).Encode(persistedRuntimeConfig{
-		Version:      runtimeConfigVersion,
-		BackupModels: normalized,
-	}); err != nil {
+	if err := json.NewEncoder(tmp).Encode(value); err != nil {
 		cleanup()
-		return fmt.Errorf("encode runtime config: %w", err)
+		return fmt.Errorf("encode JSON: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
-		return fmt.Errorf("sync runtime config: %w", err)
+		return fmt.Errorf("sync temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("close runtime config: %w", err)
+		return fmt.Errorf("close temp file: %w", err)
 	}
 	if err := os.Rename(tmpName, file); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace runtime config: %w", err)
+		return fmt.Errorf("replace file: %w", err)
 	}
 	if err := os.Chmod(file, 0o600); err != nil {
-		return fmt.Errorf("protect runtime config: %w", err)
+		return fmt.Errorf("protect file: %w", err)
 	}
 	return nil
 }

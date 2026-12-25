@@ -396,6 +396,21 @@ func aliasFor(view RequestView, aliases map[string]string) (string, bool) {
 	return aliases[best], found
 }
 
+// ResolveModel reports how model maps under opts using the same rules as Decide:
+// the matched local alias target (if any) and whether the model can burst to cloud.
+func ResolveModel(model string, opts Options) (aliasTarget string, aliased bool, cloudMappable bool) {
+	if _, isLocal := localModelTarget(model); isLocal {
+		return "", false, false
+	}
+	aliasTarget, aliased = aliasFor(RequestView{Model: model}, opts.Aliases)
+	cloudMappable = canBurstModel(model, aliased, opts.BurstFallbackModel)
+	return aliasTarget, aliased, cloudMappable
+}
+
+func canBurstModel(model string, aliased bool, fallbackModel string) bool {
+	return aliased || cloudRoutableModel(model) || strings.TrimSpace(fallbackModel) != ""
+}
+
 func applyBurstPolicy(decision *Decision, raw []byte, view RequestView, aliased bool, fallbackModel string) error {
 	if aliased || cloudRoutableModel(view.Model) {
 		decision.BurstAllowed = true

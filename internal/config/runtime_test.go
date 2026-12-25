@@ -31,7 +31,7 @@ func TestRuntimeConfigRoundTripAndPrivatePermissions(t *testing.T) {
 	if gotMode := info.Mode().Perm(); gotMode != 0o600 {
 		t.Fatalf("runtime config mode = %o, want 600", gotMode)
 	}
-	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(file), ".config-*.tmp")); err != nil || len(matches) != 0 {
+	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(file), ".*.tmp")); err != nil || len(matches) != 0 {
 		t.Fatalf("runtime config temp files = %v, glob error = %v", matches, err)
 	}
 }

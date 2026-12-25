@@ -1,0 +1,639 @@
+package app
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/Lore-Hex/AllRouter/internal/autodetect"
+	"github.com/Lore-Hex/AllRouter/internal/brand"
+	"github.com/Lore-Hex/AllRouter/internal/config"
+	"github.com/Lore-Hex/AllRouter/internal/localinfo"
+	"github.com/Lore-Hex/AllRouter/internal/policy"
+	"github.com/Lore-Hex/AllRouter/internal/proxy"
+)
+
+const minRecommendedContext = 32768
+
+type toolSpec struct{ name, installPage string }
+
+var (
+	toolClaude = toolSpec{"claude", "https://code.claude.com/docs/en/setup"}
+	toolCodex  = toolSpec{"codex", "https://developers.openai.com/codex/cli"}
+)
+
+// toolInvocation describes one child tool process to execute.
+type toolInvocation struct {
+	Path   string
+	Args   []string
+	Env    []string
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+type discoveredModel struct {
+	Model      localinfo.Model
+	ServerURL  string
+	ServerKind string
+}
+
+type modelChoice struct {
+	// ToolModel is the model id passed to claude/codex (never prefixed with "local/").
+	ToolModel string
+	discoveredModel
+	CloudOnly bool
+}
+
+// defaultRunTool starts the child with the terminal attached and keeps Ctrl-C
+// for the tool rather than terminating the wrapper.
+func defaultRunTool(inv toolInvocation) (int, error) {
+	cmd := exec.Command(inv.Path, inv.Args...)
+	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = inv.Env, inv.Stdin, inv.Stdout, inv.Stderr
+
+	// Use signal.Notify rather than signal.Ignore so the child inherits default
+	// SIGINT handling while this parent ignores Ctrl-C until the tool exits.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	if err := cmd.Start(); err != nil {
+		return 1, err
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sig := <-sigCh:
+				if sig == syscall.SIGTERM {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	close(done)
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		if code := exitErr.ExitCode(); code >= 0 {
+			return code, nil
+		}
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()), nil
+		}
+		return 1, nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
+func runLaunch(tool toolSpec, args []string, version string, deps runtimeDeps) error {
+	var flagModel string
+	cfg, toolArgs, done, err := parseCommandConfig(args, version, deps, config.ParseOptions{
+		Command:   tool.name,
+		Extra:     func(fs *flag.FlagSet) { fs.StringVar(&flagModel, "model", "", "model name to use") },
+		UsageLine: fmt.Sprintf("%s %s [flags] [-- arguments for %s]", brand.Active().Slug, tool.name, tool.name),
+	})
+	if done || err != nil {
+		return err
+	}
+
+	toolPath, err := deps.lookPath(tool.name)
+	if err != nil {
+		return fmt.Errorf("%s is not on PATH; install it from %s", tool.name, tool.installPage)
+	}
+
+	ctx := context.Background()
+	probed := probeProxy(ctx, cfg.Listen, cfg.Token, deps, false)
+	if probed.Status == proxyNeedsToken {
+		return fmt.Errorf("%s is already running at %s and requires a token: set %s or pass -token",
+			brand.Active().Name, probed.RootURL, brand.Env("ALLROUTER_TOKEN"))
+	}
+	reusing := probed.Status == proxyRunning
+
+	var locals []localBannerInfo
+	var discovered []discoveredModel
+	if !reusing || len(probed.LocalServers) > 0 || probed.Local {
+		localCfg := cfg
+		if reusing && len(probed.LocalServers) > 0 {
+			localCfg.LocalURL = strings.Join(probed.LocalServers, ",")
+		}
+		locals, discovered = discoverLocalServers(ctx, &localCfg, autodetect.DefaultProbeTimeout, true, deps)
+		if !reusing {
+			cfg.LocalURL = localCfg.LocalURL
+		}
+	}
+	hasCloud := cfg.HasTrustedRouter() && cfg.Cloud != config.CloudOff
+	if reusing {
+		hasCloud = probed.TrustedRouter && probed.CloudMode != string(config.CloudOff)
+	} else if err := config.ValidateRuntime(cfg); err != nil {
+		return err
+	}
+
+	choice, err := selectModel(tool, flagModel, cfg, len(locals) > 0 || (reusing && probed.Local), hasCloud, discovered, deps)
+	if err != nil {
+		return err
+	}
+
+	// Ollama's effective default window depends on the host and OLLAMA_CONTEXT_LENGTH;
+	// loading the chosen model once lets /api/ps report the real value.
+	if !choice.CloudOnly && choice.Model.Name != "" && isOllamaFlavor(choice.ServerKind) && choice.Model.ContextWindow == 0 {
+		if ctxLen, loadErr := localinfo.LoadOllamaContext(ctx, choice.ServerURL, choice.Model.Name, deps.httpClient); loadErr == nil && ctxLen > 0 {
+			choice.Model.ContextWindow = ctxLen
+		}
+	}
+
+	proxyRootURL, proxyToken, beforeSavings := probed.RootURL, cfg.Token, probed.Savings
+	var (
+		embedded       *startedProxy
+		logPath        string
+		restoreLogs    = func() {}
+		failedRequests atomic.Int64
+	)
+	if !reusing {
+		var raw [24]byte
+		if _, err := io.ReadFull(deps.randReader, raw[:]); err != nil {
+			return fmt.Errorf("generate run token: %w", err)
+		}
+		proxyToken = hex.EncodeToString(raw[:])
+		cfg.Listen, cfg.Token = "127.0.0.1:0", proxyToken
+
+		logPath, restoreLogs = openProxyLog(cfg.StateFile, tool.name)
+		defer restoreLogs()
+		embedded, err = startProxyServer(cfg, deps, &failedRequests)
+		if err != nil {
+			return err
+		}
+		defer embedded.stop()
+		proxyRootURL = "http://" + embedded.addr
+		beforeSavings = embedded.handler.SavingsTotals()
+	} else if proxyToken == "" {
+		proxyToken = brand.Active().Slug + "-local"
+	}
+
+	if choice.ToolModel != "" {
+		_ = saveLastModel(cfg.StateFile, tool.name, choice.ToolModel)
+	}
+	printLaunchSummary(deps.stderr, tool, cfg, reusing, proxyRootURL, locals, choice, hasCloud)
+
+	inv := buildToolInvocation(tool, toolPath, toolArgs, proxyRootURL, proxyToken, choice, deps)
+	exitCode, runErr := deps.runTool(inv)
+
+	afterSavings := beforeSavings
+	if reusing {
+		var snap runningProxyInfo
+		if probeProxyStats(ctx, proxyRootURL, cfg.Token, deps.httpClient, &snap) == proxyRunning {
+			afterSavings = snap.Savings
+		}
+	} else {
+		afterSavings = embedded.handler.SavingsTotals()
+		_ = embedded.stop()
+		restoreLogs()
+	}
+
+	printRunSavings(deps.stderr, beforeSavings, afterSavings)
+	if logPath != "" {
+		if failed := failedRequests.Load(); failed > 0 {
+			fmt.Fprintf(deps.stderr, "%s: %d failed request(s); proxy log: %s\n", brand.Active().Slug, failed, logPath)
+		} else if runErr != nil || exitCode != 0 {
+			fmt.Fprintf(deps.stderr, "%s: proxy log: %s\n", brand.Active().Slug, logPath)
+		}
+	}
+
+	if runErr == nil && exitCode != 0 {
+		return &exitError{code: exitCode}
+	}
+	return runErr
+}
+
+// partitionChatModels filters out embedding models and splits chat models into
+// usable (tool-capable first, then unknown) and non-tool-capable.
+func partitionChatModels(discovered []discoveredModel) (usable, noTools []discoveredModel, embeddings int) {
+	var unknown []discoveredModel
+	for _, item := range discovered {
+		switch {
+		case item.Model.Embedding == localinfo.Supported:
+			embeddings++
+		case item.Model.Tools == localinfo.Supported:
+			usable = append(usable, item)
+		case item.Model.Tools == localinfo.Unsupported:
+			noTools = append(noTools, item)
+		default:
+			unknown = append(unknown, item)
+		}
+	}
+	return append(usable, unknown...), noTools, embeddings
+}
+
+func selectModel(tool toolSpec, flagModel string, cfg config.Config, hasLocal, hasCloud bool, discovered []discoveredModel, deps runtimeDeps) (modelChoice, error) {
+	if !hasLocal {
+		if !hasCloud {
+			return modelChoice{}, errors.New("no local server found and cloud is disabled (-cloud=off)")
+		}
+		name := stripLocalPrefix(flagModel)
+		if name == "" && tool.name == "codex" {
+			name = "trustedrouter/auto"
+		}
+		return modelChoice{ToolModel: name, CloudOnly: true}, nil
+	}
+
+	if trimmed := strings.TrimSpace(flagModel); trimmed != "" {
+		name := stripLocalPrefix(trimmed)
+		choice := choiceForExplicitName(name, cfg.Aliases, discovered)
+		if choice.Model.Name != "" {
+			return choice, nil
+		}
+		opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
+		if _, _, canCloud := policy.ResolveModel(trimmed, opts); hasCloud && canCloud {
+			return choice, nil
+		}
+		return modelChoice{}, missingModelError(name, discovered)
+	}
+
+	if tool.name == "claude" {
+		if target, ok := claudeAliasTarget(cfg.Aliases); ok {
+			return choiceForExplicitName(stripLocalPrefix(target), cfg.Aliases, discovered), nil
+		}
+	}
+
+	usable, noTools, skippedEmbeddings := partitionChatModels(discovered)
+	ordered := append(slices.Clone(usable), noTools...)
+	if len(ordered) == 0 {
+		if skippedEmbeddings > 0 {
+			return modelChoice{}, fmt.Errorf("no local chat models found (%d embedding models skipped); pull a chat model or pass -model NAME", skippedEmbeddings)
+		}
+		return modelChoice{}, errors.New("no local chat models found; load a model on your local server or pass -model NAME")
+	}
+	if len(usable) == 0 {
+		return modelChoice{}, fmt.Errorf("no local model supports tool calls (%s requires tools): %s — pull a tool-capable model or pass -model NAME to override", tool.name, formatModelList(ordered))
+	}
+	if len(usable) == 1 {
+		return modelChoice{ToolModel: stripLocalPrefix(usable[0].Model.Name), discoveredModel: usable[0]}, nil
+	}
+	if !deps.isTerminal() {
+		return modelChoice{}, fmt.Errorf("multiple local models available; pass -model NAME: %s", formatModelList(ordered))
+	}
+	picked, err := promptModelChoice(tool, ordered, len(usable), loadLastModel(cfg.StateFile, tool.name), deps.stdin, deps.stderr)
+	if err != nil {
+		return modelChoice{}, err
+	}
+	return modelChoice{ToolModel: stripLocalPrefix(picked.Model.Name), discoveredModel: picked}, nil
+}
+
+func missingModelError(name string, discovered []discoveredModel) error {
+	usable, noTools, _ := partitionChatModels(discovered)
+	available := append(usable, noTools...)
+	if len(available) == 0 {
+		available = discovered
+	}
+	if len(available) == 0 {
+		return fmt.Errorf("model %q not found locally (no local models available)", name)
+	}
+	hint := ""
+	if suggestion := closestModelName(name, available); suggestion != "" {
+		hint = fmt.Sprintf(" (did you mean %s?)", suggestion)
+	}
+	return fmt.Errorf("model %q not found locally%s; available: %s", name, hint, formatModelList(available))
+}
+
+func closestModelName(want string, models []discoveredModel) string {
+	wantLower := strings.ToLower(strings.TrimSpace(want))
+	if wantLower == "" {
+		return ""
+	}
+	best, bestDiff := "", -1
+	for _, item := range models {
+		cand := strings.ToLower(item.Model.Name)
+		if cand == "" || (!strings.Contains(cand, wantLower) && !strings.Contains(wantLower, cand)) {
+			continue
+		}
+		if diff := max(len(cand)-len(wantLower), len(wantLower)-len(cand)); bestDiff < 0 || diff < bestDiff {
+			best, bestDiff = item.Model.Name, diff
+		}
+	}
+	return best
+}
+
+func choiceForExplicitName(name string, aliases map[string]string, discovered []discoveredModel) modelChoice {
+	idx := findModelIndex(name, discovered)
+	if idx < 0 {
+		if target, aliased, _ := policy.ResolveModel(name, policy.Options{Aliases: aliases}); aliased {
+			idx = findModelIndex(stripLocalPrefix(target), discovered)
+		}
+	}
+	if idx >= 0 {
+		return modelChoice{ToolModel: name, discoveredModel: discovered[idx]}
+	}
+	return modelChoice{ToolModel: name}
+}
+
+func findModelIndex(name string, discovered []discoveredModel) int {
+	if name == "" {
+		return -1
+	}
+	fuzzy := -1
+	for i, item := range discovered {
+		if item.Model.Name == name {
+			return i
+		}
+		if fuzzy < 0 && isOllamaFlavor(item.ServerKind) && localinfo.OllamaModelMatch(item.Model.Name, name) {
+			fuzzy = i
+		}
+	}
+	return fuzzy
+}
+
+func claudeAliasTarget(aliases map[string]string) (string, bool) {
+	if target := strings.TrimSpace(aliases["claude-*"]); target != "" {
+		return target, true
+	}
+	var fallback string
+	for _, k := range slices.Sorted(maps.Keys(aliases)) {
+		if strings.HasPrefix(k, "claude-sonnet") {
+			return aliases[k], true
+		}
+		if fallback == "" && strings.HasPrefix(k, "claude-") {
+			fallback = aliases[k]
+		}
+	}
+	return fallback, fallback != ""
+}
+
+func stripLocalPrefix(model string) string {
+	s := strings.TrimSpace(model)
+	if strings.HasPrefix(strings.ToLower(s), "local/") {
+		return strings.TrimSpace(s[len("local/"):])
+	}
+	return s
+}
+
+func formatModelList(models []discoveredModel) string {
+	parts := make([]string, 0, len(models))
+	for _, item := range models {
+		label := item.Model.Name
+		if item.Model.Tools == localinfo.Unsupported {
+			label += " (cannot use tools)"
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func promptModelChoice(tool toolSpec, models []discoveredModel, usableCount int, lastChoice string, in io.Reader, out io.Writer) (discoveredModel, error) {
+	defaultIdx := 1
+	if idx := findModelIndex(lastChoice, models[:usableCount]); idx >= 0 {
+		defaultIdx = idx + 1
+	}
+
+	fmt.Fprintf(out, "Choose a model for %s:\n", tool.name)
+	for i, item := range models {
+		line := fmt.Sprintf("  %d. %s", i+1, item.Model.Name)
+		if n := item.Model.ContextWindow; n >= 1024 && n%1024 == 0 {
+			line += fmt.Sprintf(" (%dk context)", n/1024)
+		} else if n > 0 {
+			line += fmt.Sprintf(" (%d context)", n)
+		}
+		if item.Model.Tools == localinfo.Unsupported {
+			line += " (cannot use tools)"
+		}
+		if i+1 == defaultIdx {
+			line += " [default]"
+		}
+		fmt.Fprintln(out, line)
+	}
+
+	scanner := bufio.NewScanner(in)
+	for range 5 {
+		fmt.Fprintf(out, "Model [%d]: ", defaultIdx)
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return discoveredModel{}, fmt.Errorf("read model selection: %w", err)
+			}
+			return discoveredModel{}, errors.New("no model selected (pass -model NAME)")
+		}
+		reply := strings.TrimSpace(scanner.Text())
+		if reply == "" {
+			return models[defaultIdx-1], nil
+		}
+		if n, err := strconv.Atoi(reply); err == nil && n >= 1 && n <= len(models) {
+			return models[n-1], nil
+		}
+		if idx := findModelIndex(reply, models); idx >= 0 {
+			return models[idx], nil
+		}
+		fmt.Fprintf(out, "Enter a number from 1 to %d.\n", len(models))
+	}
+	return discoveredModel{}, errors.New("invalid model selection (pass -model NAME)")
+}
+
+func buildToolInvocation(tool toolSpec, toolPath string, toolArgs []string, proxyRootURL, proxyToken string, choice modelChoice, deps runtimeDeps) toolInvocation {
+	product := brand.Active()
+	inv := toolInvocation{Path: toolPath, Stdin: deps.stdin, Stdout: deps.stdout, Stderr: deps.stderr}
+	base := strings.TrimRight(proxyRootURL, "/")
+
+	if tool.name == "claude" {
+		set := map[string]string{
+			"ANTHROPIC_BASE_URL":                       base,
+			"ANTHROPIC_AUTH_TOKEN":                     proxyToken,
+			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		}
+		if choice.ToolModel != "" {
+			for _, k := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"} {
+				set[k] = choice.ToolModel
+			}
+		}
+		if choice.Model.ContextWindow > 0 {
+			set["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = strconv.Itoa(choice.Model.ContextWindow)
+		}
+		inv.Args = slices.Clone(toolArgs)
+		inv.Env = buildChildEnv(deps.environ(), set, "ANTHROPIC_API_KEY", "TRUSTEDROUTER_API_KEY")
+		return inv
+	}
+
+	envKey := brand.Env("ALLROUTER_TOKEN")
+	providerDef := fmt.Sprintf("model_providers.%s={name=%s,base_url=%s,env_key=%s,wire_api=%s}",
+		tomlKey(product.Slug), tomlString(product.Name), tomlString(base+"/v1"), tomlString(envKey), tomlString("responses"))
+	inv.Args = []string{"-c", "model_provider=" + tomlString(product.Slug), "-c", providerDef}
+	if choice.Model.ContextWindow > 0 {
+		inv.Args = append(inv.Args, "-c", fmt.Sprintf("model_context_window=%d", choice.Model.ContextWindow))
+	}
+	if choice.ToolModel != "" {
+		inv.Args = append(inv.Args, "-m", choice.ToolModel)
+	}
+	inv.Args = append(inv.Args, toolArgs...)
+	inv.Env = buildChildEnv(deps.environ(), map[string]string{envKey: proxyToken}, "TRUSTEDROUTER_API_KEY")
+	return inv
+}
+
+func buildChildEnv(base []string, set map[string]string, remove ...string) []string {
+	out := make([]string, 0, len(base)+len(set))
+	for _, entry := range base {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			if _, replaced := set[key]; replaced || slices.Contains(remove, key) {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for _, k := range slices.Sorted(maps.Keys(set)) {
+		out = append(out, k+"="+set[k])
+	}
+	return out
+}
+
+func printLaunchSummary(w io.Writer, tool toolSpec, cfg config.Config, reusing bool, proxyRootURL string, locals []localBannerInfo, choice modelChoice, hasCloud bool) {
+	slug := brand.Active().Slug
+	if choice.CloudOnly {
+		modelPart := ""
+		if choice.ToolModel != "" {
+			modelPart = fmt.Sprintf(" (model %s)", choice.ToolModel)
+		}
+		fmt.Fprintf(w, "%s: no local server found; running on cloud (%s) via %s%s\n", slug, cloudDisplay(cfg), proxyRootURL, modelPart)
+		return
+	}
+
+	where := proxyRootURL
+	if reusing {
+		where = "running proxy at " + proxyRootURL
+	}
+	if choice.ServerKind != "" && choice.ServerURL != "" {
+		where += fmt.Sprintf(" -> %s (%s)", choice.ServerKind, choice.ServerURL)
+	} else if len(locals) > 0 {
+		where += fmt.Sprintf(" -> %s (%s)", locals[0].Flavor, locals[0].URL)
+	}
+
+	var warnLine, noteLine string
+	if choice.Model.ContextWindow > 0 && choice.Model.ContextWindow < minRecommendedContext {
+		warnLine = fmt.Sprintf("warning: context window is %d tokens (< 32k; %s needs more) — %s",
+			choice.Model.ContextWindow, tool.name, contextRaiseHint(choice.ServerKind, choice.Model.Name, choice.Model.MaxContextWindow))
+	}
+	opts := policy.Options{Aliases: cfg.Aliases, BurstFallbackModel: cfg.BurstFallbackModel}
+	if _, _, canCloud := policy.ResolveModel(choice.ToolModel, opts); hasCloud && choice.ToolModel != "" && !canCloud {
+		noteLine = fmt.Sprintf("note: long or failed requests stay local for %s; pass -burst-fallback-model to burst to cloud", choice.ToolModel)
+	}
+
+	ctxDesc := formatContextSummary(choice.Model)
+	// Keep pre-launch stderr output to at most three lines even when both notes fire.
+	if warnLine != "" && noteLine != "" {
+		fmt.Fprintf(w, "%s: %s | model %s (%s)\n%s\n%s\n", slug, where, choice.ToolModel, ctxDesc, noteLine, warnLine)
+		return
+	}
+	fmt.Fprintf(w, "%s: %s\nmodel: %s (%s)\n", slug, where, choice.ToolModel, ctxDesc)
+	if extra := warnLine + noteLine; extra != "" {
+		fmt.Fprintln(w, extra)
+	}
+}
+
+func printRunSavings(w io.Writer, before, after proxy.SavingsTotals) {
+	deltaSaved := after.SavedUSDMicro - before.SavedUSDMicro
+	if deltaSaved <= 0 {
+		return
+	}
+	line := fmt.Sprintf("%s: saved $%s this run", brand.Active().Slug, formatUSDCompact(deltaSaved))
+	if after.TopReference != "" && after.TopReference != "none" {
+		line += fmt.Sprintf(" (ref: %s)", after.TopReference)
+	}
+	if deltaCloud := after.CloudSpendUSDMicro - before.CloudSpendUSDMicro; deltaCloud > 0 {
+		line += fmt.Sprintf(", cloud spend $%s", formatUSDCompact(deltaCloud))
+	}
+	fmt.Fprintln(w, line)
+}
+
+func formatContextSummary(m localinfo.Model) string {
+	switch {
+	case m.ContextWindow > 0 && m.MaxContextWindow > 0 && m.MaxContextWindow != m.ContextWindow:
+		return fmt.Sprintf("%d token context, max %d", m.ContextWindow, m.MaxContextWindow)
+	case m.ContextWindow > 0:
+		return fmt.Sprintf("%d token context", m.ContextWindow)
+	case m.MaxContextWindow > 0:
+		return fmt.Sprintf("context unknown, max %d", m.MaxContextWindow)
+	default:
+		return "context unknown"
+	}
+}
+
+func formatUSDCompact(micro int64) string {
+	prec := 6
+	if micro >= 10_000 {
+		prec = 2
+	} else if micro >= 100 {
+		prec = 4
+	}
+	return fmt.Sprintf("%.*f", prec, float64(micro)/1_000_000)
+}
+
+func contextRaiseHint(serverKind, modelName string, maxCtx int) string {
+	if maxCtx > 0 && maxCtx < minRecommendedContext {
+		return fmt.Sprintf("model supports at most %d tokens; choose a model with at least 32k context", maxCtx)
+	}
+	target := min(65536, maxCtx)
+	if target < minRecommendedContext {
+		target = 65536
+	}
+	switch strings.ToLower(strings.TrimSpace(serverKind)) {
+	case "ollama":
+		return fmt.Sprintf("restart Ollama with OLLAMA_CONTEXT_LENGTH=%d (or set PARAMETER num_ctx %d in a Modelfile)", target, target)
+	case "llama.cpp", "llamacpp":
+		return fmt.Sprintf("restart llama-server with -c %d", target)
+	case "lm studio", "lmstudio":
+		if modelName != "" {
+			return fmt.Sprintf("raise Context Length in LM Studio (or run: lms load %s --context-length %d)", modelName, target)
+		}
+		return fmt.Sprintf("raise Context Length to %d in LM Studio", target)
+	case "vllm":
+		return fmt.Sprintf("restart vLLM with --max-model-len %d", target)
+	default:
+		return fmt.Sprintf("raise the server's context window to at least %d", target)
+	}
+}
+
+func isOllamaFlavor(kind string) bool { return strings.EqualFold(strings.TrimSpace(kind), "ollama") }
+
+var tomlEscapes = map[rune]string{
+	'\b': `\b`, '\t': `\t`, '\n': `\n`, '\f': `\f`, '\r': `\r`, '"': `\"`, '\\': `\\`,
+}
+
+// tomlString encodes s as a TOML 1.0 basic string.
+func tomlString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		if esc, ok := tomlEscapes[r]; ok {
+			b.WriteString(esc)
+		} else if r < 0x20 || r == 0x7f {
+			fmt.Fprintf(&b, `\u%04X`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// tomlKey encodes a TOML key, keeping simple ASCII bare keys unquoted.
+func tomlKey(s string) string {
+	if s == "" || strings.ContainsFunc(s, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_')
+	}) {
+		return tomlString(s)
+	}
+	return s
+}
