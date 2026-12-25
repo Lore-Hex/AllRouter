@@ -1,12 +1,14 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,6 +40,8 @@ const (
 	envStateFile           = "ALLROUTER_STATE_FILE"
 	envConfigFile          = "ALLROUTER_CONFIG_FILE"
 	envCloud               = "ALLROUTER_CLOUD"
+	envVerifyCloud         = "ALLROUTER_VERIFY_CLOUD"
+	envCloudImage          = "ALLROUTER_CLOUD_IMAGE"
 	envMaxCloudSpend       = "ALLROUTER_MAX_CLOUD_SPEND"
 	envSSEBatchWindow      = "ALLROUTER_SSE_BATCH_WINDOW"
 	envSSEBatchMaxBytes    = "ALLROUTER_SSE_BATCH_MAX_BYTES"
@@ -77,6 +81,14 @@ const (
 	CloudOff      CloudMode = "off"
 )
 
+// VerifyCloudMode controls when cloud inference requires an attested connection.
+type VerifyCloudMode string
+
+const (
+	VerifyCloudAuto   VerifyCloudMode = "auto"
+	VerifyCloudAlways VerifyCloudMode = "always"
+)
+
 // Config is the complete runtime configuration for one proxy process.
 type Config struct {
 	Listen string
@@ -98,6 +110,8 @@ type Config struct {
 	StateFile            string
 	ConfigFile           string
 	Cloud                CloudMode
+	VerifyCloud          VerifyCloudMode
+	CloudImages          []string
 	MaxCloudSpendMicro   int64
 	SSEBatchWindow       time.Duration
 	SSEBatchMaxBytes     int
@@ -185,7 +199,9 @@ func ParseWithOptions(args []string, lookupEnv func(string) (string, bool), outp
 	fs.StringVar(&cfg.SavingsReference, "savings-reference", cfg.SavingsReference, "TrustedRouter model id used as the counterfactual savings price when no alias/request price applies")
 	fs.StringVar(&cfg.StateFile, "state-file", cfg.StateFile, "state file path; empty disables persistence")
 	fs.StringVar(&cfg.ConfigFile, "config-file", cfg.ConfigFile, "runtime config file path; empty disables UI persistence")
-	fs.Var(cloudModeValue{value: &cfg.Cloud}, "cloud", "cloud egress mode: auto, explicit, or off")
+	fs.Var(enumFlag(&cfg.Cloud, "-cloud must be one of auto, explicit, off", CloudAuto, CloudExplicit, CloudOff), "cloud", "cloud egress mode: auto, explicit, or off")
+	fs.Var(enumFlag(&cfg.VerifyCloud, "-verify-cloud must be one of auto, always", VerifyCloudAuto, VerifyCloudAlways), "verify-cloud", "verified cloud connection mode: auto or always")
+	fs.Var(&cloudImageListValue{values: &cfg.CloudImages}, "cloud-image", "accepted cloud gateway image digest (sha256:...); repeat or separate with commas")
 	fs.Var(usdMicroValue{value: &cfg.MaxCloudSpendMicro}, "max-cloud-spend", "maximum cloud spend in USD per UTC day; 0 disables the cap")
 	fs.DurationVar(&cfg.SSEBatchWindow, "sse-batch-window", cfg.SSEBatchWindow, "coalesce streamed chat SSE content chunks within this window to cut egress bytes (useful when exposed over ngrok/WAN); 0 disables")
 	fs.IntVar(&cfg.SSEBatchMaxBytes, "sse-batch-max-bytes", cfg.SSEBatchMaxBytes, "max buffered content bytes before a coalesced SSE chunk is flushed")
@@ -224,6 +240,7 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 		StateFile:           defaultStateFile(lookupEnv),
 		ConfigFile:          defaultConfigFile(lookupEnv),
 		Cloud:               CloudAuto,
+		VerifyCloud:         VerifyCloudAuto,
 		SSEBatchMaxBytes:    4096,
 	}
 
@@ -320,8 +337,18 @@ func defaultsFromEnv(lookupEnv func(string) (string, bool)) (Config, error) {
 		cfg.ConfigFile = value
 	}
 	if value, ok := lookupEnv(envCloud); ok {
-		if err := parseCloudMode(value, &cfg.Cloud); err != nil {
+		if err := enumFlag(&cfg.Cloud, "-cloud must be one of auto, explicit, off", CloudAuto, CloudExplicit, CloudOff).Set(value); err != nil {
 			return Config{}, fmt.Errorf("%s: %w", envCloud, err)
+		}
+	}
+	if value, ok := lookupEnv(envVerifyCloud); ok {
+		if err := enumFlag(&cfg.VerifyCloud, "-verify-cloud must be one of auto, always", VerifyCloudAuto, VerifyCloudAlways).Set(value); err != nil {
+			return Config{}, fmt.Errorf("%s: %w", envVerifyCloud, err)
+		}
+	}
+	if value, ok := lookupEnv(envCloudImage); ok && strings.TrimSpace(value) != "" {
+		if err := (&cloudImageListValue{values: &cfg.CloudImages}).Set(value); err != nil {
+			return Config{}, fmt.Errorf("%s: %w", envCloudImage, err)
 		}
 	}
 	if value, ok := lookupEnv(envMaxCloudSpend); ok {
@@ -351,8 +378,8 @@ func validate(cfg Config, allowInsecureListen bool) error {
 	if cfg.LocalSlowAfter < 0 {
 		return errors.New("-local-slow-after must not be negative")
 	}
-	if err := validateCloudMode(cfg.Cloud); err != nil {
-		return err
+	if cfg.VerifyCloud == VerifyCloudAlways && !IsTrustedRouterBaseURL(cfg.TRBaseURL) {
+		return errors.New("-verify-cloud=always requires TrustedRouter's own -tr-base-url")
 	}
 	if cfg.MaxCloudSpendMicro < 0 {
 		return errors.New("-max-cloud-spend must not be negative")
@@ -627,37 +654,79 @@ func parseAliasPair(value string) (string, string, error) {
 	return from, to, nil
 }
 
-type cloudModeValue struct {
-	value *CloudMode
+type enumValue[T ~string] struct {
+	value   *T
+	allowed []T
+	errMsg  string
 }
 
-func (v cloudModeValue) String() string {
+func enumFlag[T ~string](dst *T, errMsg string, allowed ...T) enumValue[T] {
+	return enumValue[T]{value: dst, allowed: allowed, errMsg: errMsg}
+}
+
+func (v enumValue[T]) String() string {
 	if v.value == nil {
 		return ""
 	}
 	return string(*v.value)
 }
 
-func (v cloudModeValue) Set(value string) error {
-	return parseCloudMode(value, v.value)
-}
-
-func parseCloudMode(value string, dst *CloudMode) error {
-	mode := CloudMode(strings.ToLower(strings.TrimSpace(value)))
-	if err := validateCloudMode(mode); err != nil {
-		return err
+func (v enumValue[T]) Set(value string) error {
+	mode := T(strings.ToLower(strings.TrimSpace(value)))
+	if !slices.Contains(v.allowed, mode) {
+		return errors.New(v.errMsg)
 	}
-	*dst = mode
+	*v.value = mode
 	return nil
 }
 
-func validateCloudMode(mode CloudMode) error {
-	switch mode {
-	case CloudAuto, CloudExplicit, CloudOff:
-		return nil
-	default:
-		return fmt.Errorf("-cloud must be one of auto, explicit, off")
+// cloudImageListValue collects -cloud-image flags. The first flag replaces any
+// value from the environment and later ones add to it.
+type cloudImageListValue struct {
+	values *[]string
+	seen   bool
+}
+
+func (v *cloudImageListValue) String() string {
+	if v == nil || v.values == nil {
+		return ""
 	}
+	return strings.Join(*v.values, ",")
+}
+
+func (v *cloudImageListValue) Set(value string) error {
+	next := *v.values
+	if !v.seen {
+		next = nil
+	}
+	for _, part := range strings.Split(value, ",") {
+		pin := strings.ToLower(strings.TrimSpace(part))
+		digest, ok := strings.CutPrefix(pin, "sha256:")
+		if _, err := hex.DecodeString(digest); !ok || len(digest) != 64 || err != nil {
+			return fmt.Errorf("-cloud-image %q must be sha256:<64 hex characters>", strings.TrimSpace(part))
+		}
+		if !slices.Contains(next, pin) {
+			next = append(next, pin)
+		}
+	}
+	*v.values = next
+	v.seen = true
+	return nil
+}
+
+// IsTrustedRouterBaseURL reports whether rawURL addresses TrustedRouter's own
+// HTTPS inference gateway. Empty uses the SDK's default TrustedRouter URL.
+func IsTrustedRouterBaseURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "api.trustedrouter.com" || host == "api.allyrouter.com" || host == "api.uptimerouter.com" || strings.HasSuffix(host, ".trustedrouter.com")
 }
 
 type usdMicroValue struct {

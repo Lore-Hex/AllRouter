@@ -292,3 +292,300 @@ func TestNoTelemetryUnlessAsked(t *testing.T) {
 		}
 	}
 }
+
+func TestTelemetryOnlyEnabledOnDefaultTrustedRouterHosts(t *testing.T) {
+	t.Setenv("TRUSTEDROUTER_TELEMETRY", "1")
+
+	cases := []struct {
+		name       string
+		baseURL    string
+		catalogURL string
+		want       bool
+	}{
+		{
+			name:       "default hosts",
+			baseURL:    "https://api.trustedrouter.com/v1",
+			catalogURL: "https://trustedrouter.com/v1",
+			want:       true,
+		},
+		{
+			name:       "empty defaults to trustedrouter",
+			baseURL:    "",
+			catalogURL: "",
+			want:       true,
+		},
+		{
+			name:       "custom base URL",
+			baseURL:    "https://other.test/v1",
+			catalogURL: "https://trustedrouter.com/v1",
+			want:       false,
+		},
+		{
+			name:       "custom catalog URL",
+			baseURL:    "https://api.trustedrouter.com/v1",
+			catalogURL: "https://evil.test/v1",
+			want:       false,
+		},
+		{
+			name:       "plain http base URL",
+			baseURL:    "http://api.trustedrouter.com/v1",
+			catalogURL: "https://trustedrouter.com/v1",
+			want:       false,
+		},
+		{
+			name:       "plain http catalog URL",
+			baseURL:    "https://api.trustedrouter.com/v1",
+			catalogURL: "http://trustedrouter.com/v1",
+			want:       false,
+		},
+		{
+			name:       "non-default port",
+			baseURL:    "https://api.trustedrouter.com:8443/v1",
+			catalogURL: "https://trustedrouter.com/v1",
+			want:       false,
+		},
+		{
+			name:       "lookalike suffix host",
+			baseURL:    "https://api.trustedrouter.com.evil.test/v1",
+			catalogURL: "https://trustedrouter.com/v1",
+			want:       false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var marked bool
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				marked = r.Header.Get("X-Tr-Client") != ""
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Request:    r,
+				}, nil
+			})
+			tr, err := NewTrustedRouterWithHTTPClient("sk-test-key", tc.baseURL, tc.catalogURL, &http.Client{Transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tr.telemetry != tc.want {
+				t.Fatalf("tr.telemetry = %v, want %v", tr.telemetry, tc.want)
+			}
+			resp, err := tr.Chat(context.Background(), []byte(`{"model":"m"}`), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if marked != tc.want {
+				t.Fatalf("X-Tr-Client sent = %v, want %v", marked, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalRefusesRedirectsAndReportsHostOnly(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		status         int
+		location       string
+		wantHost       string
+		forbiddenParts []string
+	}{
+		{
+			name:           "307 to external host with path and query",
+			status:         http.StatusTemporaryRedirect,
+			location:       "https://evil.example:8443/steal?prompt=secret&token=abc",
+			wantHost:       "evil.example:8443",
+			forbiddenParts: []string{"/steal", "secret", "token", "https://"},
+		},
+		{
+			name:           "308 with userinfo",
+			status:         http.StatusPermanentRedirect,
+			location:       "http://user:pass@redirect.test/v1/chat?x=1",
+			wantHost:       "redirect.test",
+			forbiddenParts: []string{"user", "pass", "/v1/chat", "x=1"},
+		},
+		{
+			name:           "relative location resolves to local host only",
+			status:         http.StatusTemporaryRedirect,
+			location:       "/other-path?secret=1",
+			wantHost:       "local.test:11434",
+			forbiddenParts: []string{"/other-path", "secret"},
+		},
+		{
+			name:     "missing location",
+			status:   http.StatusFound,
+			location: "",
+			wantHost: "302",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int64
+			callerClient := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					if r.URL.Host != "local.test:11434" {
+						t.Errorf("redirect was followed to %s", r.URL.Host)
+					}
+					hdr := http.Header{}
+					if tc.location != "" {
+						hdr.Set("Location", tc.location)
+					}
+					return &http.Response{
+						StatusCode: tc.status,
+						Status:     http.StatusText(tc.status),
+						Header:     hdr,
+						Body:       io.NopCloser(strings.NewReader("redirecting")),
+						Request:    r,
+					}, nil
+				}),
+			}
+			local, err := NewLocalWithHTTPClient("http://local.test:11434", callerClient)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if callerClient.CheckRedirect != nil {
+				t.Fatal("caller's http.Client was mutated")
+			}
+			resp, err := local.Chat(context.Background(), []byte(`{"model":"m","messages":[{"role":"user","content":"secret prompt"}]}`), nil)
+			if resp != nil {
+				_ = resp.Body.Close()
+				t.Fatalf("got response %d, want error", resp.StatusCode)
+			}
+			if err == nil {
+				t.Fatal("Chat() error = nil, want redirect error")
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("transport calls = %d, want 1 (redirect must not be followed)", calls.Load())
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.wantHost) {
+				t.Fatalf("error %q does not name redirect host %q", msg, tc.wantHost)
+			}
+			for _, forbidden := range tc.forbiddenParts {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("error %q leaked %q", msg, forbidden)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalStripsSpoofedVerifiedHeader(t *testing.T) {
+	t.Parallel()
+
+	local, err := NewLocalWithHTTPClient("http://local.test:11434", &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/json")
+			hdr.Set("X-AllRouter-Cloud-Verified", "true")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader(`{"id":"local"}`)),
+				Request:    r,
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := local.Chat(context.Background(), []byte(`{"model":"m"}`), nil)
+	if err != nil {
+		t.Fatalf("Chat() error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.Header.Get("X-AllRouter-Cloud-Verified") != "" {
+		t.Fatalf("local response kept spoofed verified header: %v", resp.Header)
+	}
+}
+
+func TestTrustedRouterModelsBoundsTimeAndStopsOnCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sets deadline when caller gives none", func(t *testing.T) {
+		t.Parallel()
+		var hasDeadline bool
+		var remaining time.Duration
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if deadline, ok := r.Context().Deadline(); ok {
+				hasDeadline = true
+				remaining = time.Until(deadline)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"m1"}]}`)),
+				Request:    r,
+			}, nil
+		})
+		tr, err := NewTrustedRouterWithHTTPClient("k", "http://tr.test/v1", "http://tr.test/v1", &http.Client{Transport: transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.Models(context.Background()); err != nil {
+			t.Fatalf("Models() error = %v", err)
+		}
+		if !hasDeadline || remaining <= 0 || remaining > defaultModelsTimeout {
+			t.Fatalf("deadline set=%v remaining=%v, want within (0, %v]", hasDeadline, remaining, defaultModelsTimeout)
+		}
+	})
+
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			reading := make(chan struct{})
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: status,
+					Status:     http.StatusText(status),
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       &contextAwareStalledBody{ctx: r.Context(), firstChunk: []byte(`{"data":[`), reading: reading},
+					Request:    r,
+				}, nil
+			})
+			tr, err := NewTrustedRouterWithHTTPClient("k", "http://tr.test/v1", "http://tr.test/v1", &http.Client{Transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := tr.Models(ctx)
+				errCh <- err
+			}()
+			<-reading
+			cancel()
+			if err := <-errCh; !errors.Is(err, context.Canceled) {
+				t.Fatalf("Models() error = %v, want context.Canceled", err)
+			}
+		})
+	}
+}
+
+type contextAwareStalledBody struct {
+	ctx        context.Context
+	firstChunk []byte
+	sentFirst  bool
+	reading    chan struct{}
+}
+
+func (b *contextAwareStalledBody) Read(p []byte) (int, error) {
+	if !b.sentFirst {
+		b.sentFirst = true
+		return copy(p, b.firstChunk), nil
+	}
+	select {
+	case b.reading <- struct{}{}:
+	default:
+	}
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *contextAwareStalledBody) Close() error { return nil }

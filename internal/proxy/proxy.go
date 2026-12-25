@@ -103,7 +103,13 @@ func New(cfg config.Config) (*Server, error) {
 	var tr *upstream.TrustedRouter
 	if cfg.HasTrustedRouter() {
 		var err error
-		tr, err = upstream.NewTrustedRouter(cfg.TRAPIKey, cfg.TRBaseURL, cfg.TRCatalogURL)
+		tr, err = upstream.NewTrustedRouterWithOptions(upstream.TrustedRouterOptions{
+			APIKey:      cfg.TRAPIKey,
+			BaseURL:     cfg.TRBaseURL,
+			CatalogURL:  cfg.TRCatalogURL,
+			VerifyCloud: cfg.VerifyCloud,
+			CloudImages: cfg.CloudImages,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("trustedrouter upstream: %w", err)
 		}
@@ -347,7 +353,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			logf("anthropic: unsupported message roles=%q", roles)
 		}
 		t := messagesTranslation
-		t.request = func([]byte) ([]byte, error) {
+		t.request = func([]byte) ([]byte, reply, error) {
 			return messagesTranslation.request(translateBody)
 		}
 		s.serveLocal(w, r, decision, nativeBody, localEndpoint{
@@ -430,10 +436,13 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		writeErr(w, policy.RouteLocal, reason, http.StatusTooManyRequests, "local_overloaded", "TrustedRouter is not configured", "rate_limit_error")
 		return
 	}
-	cloudBody := body
+	cloudBody, err := policy.NormalizeCloudProvider(body)
+	if err != nil {
+		writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
+		return
+	}
 	if endpointSupportsModelFallback(endpoint) {
-		var err error
-		cloudBody, err = policy.AddFallbackModels(body, s.currentBackupModels())
+		cloudBody, err = policy.AddFallbackModels(cloudBody, s.currentBackupModels())
 		if err != nil {
 			writeErr(w, policy.RouteTrustedRouter, reason, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
 			return
@@ -651,6 +660,9 @@ func modelCandidates(model string) []string {
 
 func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, route policy.Route, reason policy.Reason, requestStream bool, endpoint endpointFamily, decision policy.Decision) {
 	s.stats.countEndpointRoute(endpoint, route)
+	if route == policy.RouteTrustedRouter && resp.Header.Get(brand.Header("Cloud-Verified")) == "true" {
+		s.stats.cloudVerified.Add(1)
+	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	setRouteHeaders(w, route, reason)
 
@@ -1255,6 +1267,7 @@ type stats struct {
 	catalogErrors         expvar.Int
 	cloudBlockedBudget    expvar.Int
 	cloudBlockedMode      expvar.Int
+	cloudVerified         expvar.Int
 	routes                routeStats
 	chatRoutes            routeStats
 	embeddingRoutes       routeStats
@@ -1330,6 +1343,7 @@ func (s *stats) snapshot() map[string]any {
 		"catalog_errors":          s.catalogErrors.Value(),
 		"cloud_blocked_budget":    s.cloudBlockedBudget.Value(),
 		"cloud_blocked_mode":      s.cloudBlockedMode.Value(),
+		"cloud_verified":          s.cloudVerified.Value(),
 		"routes":                  s.routes.snapshot(),
 		"endpoint_routes": map[string]any{
 			string(endpointChatCompletions): s.chatRoutes.snapshot(),

@@ -97,7 +97,7 @@ func TestParseValidationAndUsage(t *testing.T) {
 	if _, err := Parse([]string{"-h"}, envLookup(nil), &usage); err == nil {
 		t.Fatal("Parse(-h) error = nil, want flag.ErrHelp")
 	}
-	for _, want := range []string{"-listen", "ALLROUTER_LOCAL_URL", "TRUSTEDROUTER_API_KEY", "ALLROUTER_TR_CATALOG_URL", "ALLROUTER_LOCAL_SLOW_AFTER", "ALLROUTER_BURST_ON_ERROR", "ALLROUTER_BURST_FALLBACK_MODEL", "ALLROUTER_PRESET", "ALLROUTER_BACKUP_MODELS", "ALLROUTER_ALIASES", "ALLROUTER_SAVINGS_REFERENCE", "ALLROUTER_STATE_FILE", "ALLROUTER_CONFIG_FILE", "ALLROUTER_CLOUD", "ALLROUTER_MAX_CLOUD_SPEND", "ALLROUTER_SSE_BATCH_WINDOW", "ALLROUTER_SSE_BATCH_MAX_BYTES", "-no-autodetect", "-version"} {
+	for _, want := range []string{"-listen", "ALLROUTER_LOCAL_URL", "TRUSTEDROUTER_API_KEY", "ALLROUTER_TR_CATALOG_URL", "ALLROUTER_LOCAL_SLOW_AFTER", "ALLROUTER_BURST_ON_ERROR", "ALLROUTER_BURST_FALLBACK_MODEL", "ALLROUTER_PRESET", "ALLROUTER_BACKUP_MODELS", "ALLROUTER_ALIASES", "ALLROUTER_SAVINGS_REFERENCE", "ALLROUTER_STATE_FILE", "ALLROUTER_CONFIG_FILE", "ALLROUTER_CLOUD", "ALLROUTER_VERIFY_CLOUD", "ALLROUTER_CLOUD_IMAGE", "ALLROUTER_MAX_CLOUD_SPEND", "ALLROUTER_SSE_BATCH_WINDOW", "ALLROUTER_SSE_BATCH_MAX_BYTES", "-no-autodetect", "-version"} {
 		if !strings.Contains(usage.String(), want) {
 			t.Fatalf("usage missing %q:\n%s", want, usage.String())
 		}
@@ -394,5 +394,90 @@ func envLookup(values map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		value, ok := values[key]
 		return value, ok
+	}
+}
+
+func TestParseVerifyCloudAndCloudImages(t *testing.T) {
+	t.Parallel()
+
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	digestUpper := "SHA256:" + strings.Repeat("C", 64)
+	digestC := "sha256:" + strings.Repeat("c", 64)
+
+	cfg, err := Parse(nil, envLookup(nil), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("Parse(defaults) error = %v", err)
+	}
+	if cfg.VerifyCloud != VerifyCloudAuto || len(cfg.CloudImages) != 0 {
+		t.Fatalf("defaults = %q %v, want auto nil", cfg.VerifyCloud, cfg.CloudImages)
+	}
+
+	cfg, err = Parse(nil, envLookup(map[string]string{
+		envVerifyCloud: "always",
+		envCloudImage:  digestA + ", " + digestUpper,
+	}), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("Parse(env) error = %v", err)
+	}
+	if cfg.VerifyCloud != VerifyCloudAlways || strings.Join(cfg.CloudImages, ",") != digestA+","+digestC {
+		t.Fatalf("env parse = %q %v", cfg.VerifyCloud, cfg.CloudImages)
+	}
+
+	// Repeating -cloud-image replaces env and appends comma-separated entries.
+	cfg, err = Parse([]string{
+		"-verify-cloud", "always",
+		"-cloud-image", digestB + "," + digestA,
+		"-cloud-image", digestUpper,
+		"-cloud-image", digestB,
+	}, envLookup(map[string]string{
+		envCloudImage: "sha256:" + strings.Repeat("9", 64),
+	}), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("Parse(flags) error = %v", err)
+	}
+	if got, want := strings.Join(cfg.CloudImages, ","), digestB+","+digestA+","+digestC; got != want {
+		t.Fatalf("CloudImages = %q, want %q", got, want)
+	}
+
+	// -verify-cloud=always requires TrustedRouter's own HTTPS base URL.
+	for _, allowed := range []string{
+		"https://api.trustedrouter.com/v1",
+		"https://api.trustedrouter.com:443/v1",
+		"https://api.allyrouter.com/v1",
+		"https://api.uptimerouter.com/v1",
+		"https://verified.trustedrouter.com/v1",
+	} {
+		if _, err := Parse([]string{"-verify-cloud=always", "-tr-base-url", allowed}, envLookup(nil), &bytes.Buffer{}); err != nil {
+			t.Errorf("-verify-cloud=always with %q: unexpected error = %v", allowed, err)
+		}
+	}
+	for _, rejected := range []string{
+		"https://example.com/v1",
+		"http://api.trustedrouter.com/v1",
+		"https://api.trustedrouter.com:8443/v1",
+		"https://user@api.trustedrouter.com/v1",
+		"https://api.trustedrouter.com.evil.test/v1",
+		"https://eviltrustedrouter.com/v1",
+	} {
+		if _, err := Parse([]string{"-verify-cloud=always", "-tr-base-url", rejected}, envLookup(nil), &bytes.Buffer{}); err == nil {
+			t.Errorf("-verify-cloud=always with %q succeeded, want error", rejected)
+		}
+		if _, err := Parse([]string{"-verify-cloud=auto", "-tr-base-url", rejected}, envLookup(nil), &bytes.Buffer{}); err != nil {
+			t.Errorf("-verify-cloud=auto with %q failed at startup: %v", rejected, err)
+		}
+	}
+
+	for _, badArgs := range [][]string{
+		{"-verify-cloud", "never"},
+		{"-verify-cloud", ""},
+		{"-cloud-image", ""},
+		{"-cloud-image", "not-a-digest"},
+		{"-cloud-image", "sha256:abcd"},
+		{"-cloud-image", "sha256:" + strings.Repeat("z", 64)},
+	} {
+		if _, err := Parse(badArgs, envLookup(nil), &bytes.Buffer{}); err == nil {
+			t.Errorf("Parse(%v) succeeded, want validation error", badArgs)
+		}
 	}
 }

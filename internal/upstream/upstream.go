@@ -14,12 +14,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/AllRouter/internal/brand"
+	"github.com/Lore-Hex/AllRouter/internal/config"
 	trustedrouter "github.com/Lore-Hex/trusted-router-go"
 )
 
-// localDialTimeout bounds dead local-rig SYN attempts so saturated local routes
-// free AllRouter slots quickly instead of waiting on OS TCP defaults.
-const localDialTimeout = 3 * time.Second
+const (
+	// localDialTimeout bounds dead local-rig SYN attempts so saturated local routes
+	// free AllRouter slots quickly instead of waiting on OS TCP defaults.
+	localDialTimeout     = 3 * time.Second
+	defaultModelsTimeout = 10 * time.Second
+)
 
 // Local is an OpenAI-compatible local upstream.
 type Local struct {
@@ -33,29 +38,28 @@ func NewLocal(rawBaseURL string) (*Local, error) {
 }
 
 // NewLocalWithHTTPClient constructs a local upstream with a caller-supplied
-// client. A nil client installs the production pooled transport.
+// client. Local clients never follow redirects so prompts cannot be replayed elsewhere.
 func NewLocalWithHTTPClient(rawBaseURL string, client *http.Client) (*Local, error) {
 	baseURL, err := NormalizeOpenAIBase(rawBaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if client == nil {
-		client = &http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: localDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
-				MaxIdleConns:          128,
-				MaxIdleConnsPerHost:   64,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: time.Second,
-			},
+	var protected http.Client
+	if client != nil {
+		protected = *client
+	} else {
+		protected.Transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: localDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
 		}
 	}
-	return &Local{
-		baseURL: baseURL,
-		client:  client,
-	}, nil
+	protected.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Local{baseURL: baseURL, client: &protected}, nil
 }
 
 // NormalizeOpenAIBase returns a base URL that ends in /v1 exactly once.
@@ -71,8 +75,7 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return "", fmt.Errorf("local base URL must include scheme and host")
 	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
+	parsed.RawQuery, parsed.Fragment = "", ""
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	if parsed.Path == "" {
 		parsed.Path = "/v1"
@@ -85,22 +88,16 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 // BaseURL returns the normalized base URL, ending in /v1.
 func (l *Local) BaseURL() string { return l.baseURL }
 
-// Post forwards a request to a path under the server's API root.
+// Post, Chat, Embeddings, and Models forward requests under the local /v1 root.
 func (l *Local) Post(ctx context.Context, path string, body []byte, inbound http.Header) (*http.Response, error) {
 	return l.do(ctx, http.MethodPost, path, bytes.NewReader(body), inbound)
 }
-
-// Chat forwards a chat completions request to local /v1/chat/completions.
 func (l *Local) Chat(ctx context.Context, body []byte, inbound http.Header) (*http.Response, error) {
 	return l.do(ctx, http.MethodPost, "/chat/completions", bytes.NewReader(body), inbound)
 }
-
-// Embeddings forwards an embeddings request to local /v1/embeddings.
 func (l *Local) Embeddings(ctx context.Context, body []byte, inbound http.Header) (*http.Response, error) {
 	return l.do(ctx, http.MethodPost, "/embeddings", bytes.NewReader(body), inbound)
 }
-
-// Models fetches local /v1/models.
 func (l *Local) Models(ctx context.Context) (*http.Response, error) {
 	return l.do(ctx, http.MethodGet, "/models", nil, nil)
 }
@@ -114,43 +111,124 @@ func (l *Local) do(ctx context.Context, method, path string, body io.Reader, inb
 	if body != nil && req.Header.Get("content-type") == "" {
 		req.Header.Set("content-type", "application/json")
 	}
-	return l.client.Do(req)
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		_ = resp.Body.Close()
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			if target, err := url.Parse(loc); err == nil {
+				if host := req.URL.ResolveReference(target).Host; host != "" {
+					return nil, fmt.Errorf("local server redirected to %s", host)
+				}
+			}
+		}
+		return nil, fmt.Errorf("local server returned redirect status %d", resp.StatusCode)
+	}
+	resp.Header.Del(brand.Header("Cloud-Verified"))
+	return resp, nil
+}
+
+// TrustedRouterOptions configures a TrustedRouter upstream.
+type TrustedRouterOptions struct {
+	APIKey      string
+	BaseURL     string
+	CatalogURL  string
+	HTTPClient  *http.Client
+	VerifyCloud config.VerifyCloudMode
+	CloudImages []string
+
+	// Optional hooks for tests; production leaves them nil.
+	LoadPolicy        func(context.Context) (trustedrouter.AttestationPolicy, error)
+	NewVerifiedClient func(trustedrouter.AttestationPolicy) (RawRequester, error)
+	Now               func() time.Time
 }
 
 // TrustedRouter is an SDK-backed TrustedRouter upstream.
 type TrustedRouter struct {
-	client *trustedrouter.Client
+	client    *trustedrouter.Client
+	opts      TrustedRouterOptions
+	telemetry bool
+	verified  verifiedState
 }
 
-// NewTrustedRouter constructs a TrustedRouter upstream. catalogURL is the
-// control-plane base that serves the model catalog.
+// NewTrustedRouter constructs a TrustedRouter upstream.
 func NewTrustedRouter(apiKey, baseURL, catalogURL string) (*TrustedRouter, error) {
-	return NewTrustedRouterWithHTTPClient(apiKey, baseURL, catalogURL, nil)
+	return NewTrustedRouterWithOptions(TrustedRouterOptions{APIKey: apiKey, BaseURL: baseURL, CatalogURL: catalogURL})
 }
 
-// NewTrustedRouterWithHTTPClient constructs a TrustedRouter upstream with a
-// caller-supplied client. A nil client lets the SDK use its default client.
+// NewTrustedRouterWithHTTPClient constructs a TrustedRouter upstream with a caller-supplied client.
 func NewTrustedRouterWithHTTPClient(apiKey, baseURL, catalogURL string, httpClient *http.Client) (*TrustedRouter, error) {
-	// AllRouter is a proxy: inbound clients own retries, and SSE streams
-	// must live as long as the inbound request context waits.
-	client, err := trustedrouter.NewClient(trustedrouter.Options{
-		APIKey:         apiKey,
-		BaseURL:        baseURL,
-		ControlBaseURL: catalogURL,
-		HTTPClient:     httpClient,
-		MaxRetries:     ptr(0),
-		Timeout:        ptr(time.Duration(0)),
-		Telemetry:      ptr(telemetryRequested(os.Getenv)),
-	})
+	return NewTrustedRouterWithOptions(TrustedRouterOptions{APIKey: apiKey, BaseURL: baseURL, CatalogURL: catalogURL, HTTPClient: httpClient})
+}
+
+// NewTrustedRouterWithOptions constructs a TrustedRouter upstream with verification
+// options. The verified SDK client is created lazily on first need.
+func NewTrustedRouterWithOptions(opts TrustedRouterOptions) (*TrustedRouter, error) {
+	if opts.VerifyCloud == "" {
+		opts.VerifyCloud = config.VerifyCloudAuto
+	}
+	if opts.VerifyCloud != config.VerifyCloudAuto && opts.VerifyCloud != config.VerifyCloudAlways {
+		return nil, fmt.Errorf("invalid verify-cloud mode %q", opts.VerifyCloud)
+	}
+	if opts.VerifyCloud == config.VerifyCloudAlways && !config.IsTrustedRouterBaseURL(opts.BaseURL) {
+		return nil, errors.New("-verify-cloud=always requires TrustedRouter's own -tr-base-url")
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	opts.CloudImages = append([]string(nil), opts.CloudImages...)
+
+	tr := &TrustedRouter{
+		opts:      opts,
+		telemetry: telemetryEnabled(os.Getenv, opts.BaseURL, opts.CatalogURL),
+	}
+	client, err := trustedrouter.NewClient(tr.sdkOptions(nil))
 	if err != nil {
 		return nil, err
 	}
-	return &TrustedRouter{client: client}, nil
+	tr.client = client
+	return tr, nil
 }
 
-// telemetryRequested turns the SDK's reliability telemetry into an opt-in.
-// It carries no prompts, but the SDK sends it unless told otherwise, and a tool
-// people run to keep work on their own computer should not report on its own.
+// sdkOptions disables SDK retries and timeouts for proxy semantics.
+func (t *TrustedRouter) sdkOptions(policy *trustedrouter.AttestationPolicy) trustedrouter.Options {
+	return trustedrouter.Options{
+		APIKey:         t.opts.APIKey,
+		BaseURL:        t.opts.BaseURL,
+		ControlBaseURL: t.opts.CatalogURL,
+		HTTPClient:     t.opts.HTTPClient,
+		GatewayPolicy:  policy,
+		MaxRetries:     ptr(0),
+		Timeout:        ptr(time.Duration(0)),
+		Telemetry:      ptr(t.telemetry),
+	}
+}
+
+// telemetryEnabled turns SDK telemetry on only when requested AND both addresses
+// are TrustedRouter's default hosts, because the beacon sends the API key to ControlBaseURL.
+func telemetryEnabled(getenv func(string) string, baseURL, catalogURL string) bool {
+	return telemetryRequested(getenv) &&
+		isDefaultHost(baseURL, trustedrouter.DefaultAPIBaseURL) &&
+		isDefaultHost(catalogURL, trustedrouter.DefaultControlBaseURL)
+}
+
+func isDefaultHost(rawURL, defaultURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return false
+	}
+	def, err := url.Parse(defaultURL)
+	return err == nil && strings.EqualFold(u.Hostname(), def.Hostname())
+}
+
 func telemetryRequested(getenv func(string) string) bool {
 	switch strings.ToLower(strings.TrimSpace(getenv("TRUSTEDROUTER_TELEMETRY"))) {
 	case "1", "true", "on", "yes":
@@ -159,40 +237,66 @@ func telemetryRequested(getenv func(string) string) bool {
 	return false
 }
 
-// Chat forwards a verbatim JSON request body with SDK auth. Retries and SDK
-// timeouts stay disabled for proxy semantics; lifecycle is the inbound context.
+// Chat forwards a verbatim JSON request body with SDK auth.
 func (t *TrustedRouter) Chat(ctx context.Context, body []byte, inbound http.Header) (*http.Response, error) {
 	return t.RawPost(ctx, "/chat/completions", body, inbound)
 }
 
-// RawPost forwards a verbatim JSON request body through the SDK RawRequest API.
-// Retries and SDK timeouts stay disabled for proxy semantics; lifecycle is the
-// inbound context.
+// RawPost forwards a JSON request body through the SDK RawRequest API.
 func (t *TrustedRouter) RawPost(ctx context.Context, path string, body []byte, inbound http.Header) (*http.Response, error) {
 	opts := &trustedrouter.CallOptions{
 		ExtraHeaders: sanitizedExtraHeaders(inbound),
 		Timeout:      ptr(time.Duration(0)),
 	}
-	return t.client.RawRequest(ctx, http.MethodPost, path, json.RawMessage(body), opts)
+	if t.opts.VerifyCloud == config.VerifyCloudAlways {
+		return t.rawPostVerified(ctx, path, body, opts, nil)
+	}
+	resp, err := t.client.RawRequest(ctx, http.MethodPost, path, json.RawMessage(body), opts)
+	if err == nil {
+		resp.Header.Del(brand.Header("Cloud-Verified"))
+		return resp, nil
+	}
+	var attErr *trustedrouter.AttestationVerificationError
+	if !errors.As(err, &attErr) {
+		return nil, err
+	}
+	// On the ordinary client (no GatewayPolicy), Client.do returns
+	// *AttestationVerificationError from its first guard before building a
+	// request or dialing, so switching to the verified client never sends twice.
+	return t.rawPostVerified(ctx, path, body, opts, attErr)
 }
 
-// Close flushes the SDK's buffered reliability telemetry, if any.
-func (t *TrustedRouter) Close() { _ = t.client.Close() }
+// Close flushes buffered telemetry on the ordinary and verified SDK clients.
+func (t *TrustedRouter) Close() {
+	_ = t.client.Close()
+	t.verified.mu.Lock()
+	vc := t.verified.client
+	t.verified.mu.Unlock()
+	if vc != nil {
+		_ = vc.Close()
+	}
+}
 
 // ErrNoModelList means the upstream works but has no /models endpoint.
 var ErrNoModelList = errors.New("upstream has no model list")
 
-// Models lists the cloud upstream's own models. It asks the configured base URL
-// rather than the SDK's control plane, because the API key must only ever be
-// sent to the server it belongs to.
+// Models lists the cloud upstream's own models at the configured base URL.
 func (t *TrustedRouter) Models(ctx context.Context) ([]map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultModelsTimeout)
+	defer cancel()
+
+	// RawRequest binds req to ctx with SDK timeouts off, so net/http ends the
+	// response body read as soon as ctx finishes.
 	resp, err := t.client.RawRequest(ctx, http.MethodGet, "/models", nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); err != nil {
+			return nil, err
+		}
 		if resp.StatusCode == http.StatusNotFound {
 			return nil, ErrNoModelList
 		}
@@ -201,8 +305,7 @@ func (t *TrustedRouter) Models(ctx context.Context) ([]map[string]any, error) {
 	return DecodeModels(resp.Body)
 }
 
-// maxModelsBytes bounds a model list. The full TrustedRouter catalog, with
-// every route and price, is a few megabytes.
+// maxModelsBytes bounds a model list (the full TrustedRouter catalog is a few MB).
 const maxModelsBytes = 64 << 20
 
 // DecodeModels reads the "data" array of a model list response.
@@ -219,7 +322,7 @@ func DecodeModels(body io.Reader) ([]map[string]any, error) {
 	return payload.Data, nil
 }
 
-func copyForwardHeaders(dst http.Header, src http.Header) {
+func copyForwardHeaders(dst, src http.Header) {
 	for key, value := range sanitizedExtraHeaders(src) {
 		dst.Set(key, value)
 	}
@@ -245,10 +348,7 @@ func sanitizedExtraHeaders(src http.Header) map[string]string {
 
 func shouldDropForwardHeader(key string, dynamicHopByHop map[string]struct{}) bool {
 	lower := strings.ToLower(key)
-	if _, ok := dynamicHopByHop[lower]; ok {
-		return true
-	}
-	if strings.HasPrefix(lower, "x-trustedrouter-") {
+	if _, ok := dynamicHopByHop[lower]; ok || strings.HasPrefix(lower, "x-trustedrouter-") {
 		return true
 	}
 	switch lower {
@@ -265,8 +365,7 @@ func connectionHeaderTokens(header http.Header) map[string]struct{} {
 	out := map[string]struct{}{}
 	for _, value := range header.Values("Connection") {
 		for _, part := range strings.Split(value, ",") {
-			token := strings.ToLower(strings.TrimSpace(part))
-			if token != "" {
+			if token := strings.ToLower(strings.TrimSpace(part)); token != "" {
 				out[token] = struct{}{}
 			}
 		}
@@ -274,6 +373,4 @@ func connectionHeaderTokens(header http.Header) map[string]struct{} {
 	return out
 }
 
-func ptr[T any](value T) *T {
-	return &value
-}
+func ptr[T any](value T) *T { return &value }

@@ -99,6 +99,8 @@ The daily limit counts the exact cost TrustedRouter reports, for every API and a
 
 To use another OpenAI-compatible service: `-tr-base-url https://example.com/v1 -tr-api-key …`. Your key is only ever sent to that address.
 
+**Verified connections.** Confidential models (such as `trustedrouter/e2e`, `trustedrouter/confidential`, `trustedrouter/verified`, `trustedrouter/trusted`, or `provider.min_privacy`) are sent only over an attested connection; pass `-verify-cloud=always` to require one for every cloud inference request. Without `-cloud-image sha256:…`, AllRouter reads the accepted gateway builds from TrustedRouter's public release page, so you trust TrustedRouter's page for which build is right, and the check then proves that this build runs in a confidential machine and that your connection ends inside it.
+
 **Backups.** With `-preset backuprouter`, or with `-backup-model` given one or more times, cloud requests carry a list of models to try in order when every provider of the first one is down. A `models` list in the request itself wins over yours. You can change the list in the dashboard while AllRouter runs; it is saved in `~/.config/allrouter/config.json`.
 
 ## Claude Code
@@ -232,6 +234,8 @@ For `/v1/responses` and `/v1/messages`, AllRouter first asks your server in that
 | `-no-autodetect` | none | `false` | Don't look for local servers |
 | `-tr-api-key` | `TRUSTEDROUTER_API_KEY` |  | Your TrustedRouter key |
 | `-cloud` | `ALLROUTER_CLOUD` | `auto` | `auto`, `explicit` or `off` |
+| `-verify-cloud` | `ALLROUTER_VERIFY_CLOUD` | `auto` | `auto` verifies confidential requests; `always` verifies all cloud inference |
+| `-cloud-image` | `ALLROUTER_CLOUD_IMAGE` |  | Accepted gateway build (`sha256:…`); repeat or separate with commas |
 | `-max-cloud-spend` | `ALLROUTER_MAX_CLOUD_SPEND` | `0` | Dollars per day (UTC); 0 is no limit |
 | `-burst-on-error` | `ALLROUTER_BURST_ON_ERROR` | `true` | Use the cloud when a local server fails |
 | `-burst-fallback-model` | `ALLROUTER_BURST_FALLBACK_MODEL` |  | Cloud model for local-only names |

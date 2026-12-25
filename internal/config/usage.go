@@ -24,6 +24,8 @@ var flagGroups = []struct {
 	{"Cloud", []struct{ name, env string }{
 		{"tr-api-key", envTRAPIKey},
 		{"cloud", envCloud},
+		{"verify-cloud", envVerifyCloud},
+		{"cloud-image", envCloudImage},
 		{"max-cloud-spend", envMaxCloudSpend},
 		{"burst-on-error", envBurstOnError},
 		{"burst-fallback-model", envBurstFallbackModel},
