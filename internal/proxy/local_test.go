@@ -20,9 +20,7 @@ const okChat = `{"id":"c","model":"m","choices":[{"message":{"role":"assistant",
 
 func jsonHandler(status int, body string, hits *atomic.Int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			_, _ = io.Copy(io.Discard, r.Body)
-		}
+		_, _ = io.Copy(io.Discard, r.Body)
 		if hits != nil && r.Method == http.MethodPost {
 			hits.Add(1)
 		}

@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Lore-Hex/AllRouter/internal/anthropic"
 	"github.com/Lore-Hex/AllRouter/internal/brand"
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/policy"
@@ -202,7 +201,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case messagesPath:
 		s.handleMessages(w, r)
 	case responsesPath:
-		s.handleTrustedRouterOnly(w, r, endpointResponses, trResponsesPath)
+		s.handleResponses(w, r)
 	case modelsPath:
 		s.handleModels(w, r)
 	default:
@@ -264,10 +263,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.handleLocalCapable(w, r, localEndpoint{
 		family: endpointChatCompletions,
 		trPath: trChatPath,
-		post: func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error) {
-			return up.Chat(ctx, body, header)
+		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, error) {
+			return backend.upstream.Chat(ctx, body, header)
 		},
 		respond: s.respondLocal(endpointChatCompletions),
+	})
+}
+
+func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+	s.handleLocalCapable(w, r, localEndpoint{
+		family:  endpointResponses,
+		trPath:  trResponsesPath,
+		respond: s.respondLocal(endpointResponses),
 	})
 }
 
@@ -275,8 +282,8 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	s.handleLocalCapable(w, r, localEndpoint{
 		family: endpointEmbeddings,
 		trPath: trEmbeddingsPath,
-		post: func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error) {
-			return up.Embeddings(ctx, body, header)
+		post: func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, error) {
+			return backend.upstream.Embeddings(ctx, body, header)
 		},
 		respond: s.respondLocal(endpointEmbeddings),
 	})
@@ -337,18 +344,11 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	switch decision.Route {
 	case policy.RouteLocal:
-		localBody, err := anthropic.TranslateRequest(decision.LocalBody)
-		if err != nil {
-			writeAnthropicTranslationError(w, policy.RouteLocal, decision.Reason, err)
-			return
-		}
-		s.serveLocal(w, r, decision, localBody, localEndpoint{
-			family: endpointMessages,
-			trPath: trMessagesPath,
-			post: func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error) {
-				return up.Chat(ctx, body, header)
-			},
-			respond: s.serveLocalMessagesResponse,
+		s.serveLocal(w, r, decision, decision.LocalBody, localEndpoint{
+			family:  endpointMessages,
+			trPath:  trMessagesPath,
+			post:    nativeFirst(endpointMessages, "/messages", messagesTranslation, decision),
+			respond: s.respondLocal(endpointMessages),
 		})
 	case policy.RouteTrustedRouter:
 		s.serveTrustedRouterRaw(w, r, trMessagesPath, decision.TRBody, decision.View.Stream, decision.Reason, endpointMessages, decision)
@@ -393,84 +393,15 @@ func (s *Server) handleLocalCapable(w http.ResponseWriter, r *http.Request, endp
 
 	switch decision.Route {
 	case policy.RouteLocal:
+		if endpoint.family == endpointResponses {
+			endpoint.post = nativeFirst(endpointResponses, "/responses", responsesTranslation, decision)
+		}
 		s.serveLocal(w, r, decision, decision.LocalBody, endpoint)
 	case policy.RouteTrustedRouter:
 		s.serveTrustedRouterRaw(w, r, endpoint.trPath, decision.TRBody, decision.View.Stream, decision.Reason, endpoint.family, decision)
 	default:
 		writeRoutedError(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusInternalServerError, "internal_error", "unknown route", "api_error")
 	}
-}
-
-func (s *Server) serveLocalMessagesResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision) {
-	s.stats.countEndpointRoute(endpointMessages, policy.RouteLocal)
-	copyResponseHeaders(w.Header(), resp.Header)
-	setRouteHeaders(w, policy.RouteLocal, decision.Reason)
-
-	streaming := decision.View.Stream || strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/event-stream")
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
-		if err != nil {
-			writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, err.Error(), "api_error")
-			return
-		}
-		message := fmt.Sprintf("local upstream returned status %d", resp.StatusCode)
-		if extracted, ok := jsonErrorMessage(body); ok && extracted != "" {
-			message = extracted
-		}
-		writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, resp.StatusCode, message, "api_error")
-		return
-	}
-
-	if streaming {
-		w.Header().Del("Content-Length")
-		w.Header().Del("Content-Encoding")
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher, _ := w.(http.Flusher)
-		w.WriteHeader(resp.StatusCode)
-		if flusher != nil {
-			flusher.Flush()
-		}
-		usage, err := anthropic.TranslateStream(resp.Body, flushWriter{w: w, flusher: flusher}, decision.View.Model)
-		if err != nil {
-			logf("anthropic: local stream translation failed: %v", err)
-		}
-		s.recordAnthropicLocalUsage(r.Context(), decision, usage, true)
-		return
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		w.Header().Del("Content-Length")
-		w.Header().Del("Content-Encoding")
-		writeAnthropicRoutedError(w, policy.RouteLocal, decision.Reason, http.StatusBadGateway, err.Error(), "api_error")
-		return
-	}
-	translated, usage, err := anthropic.TranslateResponse(body, decision.View.Model)
-	if err != nil {
-		writeAnthropicTranslationError(w, policy.RouteLocal, decision.Reason, err)
-		return
-	}
-	s.recordAnthropicLocalUsage(r.Context(), decision, usage, false)
-	w.Header().Del("Content-Encoding")
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", fmt.Sprint(len(translated)))
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(translated)
-}
-
-func (s *Server) recordAnthropicLocalUsage(ctx context.Context, decision policy.Decision, usage anthropic.Usage, streaming bool) savingsRecord {
-	capture := usageCapture{}
-	if usage.HasUsage {
-		capture = usageCapture{
-			Usage: tokenUsage{
-				PromptTokens:     usage.PromptTokens,
-				CompletionTokens: usage.CompletionTokens,
-			},
-			Model:    decision.View.Model,
-			HasUsage: true,
-		}
-	}
-	return s.recordResponseUsage(ctx, policy.RouteLocal, decision, capture, streaming)
 }
 
 func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *http.Request, *http.Response, policy.Decision) {
@@ -480,7 +411,7 @@ func (s *Server) respondLocal(family endpointFamily) func(http.ResponseWriter, *
 }
 
 func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, path string, body []byte, requestStream bool, reason policy.Reason, endpoint endpointFamily, decision policy.Decision) {
-	explicit := reason == policy.ReasonForced || isTrustedRouterOnlyEndpoint(endpoint)
+	explicit := reason == policy.ReasonForced || endpointMayBeMissing(endpoint)
 	writeErr := errorsFor(endpoint)
 	if s.writeCloudModeBlockIfNeeded(w, reason, explicit, writeErr) {
 		return
@@ -513,7 +444,7 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	defer resp.Body.Close()
-	if isTrustedRouterOnlyEndpoint(endpoint) && resp.StatusCode == http.StatusNotFound {
+	if endpointMayBeMissing(endpoint) && resp.StatusCode == http.StatusNotFound {
 		// A 404 about the model is the caller's to fix; any other 404 means the
 		// upstream has no such endpoint.
 		body, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
@@ -565,37 +496,6 @@ func (s *Server) writeCloudBudgetBlockIfNeeded(w http.ResponseWriter, reason pol
 	w.Header().Set("Retry-After", strconv.FormatInt(retryAfterUTCMidnight(now), 10))
 	writeErr(w, policy.RouteTrustedRouter, reason, http.StatusTooManyRequests, "cloud_budget_exhausted", "daily cloud spend budget exhausted", "cloud_budget_exhausted")
 	return true
-}
-
-func (s *Server) handleTrustedRouterOnly(w http.ResponseWriter, r *http.Request, endpoint endpointFamily, path string) {
-	if r.Method != http.MethodPost {
-		writeRoutedError(w, policy.RouteTrustedRouter, policy.ReasonPolicy, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", "invalid_request_error")
-		return
-	}
-	s.stats.requestsTotal.Add(1)
-
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInboundBodyBytes))
-	if err != nil {
-		writeRoutedError(w, policy.RouteTrustedRouter, policy.ReasonPolicy, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-		return
-	}
-	decision, err := policy.DecideTrustedRouterOnly(raw)
-	if err != nil {
-		writeRoutedError(w, policy.RouteTrustedRouter, policy.ReasonPolicy, http.StatusBadRequest, "invalid_request_body", err.Error(), "invalid_request_error")
-		return
-	}
-	if decision.Route == policy.RouteLocal {
-		writeRoutedError(w, policy.RouteLocal, policy.ReasonForced, http.StatusBadRequest, "endpoint_not_supported", fmt.Sprintf("%s cannot be served by a local OpenAI-compatible upstream", r.URL.Path), "invalid_request_error")
-		return
-	}
-	if s.tr == nil {
-		writeRoutedError(w, policy.RouteTrustedRouter, decision.Reason, http.StatusNotImplemented, "endpoint_not_supported", fmt.Sprintf("%s requires TrustedRouter; local-only mode cannot serve this endpoint", r.URL.Path), "invalid_request_error")
-		return
-	}
-	if decision.Reason == policy.ReasonForced {
-		s.stats.forcedTR.Add(1)
-	}
-	s.serveTrustedRouterRaw(w, r, path, decision.TRBody, decision.View.Stream, decision.Reason, endpoint, decision)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -748,13 +648,14 @@ func (s *Server) serveUpstreamResponse(w http.ResponseWriter, r *http.Request, r
 	copyResponseHeaders(w.Header(), resp.Header)
 	setRouteHeaders(w, route, reason)
 
-	streaming := requestStream || strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/event-stream")
+	// An error to a streaming request is still a plain JSON body.
+	streaming := isEventStream(resp.Header) || requestStream && resp.StatusCode < 400
 	if !streaming && isJSONResponse(resp.Header) {
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			w.Header().Del("Content-Length")
 			w.Header().Del("Content-Encoding")
-			writeRoutedError(w, route, reason, http.StatusBadGateway, "upstream_read_error", err.Error(), "api_error")
+			errorsFor(endpoint)(w, route, reason, http.StatusBadGateway, "upstream_read_error", err.Error(), "api_error")
 			return
 		}
 		capture := usageCapture{}
@@ -913,7 +814,11 @@ func (s *Server) logCloudCompletion(reason policy.Reason, decision policy.Decisi
 	promptTokens := capture.Usage.PromptTokens
 	completionTokens := capture.Usage.CompletionTokens
 	if record.Priced {
-		logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d est_cost=$%s", reason, model, promptTokens, completionTokens, formatUSDBurst(record.CostMicro))
+		label := "est_cost"
+		if record.Exact {
+			label = "cost"
+		}
+		logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d %s=$%s", reason, model, promptTokens, completionTokens, label, formatUSDBurst(record.CostMicro))
 		return
 	}
 	logf("cloud: reason=%s model=%s prompt_toks=%d completion_toks=%d", reason, model, promptTokens, completionTokens)
@@ -964,7 +869,7 @@ func trustedRouterError(err error) (int, string) {
 }
 
 func passthroughEndpointNotFound(endpoint endpointFamily, err error) bool {
-	if !isTrustedRouterOnlyEndpoint(endpoint) {
+	if !endpointMayBeMissing(endpoint) {
 		return false
 	}
 	var notFound *trustedrouter.NotFoundError
@@ -975,7 +880,7 @@ func passthroughEndpointNotFound(endpoint endpointFamily, err error) bool {
 	return errors.As(err, &trErr) && trErr.StatusCode == http.StatusNotFound
 }
 
-func isTrustedRouterOnlyEndpoint(endpoint endpointFamily) bool {
+func endpointMayBeMissing(endpoint endpointFamily) bool {
 	return endpoint == endpointMessages || endpoint == endpointResponses
 }
 
@@ -1244,15 +1149,6 @@ func setRouteHeaders(w http.ResponseWriter, route policy.Route, reason policy.Re
 func writeRoutedError(w http.ResponseWriter, route policy.Route, reason policy.Reason, status int, code, message, typ string) {
 	setRouteHeaders(w, route, reason)
 	writeError(w, status, code, message, typ)
-}
-
-func writeAnthropicTranslationError(w http.ResponseWriter, route policy.Route, reason policy.Reason, err error) {
-	var anthropicErr *anthropic.Error
-	if errors.As(err, &anthropicErr) {
-		writeAnthropicRoutedError(w, route, reason, anthropicErr.Status, anthropicErr.Message, anthropicErr.Type)
-		return
-	}
-	writeAnthropicRoutedError(w, route, reason, http.StatusBadGateway, err.Error(), "api_error")
 }
 
 func writeAnthropicRoutedError(w http.ResponseWriter, route policy.Route, reason policy.Reason, status int, message, typ string) {

@@ -354,20 +354,14 @@ func TestTrustedRouterOnlyDirectiveMatrix(t *testing.T) {
 			`{"model":"x","provider":{"only":["local"]},"messages":[]}`,
 			`{"model":"local/x","messages":[]}`,
 		} {
-			t.Run(endpoint+" local forced rejects "+body, func(t *testing.T) {
+			t.Run(endpoint+" pinned to local never reaches the cloud "+body, func(t *testing.T) {
 				t.Parallel()
 				tr, trCalls := fakeTR(t)
 				proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
 
 				resp, got := postJSON(t, proxy, endpoint, body, "")
-				if resp.StatusCode != http.StatusBadRequest {
-					t.Fatalf("status = %d body=%s", resp.StatusCode, got)
-				}
-				if resp.Header.Get("X-AllRouter-Route") != "local" || resp.Header.Get("X-AllRouter-Reason") != "forced" {
-					t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
-				}
-				if !bytes.Contains(got, []byte("endpoint_not_supported")) {
-					t.Fatalf("body = %s", got)
+				if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-AllRouter-Route") != "local" {
+					t.Fatalf("status = %d route = %s body=%s", resp.StatusCode, route(resp), got)
 				}
 				if trCalls.Load() != 0 {
 					t.Fatalf("tr calls = %d, want 0", trCalls.Load())
@@ -1981,24 +1975,16 @@ func TestBareClaudeModelUsesCloudPassthroughWhenLocalExists(t *testing.T) {
 	}
 }
 
-func TestTrustedRouterOnlyFailClosed(t *testing.T) {
-	local, localCalls := fakeLocal(t)
+func TestResponsesStaysLocalWithoutACloud(t *testing.T) {
+	var asked atomic.Value
+	local := allEndpoints{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Store(r.URL.Path)
+		writeTestJSON(w, http.StatusOK, map[string]any{"id": "resp_1", "object": "response"})
+	})}
 	proxy := newProxyWithHandlers(t, config.Config{BurstOnError: true}, local, nil)
-
-	for _, endpoint := range []string{responsesPath} {
-		resp, body := postJSON(t, proxy, endpoint, `{"model":"x","messages":[]}`, "")
-		if resp.StatusCode != http.StatusNotImplemented {
-			t.Fatalf("%s status = %d body=%s", endpoint, resp.StatusCode, body)
-		}
-		if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "policy" {
-			t.Fatalf("%s route headers = %s/%s", endpoint, resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
-		}
-		if !bytes.Contains(body, []byte("endpoint_not_supported")) || !bytes.Contains(body, []byte("local-only mode")) {
-			t.Fatalf("%s body = %s", endpoint, body)
-		}
-	}
-	if localCalls.Load() != 0 {
-		t.Fatalf("local calls = %d, want 0", localCalls.Load())
+	resp, body := postJSON(t, proxy, responsesPath, `{"model":"x","input":"hi"}`, "")
+	if resp.StatusCode != http.StatusOK || route(resp) != "local/policy" || asked.Load() != responsesPath {
+		t.Fatalf("status=%d route=%s asked=%v body=%s", resp.StatusCode, route(resp), asked.Load(), body)
 	}
 }
 
@@ -3705,10 +3691,27 @@ func fakeTR(t *testing.T) (http.Handler, *atomic.Int64) {
 	}), &calls
 }
 
+// allEndpoints marks a fake local server that has the Responses and Messages
+// APIs. Every other fake answers 404 there, like a chat-only server.
+type allEndpoints struct{ http.Handler }
+
+func chatOnly(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == messagesPath || r.URL.Path == responsesPath {
+			http.NotFound(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
 func newProxyWithHandlers(t *testing.T, cfg config.Config, localHandler, trHandler http.Handler) *Server {
 	t.Helper()
 	var localTransport http.RoundTripper
 	if localHandler != nil {
+		if _, ok := localHandler.(allEndpoints); !ok {
+			localHandler = chatOnly(localHandler)
+		}
 		localTransport = handlerTransport{handler: localHandler}
 	}
 	var trTransport http.RoundTripper
@@ -4157,6 +4160,9 @@ func openHandlerResponseForRequest(req *http.Request, handler http.Handler) (*ht
 }
 
 func openHandlerResponseWithDone(req *http.Request, handler http.Handler) (*http.Response, func(), error) {
+	if req.Body == nil {
+		req.Body = http.NoBody // as net/http's server does
+	}
 	reader, writer := io.Pipe()
 	rw := newPipeResponseWriter(writer)
 	done := make(chan struct{})

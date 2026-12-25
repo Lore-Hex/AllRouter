@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 )
@@ -16,35 +17,65 @@ type usageCapture struct {
 	HasUsage bool
 }
 
+// usageBody reads token counts in every shape the supported APIs use.
+type usageBody struct {
+	// Chat completions.
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	// Responses and Messages.
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	// Messages counts cached input separately from input_tokens.
+	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
+	// Cost is what TrustedRouter charged, in dollars.
+	Cost *float64 `json:"cost"`
+}
+
+func (u usageBody) tokens() tokenUsage {
+	usage := tokenUsage{
+		PromptTokens:     max(u.PromptTokens, u.InputTokens+u.CacheReadTokens+u.CacheCreationTokens),
+		CompletionTokens: max(u.CompletionTokens, u.OutputTokens),
+	}
+	if u.Cost != nil && *u.Cost >= 0 {
+		usage.ChargedMicro = int64(math.Round(*u.Cost * 1e6))
+		usage.Charged = true
+	}
+	return usage
+}
+
+// extractUsageAndModel reads a response body or one stream event. Usage is at
+// the top level, except in the Messages event that opens a stream
+// ("message") and the Responses event that ends one ("response").
 func extractUsageAndModel(body []byte) usageCapture {
+	type carrier struct {
+		Model string     `json:"model"`
+		Usage *usageBody `json:"usage"`
+	}
 	var payload struct {
-		Model string `json:"model"`
-		Usage *struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-			InputTokens      int64 `json:"input_tokens"`
-			OutputTokens     int64 `json:"output_tokens"`
-		} `json:"usage"`
+		carrier
+		Message  carrier `json:"message"`
+		Response carrier `json:"response"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.Usage == nil {
-		return usageCapture{Model: payload.Model}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		// "message" and "response" can be plain text in other shapes.
+		payload.Message, payload.Response = carrier{}, carrier{}
+		if err := json.Unmarshal(body, &payload.carrier); err != nil {
+			return usageCapture{}
+		}
 	}
-	promptTokens := payload.Usage.PromptTokens
-	if promptTokens == 0 {
-		promptTokens = payload.Usage.InputTokens
+	var capture usageCapture
+	for _, part := range []carrier{payload.carrier, payload.Message, payload.Response} {
+		if capture.Model == "" {
+			capture.Model = part.Model
+		}
+		if part.Usage != nil {
+			capture.Usage.merge(part.Usage.tokens())
+		}
 	}
-	completionTokens := payload.Usage.CompletionTokens
-	if completionTokens == 0 {
-		completionTokens = payload.Usage.OutputTokens
-	}
-	return usageCapture{
-		Usage: tokenUsage{
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-		},
-		Model:    payload.Model,
-		HasUsage: true,
-	}
+	// All zeros is how a server says it did not count.
+	capture.HasUsage = capture.Usage != (tokenUsage{})
+	return capture
 }
 
 type streamUsageScanner struct {
@@ -97,10 +128,14 @@ func (s *streamUsageScanner) processLine(line []byte) {
 		return
 	}
 	capture := extractUsageAndModel(data)
-	// Latch only positive counts so a trailing usage:{0,0} chunk cannot zero out
-	// the true totals captured from the last content chunk.
-	if capture.HasUsage && (capture.Usage.PromptTokens > 0 || capture.Usage.CompletionTokens > 0) {
-		s.seen = capture
+	if s.seen.Model == "" {
+		s.seen.Model = capture.Model
+	}
+	// Counts only grow over a stream, and Messages splits them over two events,
+	// so keep the largest of each. A trailing usage:{0,0} changes nothing.
+	if capture.HasUsage {
+		s.seen.Usage.merge(capture.Usage)
+		s.seen.HasUsage = true
 	}
 }
 

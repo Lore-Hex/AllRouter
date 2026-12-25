@@ -22,6 +22,17 @@ const (
 type tokenUsage struct {
 	PromptTokens     int64
 	CompletionTokens int64
+	// ChargedMicro is the exact price the cloud reported, if Charged.
+	ChargedMicro int64
+	Charged      bool
+}
+
+func (u *tokenUsage) merge(other tokenUsage) {
+	u.PromptTokens = max(u.PromptTokens, other.PromptTokens)
+	u.CompletionTokens = max(u.CompletionTokens, other.CompletionTokens)
+	if other.Charged {
+		u.ChargedMicro, u.Charged = max(u.ChargedMicro, other.ChargedMicro), true
+	}
 }
 
 type priceQuote struct {
@@ -41,6 +52,7 @@ func (q priceQuote) costMicro(usage tokenUsage) int64 {
 
 type savingsRecord struct {
 	CostMicro int64
+	Exact     bool // the cloud reported this cost, rather than it being estimated
 	Priced    bool
 	Reference string
 }
@@ -199,9 +211,12 @@ func (m *savingsMeter) RecordCloudUsage(usage tokenUsage, quote priceQuote) savi
 	defer m.mu.Unlock()
 	m.state.CloudPromptTokens += usage.PromptTokens
 	m.state.CloudCompletionTokens += usage.CompletionTokens
-	record := savingsRecord{Priced: quote.Priced, Reference: quote.Reference}
-	if quote.Priced {
-		record.CostMicro = quote.costMicro(usage)
+	record := savingsRecord{Priced: quote.Priced || usage.Charged, Reference: quote.Reference, Exact: usage.Charged}
+	if record.Priced {
+		record.CostMicro = usage.ChargedMicro
+		if !usage.Charged {
+			record.CostMicro = quote.costMicro(usage)
+		}
 		m.state.CloudSpendUSDMicro += record.CostMicro
 		day := utcDay(m.now().UTC())
 		if m.state.CloudSpendUSDMicroByUTCDay == nil {

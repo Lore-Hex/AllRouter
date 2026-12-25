@@ -31,6 +31,7 @@ const (
 type localBackend struct {
 	upstream *upstream.Local
 	capacity int
+	missing  sync.Map // endpointFamily -> time.Time it was found missing
 
 	// Guarded by localPool.mu.
 	inFlight    int

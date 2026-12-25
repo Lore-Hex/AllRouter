@@ -84,6 +84,11 @@ func NormalizeOpenAIBase(rawBaseURL string) (string, error) {
 // BaseURL returns the normalized base URL, ending in /v1.
 func (l *Local) BaseURL() string { return l.baseURL }
 
+// Post forwards a request to a path under the server's API root.
+func (l *Local) Post(ctx context.Context, path string, body []byte, inbound http.Header) (*http.Response, error) {
+	return l.do(ctx, http.MethodPost, path, bytes.NewReader(body), inbound)
+}
+
 // Chat forwards a chat completions request to local /v1/chat/completions.
 func (l *Local) Chat(ctx context.Context, body []byte, inbound http.Header) (*http.Response, error) {
 	return l.do(ctx, http.MethodPost, "/chat/completions", bytes.NewReader(body), inbound)

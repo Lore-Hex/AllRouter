@@ -29,6 +29,9 @@ func (e *Error) Error() string {
 	return e.Message
 }
 
+// HTTPStatus is the status the client should see.
+func (e *Error) HTTPStatus() int { return e.Status }
+
 // Usage is the token accounting extracted while translating an OpenAI-shaped
 // local response back to Anthropic shape.
 type Usage struct {

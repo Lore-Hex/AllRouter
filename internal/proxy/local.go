@@ -12,8 +12,11 @@ import (
 
 	"github.com/Lore-Hex/AllRouter/internal/config"
 	"github.com/Lore-Hex/AllRouter/internal/policy"
-	"github.com/Lore-Hex/AllRouter/internal/upstream"
 )
+
+// localPost sends a request body to one local server and returns an answer in
+// the client's API.
+type localPost func(ctx context.Context, backend *localBackend, body []byte, header http.Header) (*http.Response, error)
 
 // localEndpoint describes how one API family is served by a local server.
 // Every family shares serveLocal, so routing, hedging, failover and error
@@ -21,8 +24,8 @@ import (
 type localEndpoint struct {
 	family endpointFamily
 	trPath string
-	// post sends the prepared body to one local server.
-	post func(ctx context.Context, up *upstream.Local, body []byte, header http.Header) (*http.Response, error)
+	// post sends the request to one local server.
+	post localPost
 	// respond writes a local response to the client.
 	respond func(w http.ResponseWriter, r *http.Request, resp *http.Response, decision policy.Decision)
 }
@@ -145,7 +148,7 @@ func (s *Server) tryLocal(w http.ResponseWriter, r *http.Request, decision polic
 	}
 
 	post := func(ctx context.Context) (*http.Response, error) {
-		return ep.post(ctx, backend.upstream, body, r.Header)
+		return ep.post(ctx, backend, body, r.Header)
 	}
 	forced := decision.Reason == policy.ReasonForced
 	var (

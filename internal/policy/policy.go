@@ -243,30 +243,6 @@ func Decide(raw []byte, hasLocal, hasTrustedRouter bool, options ...Options) (De
 	return local(ReasonPolicy)
 }
 
-// DecideTrustedRouterOnly parses a request for endpoints local OpenAI servers
-// cannot serve. It preserves the original body for TrustedRouter forwarding.
-func DecideTrustedRouterOnly(raw []byte) (Decision, error) {
-	view, err := DecodeRequestView(raw)
-	if err != nil {
-		return Decision{}, err
-	}
-	decision := Decision{
-		Route:  RouteTrustedRouter,
-		Reason: ReasonPolicy,
-		TRBody: raw,
-		View:   view,
-	}
-	if localPinned(view) {
-		decision.Route = RouteLocal
-		decision.Reason = ReasonForced
-		return decision, nil
-	}
-	if mentionsNonLocal(view.Provider) {
-		decision.Reason = ReasonForced
-	}
-	return decision, nil
-}
-
 // DecodeRequestView validates the top-level routing object and decodes the
 // fields needed by AllRouter policy.
 func DecodeRequestView(raw []byte) (RequestView, error) {

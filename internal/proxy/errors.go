@@ -74,3 +74,10 @@ func anthropicErrorBody(status int, body []byte) []byte {
 	}
 	return rewritten
 }
+
+func openAIErrorBody(status int, message string) []byte {
+	body, _ := json.Marshal(map[string]any{
+		"error": map[string]any{"message": message, "type": anthropicErrorType(status), "code": nil},
+	})
+	return body
+}
