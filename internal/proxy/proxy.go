@@ -220,13 +220,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.authorized(w, r) {
 			return
 		}
-		var afterPrice func()
-		defer func() {
-			if afterPrice != nil {
-				afterPrice()
-			}
-		}()
-		r = r.WithContext(context.WithValue(r.Context(), afterPriceKey{}, &afterPrice))
 		w = &recentDecisionWriter{ResponseWriter: w, stats: s.stats, path: r.URL.Path}
 	}
 
@@ -519,13 +512,13 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 		sniffed, err := io.ReadAll(io.LimitReader(resp.Body, max404SniffBytes))
 		if err != nil || cloudModel == "" || !bodyMentionsModelNotFound(sniffed, cloudModel) {
 			if capture := extractUsageAndModel(sniffed); capture.HasUsage {
-				scheduleAfterReply(r, s.finishUsage(usageOutcome{
+				s.finishUsage(usageOutcome{
 					route:         policy.RouteTrustedRouter,
 					reason:        reason,
 					decision:      decision,
 					fallbackModel: cloudModel,
 					capture:       capture,
-				}, nil))
+				}, nil)
 			}
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
 			return
@@ -771,19 +764,6 @@ func modelCandidates(model string) []string {
 	return []string{model}
 }
 
-type afterPriceKey struct{}
-
-func scheduleAfterReply(r *http.Request, fn func()) {
-	if fn == nil {
-		return
-	}
-	if slot, ok := r.Context().Value(afterPriceKey{}).(*func()); ok {
-		*slot = fn
-		return
-	}
-	fn()
-}
-
 // bufferNonStreamedLocal reads a successful non-streamed local answer before
 // anything is written to the client, so a body that breaks off mid-read fails
 // the attempt and lets serveLocal try the next server or burst to the cloud.
@@ -841,19 +821,19 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			return
 		}
 		if shouldCaptureUsage(route, resp) {
-			// An exact charge is counted now, before the answer; one that needs
-			// a price lookup is counted after it.
+			// Counted before the answer goes out, so the next request already
+			// sees it. A price that must be looked up is, in the background.
 			capture := extractUsageAndModel(body)
 			if meta.serverUsage != nil {
 				capture = meta.serverUsage()
 			}
-			scheduleAfterReply(r, s.finishUsage(usageOutcome{
+			s.finishUsage(usageOutcome{
 				route:         route,
 				reason:        reason,
 				decision:      decision,
 				fallbackModel: fallbackModel,
 				capture:       capture,
-			}, nil))
+			}, nil)
 		}
 		if isMessagesErr {
 			body = anthropicErrorBody(resp.StatusCode, body)
@@ -921,7 +901,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			}
 			out.estCompletion = scanner.StreamedTokens()
 		}
-		scheduleAfterReply(r, s.finishUsage(out, liveRecorder))
+		s.finishUsage(out, liveRecorder)
 	} else if route == policy.RouteTrustedRouter {
 		s.logCloudCompletion(reason, fallbackModel, usageCapture{}, savingsRecord{})
 	}
@@ -1094,23 +1074,22 @@ type usageOutcome struct {
 }
 
 // finishUsage is the single path that counts usage and logs cloud completions.
-// When a catalog fetch is needed, it returns a callback to schedule after the
-// reply is written and any local slot has been released.
-func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder) func() {
+// It never waits: when a price must be fetched, that happens in the background.
+func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder) {
 	if s.savings == nil {
 		if out.route == policy.RouteTrustedRouter {
 			s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, savingsRecord{})
 		}
-		return nil
+		return
 	}
 	if liveRecorder != nil && liveRecorder.recordedExact {
 		s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, liveRecorder.finishExact(out.capture.Usage))
-		return nil
+		return
 	}
 	if out.route == policy.RouteTrustedRouter && out.capture.HasUsage && out.capture.Usage.Charged {
 		record := s.savings.RecordCloudUsage(out.capture.Usage, priceQuote{})
 		s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, record)
-		return nil
+		return
 	}
 	if !out.capture.HasUsage && !out.cutOffEstimate {
 		if out.streaming {
@@ -1119,7 +1098,7 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 		if out.route == policy.RouteTrustedRouter {
 			s.logCloudCompletion(out.reason, out.fallbackModel, out.capture, savingsRecord{})
 		}
-		return nil
+		return
 	}
 
 	apply := func(quote priceQuote) {
@@ -1154,15 +1133,13 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 	models := s.pricingCandidates(out.route, out.decision, responseModel(out.capture, out.fallbackModel))
 	if quote, ready := s.resolveQuote(context.Background(), models, false); ready {
 		apply(quote)
-		return nil
+		return
 	}
-	return func() {
-		if !s.pricer.enqueue(func() {
-			quote, _ := s.resolveQuote(context.Background(), models, true)
-			apply(quote)
-		}) {
-			apply(priceQuote{})
-		}
+	if !s.pricer.enqueue(func() {
+		quote, _ := s.resolveQuote(context.Background(), models, true)
+		apply(quote)
+	}) {
+		apply(priceQuote{})
 	}
 }
 

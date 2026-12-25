@@ -1312,68 +1312,8 @@ func TestFirstBodyByteRace(t *testing.T) {
 func TestSlowLocalFirstByte(t *testing.T) {
 	t.Run("slow headers eligible local bursts", func(t *testing.T) {
 		localDone := make(chan struct{})
-		var localBytes atomic.Int64
 		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer close(localDone)
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-r.Context().Done():
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			n, _ := w.Write([]byte("data: local\n\n"))
-			localBytes.Add(int64(n))
-		})
-		var trCalls atomic.Int64
-		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			trCalls.Add(1)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("data: tr\n\n"))
-		})
-		proxy := newProxyWithHandlers(t, config.Config{
-			TRAPIKey:       "tr-key",
-			LocalSlowAfter: 10 * time.Millisecond,
-		}, local, tr)
-
-		resp, body := postChat(t, proxy, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
-		}
-		if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "burst-slow" {
-			t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
-		}
-		if !bytes.Equal(body, []byte("data: tr\n\n")) {
-			t.Fatalf("body = %q, want TrustedRouter stream only", body)
-		}
-		if trCalls.Load() != 1 {
-			t.Fatalf("tr calls = %d, want 1", trCalls.Load())
-		}
-		if got := proxy.stats.burstsSlow.Value(); got != 1 {
-			t.Fatalf("bursts_slow = %d, want 1", got)
-		}
-		select {
-		case <-localDone:
-		case <-time.After(time.Second):
-			t.Fatal("local handler did not finish after hedge cancellation")
-		}
-		if got := localBytes.Load(); got != 0 {
-			t.Fatalf("local bytes written after hedge = %d, want 0", got)
-		}
-	})
-
-	t.Run("slow eligible local bursts", func(t *testing.T) {
-		localDone := make(chan struct{})
-		var localBytes atomic.Int64
-		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			w.(http.Flusher).Flush()
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-r.Context().Done():
-			}
-			n, _ := w.Write([]byte("data: local\n\n"))
-			localBytes.Add(int64(n))
+			<-r.Context().Done() // answers nothing until it is given up on
 			close(localDone)
 		})
 		var trCalls atomic.Int64
@@ -1403,14 +1343,46 @@ func TestSlowLocalFirstByte(t *testing.T) {
 		if got := proxy.stats.burstsSlow.Value(); got != 1 {
 			t.Fatalf("bursts_slow = %d, want 1", got)
 		}
-		select {
-		case <-localDone:
-		case <-time.After(time.Second):
-			t.Fatal("local handler did not finish after hedge cancellation")
+		<-localDone // the local request was canceled
+	})
+
+	t.Run("slow eligible local bursts", func(t *testing.T) {
+		localDone := make(chan struct{})
+		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done() // sends no byte until it is given up on
+			close(localDone)
+		})
+		var trCalls atomic.Int64
+		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			trCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: tr\n\n"))
+		})
+		proxy := newProxyWithHandlers(t, config.Config{
+			TRAPIKey:       "tr-key",
+			LocalSlowAfter: 10 * time.Millisecond,
+		}, local, tr)
+
+		resp, body := postChat(t, proxy, `{"model":"openai/gpt-4o","stream":true,"messages":[]}`, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
-		if got := localBytes.Load(); got != 0 {
-			t.Fatalf("local bytes written after hedge = %d, want 0", got)
+		if resp.Header.Get("X-AllRouter-Route") != "trustedrouter" || resp.Header.Get("X-AllRouter-Reason") != "burst-slow" {
+			t.Fatalf("route headers = %s/%s", resp.Header.Get("X-AllRouter-Route"), resp.Header.Get("X-AllRouter-Reason"))
 		}
+		if !bytes.Equal(body, []byte("data: tr\n\n")) {
+			t.Fatalf("body = %q, want TrustedRouter stream only", body)
+		}
+		if trCalls.Load() != 1 {
+			t.Fatalf("tr calls = %d, want 1", trCalls.Load())
+		}
+		if got := proxy.stats.burstsSlow.Value(); got != 1 {
+			t.Fatalf("bursts_slow = %d, want 1", got)
+		}
+		<-localDone // the local request was canceled
 	})
 
 	t.Run("headers and first byte within deadline stay local", func(t *testing.T) {

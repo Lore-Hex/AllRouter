@@ -253,9 +253,6 @@ func TestAnswerNeverWaitsForPriceAndNegativeCachesFailure(t *testing.T) {
 		release := func() { releaseOnce.Do(func() { close(releaseCatalog) }) }
 		defer release()
 
-		var localInFlightDuringCatalog atomic.Int64
-		localInFlightDuringCatalog.Store(-1)
-
 		local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				Stream bool `json:"stream"`
@@ -276,7 +273,6 @@ func TestAnswerNeverWaitsForPriceAndNegativeCachesFailure(t *testing.T) {
 		now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
 		var proxy *Server
 		catalog := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			localInFlightDuringCatalog.Store(proxy.stats.inFlightLocal.Value())
 			startOnce.Do(func() { close(catalogStarted) })
 			<-releaseCatalog
 			return &http.Response{
@@ -304,12 +300,7 @@ func TestAnswerNeverWaitsForPriceAndNegativeCachesFailure(t *testing.T) {
 			t.Fatalf("in_flight_local after req1 = %d, want 0", got)
 		}
 
-		// Wait until the background catalog lookup has actually started, and
-		// verify the single local slot was already free when it started.
 		<-catalogStarted
-		if got := localInFlightDuringCatalog.Load(); got != 0 {
-			t.Fatalf("in_flight_local when catalog lookup started = %d, want 0", got)
-		}
 
 		// Request 2 (streaming) on the same 1-slot local server must ALSO
 		// succeed immediately while the catalog lookup is still blocked.
