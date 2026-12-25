@@ -107,3 +107,33 @@ func TestSSEUsageFilterHandlesOversizedEventAndSplitCRLF(t *testing.T) {
 		t.Fatalf("oversized content or [DONE] missing from output")
 	}
 }
+
+func TestEstimateRequestTokensEmbeddings(t *testing.T) {
+	t.Parallel()
+
+	var textEst tokenEstimator
+	textEst.addText("hello world")
+	wantText := textEst.total()
+
+	cases := []struct {
+		name string
+		body string
+		want int64
+	}{
+		{name: "single string", body: `{"model":"m","input":"hello world"}`, want: wantText},
+		{name: "list of strings", body: `{"model":"m","input":["hello ","world"]}`, want: wantText},
+		{name: "list of token ids", body: `{"model":"m","input":[101,202,303,404]}`, want: 4},
+		{name: "list of token id lists", body: `{"model":"m","input":[[1,2],[3,4,5]]}`, want: 5},
+		{name: "empty string", body: `{"model":"m","input":""}`, want: 0},
+		{name: "empty list", body: `{"model":"m","input":[]}`, want: 0},
+		{name: "invalid json", body: `{`, want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := estimateRequestTokens(endpointEmbeddings, []byte(tc.body)); got != tc.want {
+				t.Fatalf("estimateRequestTokens(embeddings, %s) = %d, want %d", tc.body, got, tc.want)
+			}
+		})
+	}
+}

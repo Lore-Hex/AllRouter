@@ -21,6 +21,7 @@ const (
 
 type tokenUsage struct {
 	PromptTokens     int64
+	CacheReadTokens  int64
 	CompletionTokens int64
 	// ChargedMicro is the exact charge reported by the cloud, if Charged.
 	ChargedMicro int64
@@ -29,6 +30,7 @@ type tokenUsage struct {
 
 func (u *tokenUsage) merge(other tokenUsage) {
 	u.PromptTokens = max(u.PromptTokens, other.PromptTokens)
+	u.CacheReadTokens = min(max(u.CacheReadTokens, other.CacheReadTokens), u.PromptTokens)
 	u.CompletionTokens = max(u.CompletionTokens, other.CompletionTokens)
 	if other.Charged {
 		u.ChargedMicro, u.Charged = max(u.ChargedMicro, other.ChargedMicro), true
@@ -38,6 +40,8 @@ func (u *tokenUsage) merge(other tokenUsage) {
 type priceQuote struct {
 	Reference               string
 	PromptMicroPerToken     float64
+	CacheReadMicroPerToken  float64
+	HasCacheReadPrice       bool
 	CompletionMicroPerToken float64
 	Priced                  bool
 }
@@ -46,7 +50,17 @@ func (q priceQuote) costMicro(u tokenUsage) int64 {
 	if !q.Priced {
 		return 0
 	}
-	return int64(math.Round(float64(u.PromptTokens)*q.PromptMicroPerToken + float64(u.CompletionTokens)*q.CompletionMicroPerToken))
+	prompt := max(0, u.PromptTokens)
+	cached := min(max(0, u.CacheReadTokens), prompt)
+	cacheRate := q.PromptMicroPerToken
+	if q.HasCacheReadPrice {
+		cacheRate = q.CacheReadMicroPerToken
+	}
+	return int64(math.Round(
+		float64(prompt-cached)*q.PromptMicroPerToken +
+			float64(cached)*cacheRate +
+			float64(max(0, u.CompletionTokens))*q.CompletionMicroPerToken,
+	))
 }
 
 type savingsRecord struct {
@@ -104,6 +118,7 @@ type savingsMeter struct {
 	flushMu            sync.Mutex
 	file               string
 	now                func() time.Time
+	lockWait           func(time.Duration)
 	state              persistedSavingsState
 	pending            persistedSavingsState
 	usageUnknownTotal  int64
@@ -290,8 +305,9 @@ func (m *savingsMeter) HasHistory() bool {
 }
 
 // FlushIfDirty re-reads the shared state file, adds only what this copy counted
-// since its last save, writes the sum atomically, and adopts the sum so two
-// running copies see each other's spending without a lock file.
+// since its last save, writes the sum atomically, and adopts the sum. Holding a
+// lock on the state directory (with no extra file) keeps simultaneous saves
+// from overwriting each other.
 func (m *savingsMeter) FlushIfDirty() error {
 	if m.file == "" {
 		return nil
@@ -304,13 +320,21 @@ func (m *savingsMeter) FlushIfDirty() error {
 	delta, known := m.pending.clone(), m.state.clone()
 	m.mu.Unlock()
 
-	disk, err := readSavingsState(m.file, now)
 	if delta.isZero() {
-		if err == nil {
+		if disk, err := readSavingsState(m.file, now); err == nil {
 			m.adopt(disk, persistedSavingsState{}, now)
 		}
 		return nil
 	}
+
+	dir := filepath.Dir(m.file)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	unlock := lockStateDir(dir, m.now, m.lockWait)
+	defer unlock()
+
+	disk, err := readSavingsState(m.file, now)
 	if err == nil {
 		disk.apply(delta, 1)
 	} else {

@@ -28,9 +28,11 @@ var messagesTranslation = translation{
 }
 
 func anthropicUsageCapture(u anthropic.Usage) usageCapture {
+	prompt := max(0, u.PromptTokens)
 	usage := tokenUsage{
-		PromptTokens:     u.PromptTokens,
-		CompletionTokens: u.CompletionTokens,
+		PromptTokens:     prompt,
+		CacheReadTokens:  min(max(0, u.CachedTokens), prompt),
+		CompletionTokens: max(0, u.CompletionTokens),
 	}
 	return usageCapture{
 		Usage:    usage,

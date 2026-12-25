@@ -27,24 +27,42 @@ type usageCapture struct {
 	HasUsage bool
 }
 
+type tokenDetails struct {
+	CachedTokens int64 `json:"cached_tokens"`
+}
+
 // usageBody reads token counts and reported charges across all supported APIs.
 type usageBody struct {
-	PromptTokens        int64    `json:"prompt_tokens"`
-	CompletionTokens    int64    `json:"completion_tokens"`
-	InputTokens         int64    `json:"input_tokens"`
-	OutputTokens        int64    `json:"output_tokens"`
-	CacheReadTokens     int64    `json:"cache_read_input_tokens"`
-	CacheCreationTokens int64    `json:"cache_creation_input_tokens"`
-	TotalCostMicro      *int64   `json:"total_cost_microdollars"`
-	CostMicro           *int64   `json:"cost_microdollars"`
-	Cost                *float64 `json:"cost"`
-	CostStatus          string   `json:"cost_status"`
+	PromptTokens        int64         `json:"prompt_tokens"`
+	CompletionTokens    int64         `json:"completion_tokens"`
+	InputTokens         int64         `json:"input_tokens"`
+	OutputTokens        int64         `json:"output_tokens"`
+	CacheReadTokens     int64         `json:"cache_read_input_tokens"`
+	CacheCreationTokens int64         `json:"cache_creation_input_tokens"`
+	PromptTokensDetails *tokenDetails `json:"prompt_tokens_details"`
+	InputTokensDetails  *tokenDetails `json:"input_tokens_details"`
+	TotalCostMicro      *int64        `json:"total_cost_microdollars"`
+	CostMicro           *int64        `json:"cost_microdollars"`
+	Cost                *float64      `json:"cost"`
+	CostStatus          string        `json:"cost_status"`
 }
 
 func (u usageBody) tokens() tokenUsage {
+	// Anthropic's input_tokens excludes cached tokens, while OpenAI's
+	// prompt_tokens and Responses' input_tokens already include them.
+	cacheRead := max(0, u.CacheReadTokens)
+	prompt := max(max(0, u.PromptTokens), max(0, u.InputTokens)+cacheRead+max(0, u.CacheCreationTokens))
+	cached := cacheRead
+	if u.PromptTokensDetails != nil {
+		cached = max(cached, u.PromptTokensDetails.CachedTokens)
+	}
+	if u.InputTokensDetails != nil {
+		cached = max(cached, u.InputTokensDetails.CachedTokens)
+	}
 	usage := tokenUsage{
-		PromptTokens:     max(u.PromptTokens, u.InputTokens+u.CacheReadTokens+u.CacheCreationTokens),
-		CompletionTokens: max(u.CompletionTokens, u.OutputTokens),
+		PromptTokens:     prompt,
+		CacheReadTokens:  min(cached, prompt),
+		CompletionTokens: max(max(0, u.CompletionTokens), max(0, u.OutputTokens)),
 	}
 	usage.ChargedMicro, usage.Charged = u.chargedMicro()
 	return usage
@@ -395,10 +413,13 @@ func estimateRequestTokens(endpoint endpointFamily, raw []byte) int64 {
 	if len(raw) == 0 {
 		return 0
 	}
-	if endpoint == endpointMessages {
+	switch endpoint {
+	case endpointMessages:
 		return estimateAnthropicInputTokens(raw)
-	}
-	if endpoint != endpointChatCompletions && endpoint != endpointResponses {
+	case endpointEmbeddings:
+		return estimateEmbeddingTokens(raw)
+	case endpointChatCompletions, endpointResponses:
+	default:
 		return 0
 	}
 	var req struct {
@@ -476,4 +497,62 @@ func (e *tokenEstimator) addOpenAIItems(raw json.RawMessage, countTopString, cou
 			e.addText(s.Text)
 		}
 	}
+}
+
+// estimateEmbeddingTokens estimates input tokens for /v1/embeddings requests,
+// where input may be a string, a list of strings, a list of token IDs, or a
+// list of token-ID lists.
+func estimateEmbeddingTokens(raw []byte) int64 {
+	var req struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &req) != nil {
+		return 0
+	}
+	trimmed := bytes.TrimSpace(req.Input)
+	if len(trimmed) == 0 {
+		return 0
+	}
+	var est tokenEstimator
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			est.addText(s)
+		}
+		return est.total()
+	}
+	if trimmed[0] != '[' {
+		return 0
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(trimmed, &items) != nil {
+		return 0
+	}
+	var tokenIDs int64
+	for _, item := range items {
+		item = bytes.TrimSpace(item)
+		if len(item) == 0 {
+			continue
+		}
+		switch item[0] {
+		case '"':
+			var s string
+			if json.Unmarshal(item, &s) == nil {
+				est.addText(s)
+			}
+		case '[':
+			var nums []float64
+			if json.Unmarshal(item, &nums) == nil {
+				tokenIDs += int64(len(nums))
+			}
+		default:
+			if item[0] == '-' || (item[0] >= '0' && item[0] <= '9') {
+				var n float64
+				if json.Unmarshal(item, &n) == nil {
+					tokenIDs++
+				}
+			}
+		}
+	}
+	return est.total() + tokenIDs
 }

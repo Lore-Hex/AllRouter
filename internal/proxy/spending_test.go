@@ -1032,3 +1032,498 @@ func TestDailyLimitSurvivesALostOrDamagedStateFile(t *testing.T) {
 		}
 	}
 }
+
+func TestNonStreamedAndMissingUsageCloudRequestsEstimateSpend(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	prompt := strings.Repeat("hello ", 2000)
+	newMeteredProxy := func(t *testing.T, limit int64, rt roundTripFunc) *Server {
+		t.Helper()
+		p := newProxyWithTransports(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: limit}, nil, rt)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p,
+			pricedModel("openai/gpt-4o", "0.000002", "0.00001"),
+			pricedModel("openai/text-embedding-3-small", "0.00000002", "0"),
+		)
+		return p
+	}
+	httpResp := func(r *http.Request, status int, contentType string, body io.ReadCloser) *http.Response {
+		return &http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Header:     http.Header{"Content-Type": {contentType}},
+			Body:       body,
+			Request:    r,
+		}
+	}
+
+	t.Run("non-streamed 200 body breaks off", func(t *testing.T) {
+		t.Parallel()
+		for path, body := range map[string]string{
+			chatCompletionsPath: `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"` + prompt + `"}]}`,
+			messagesPath:        `{"model":"openai/gpt-4o","max_tokens":9000,"messages":[{"role":"user","content":"` + prompt + `"}]}`,
+			responsesPath:       `{"model":"openai/gpt-4o","input":"` + prompt + `"}`,
+			embeddingsPath:      `{"model":"openai/text-embedding-3-small","input":["` + strings.Repeat(prompt, 10) + `"]}`,
+		} {
+			t.Run(path, func(t *testing.T) {
+				t.Parallel()
+				calls := 0
+				p := newMeteredProxy(t, 100, func(r *http.Request) (*http.Response, error) {
+					calls++
+					partial := `{"id":"c1","model":"openai/gpt-4o","choices":[{"message":{"content":"` + strings.Repeat("word ", 2000)
+					return httpResp(r, http.StatusOK, "application/json", &errAfterReader{data: []byte(partial)}), nil
+				})
+				for range 5 {
+					postJSON(t, p, path, body, "")
+				}
+				if got := p.savings.TodayCloudSpendMicro(now); got == 0 || calls != 1 {
+					t.Fatalf("spend=%d micro after %d cloud calls, want >0 spend and 1 call before limit", got, calls)
+				}
+			})
+		}
+	})
+
+	t.Run("non-streamed 500 body breaking off is not counted", func(t *testing.T) {
+		t.Parallel()
+		p := newMeteredProxy(t, 0, func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusInternalServerError, "application/json", &errAfterReader{data: []byte(`{"error":`)}), nil
+		})
+		postChat(t, p, `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"`+prompt+`"}]}`, "")
+		if got := p.savings.TodayCloudSpendMicro(now); got != 0 {
+			t.Fatalf("broken 500 spend = %d, want 0", got)
+		}
+	})
+
+	t.Run("client gives up while cloud handles non-streamed request", func(t *testing.T) {
+		t.Parallel()
+		calls := 0
+		started := make(chan struct{}, 1)
+		p := newMeteredProxy(t, 1000, func(r *http.Request) (*http.Response, error) {
+			calls++
+			started <- struct{}{}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		for range 5 {
+			ctx, cancel := context.WithCancel(context.Background())
+			req := httptest.NewRequest(http.MethodPost, "http://allrouter.test"+chatCompletionsPath, strings.NewReader(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"`+prompt+`"}]}`)).WithContext(ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); p.ServeHTTP(httptest.NewRecorder(), req) }()
+			select {
+			case <-started:
+			case <-done:
+			}
+			cancel()
+			<-done
+		}
+		if got := p.savings.TodayCloudSpendMicro(now); got == 0 || calls != 1 {
+			t.Fatalf("spend=%d micro after %d cloud calls, want >0 spend and 1 call before limit", got, calls)
+		}
+	})
+
+	t.Run("streamed request canceled before headers is not counted", func(t *testing.T) {
+		t.Parallel()
+		started := make(chan struct{}, 1)
+		p := newMeteredProxy(t, 0, func(r *http.Request) (*http.Response, error) {
+			started <- struct{}{}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "http://allrouter.test"+chatCompletionsPath, strings.NewReader(`{"model":"openai/gpt-4o","stream":true,"messages":[{"role":"user","content":"`+prompt+`"}]}`)).WithContext(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); p.ServeHTTP(httptest.NewRecorder(), req) }()
+		<-started
+		cancel()
+		<-done
+		if got := p.savings.TodayCloudSpendMicro(now); got != 0 {
+			t.Fatalf("streamed request that never began spend = %d, want 0", got)
+		}
+	})
+
+	t.Run("non-streamed connection failure is not counted", func(t *testing.T) {
+		t.Parallel()
+		p := newMeteredProxy(t, 0, func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
+		postChat(t, p, `{"model":"openai/gpt-4o","messages":[{"role":"user","content":"`+prompt+`"}]}`, "")
+		if got := p.savings.TodayCloudSpendMicro(now); got != 0 {
+			t.Fatalf("connection failure spend = %d, want 0", got)
+		}
+	})
+
+	t.Run("finished cloud stream without usage estimates spend", func(t *testing.T) {
+		t.Parallel()
+		p := newMeteredProxy(t, 0, func(r *http.Request) (*http.Response, error) {
+			sse := "data: {\"id\":\"c1\",\"model\":\"openai/gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("word ", 5000) + "\"}}]}\n\ndata: [DONE]\n\n"
+			return httpResp(r, http.StatusOK, "text/event-stream", io.NopCloser(strings.NewReader(sse))), nil
+		})
+		postChat(t, p, `{"model":"openai/gpt-4o","stream":true,"messages":[{"role":"user","content":"`+prompt+`"}]}`, "")
+		if got := p.savings.TodayCloudSpendMicro(now); got == 0 {
+			t.Fatal("finished cloud stream without usage was counted as $0")
+		}
+	})
+}
+
+func TestClaudeModelNamesAndCloudFallbackPricing(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+
+	t.Run("cloud Claude names match catalog prices", func(t *testing.T) {
+		t.Parallel()
+		streamStart := func(model string) string {
+			return "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"" + model + "\",\"usage\":{\"input_tokens\":150000,\"output_tokens\":1}}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"some text\"}}\n\n"
+		}
+		streamEnd := "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+		for name, tc := range map[string]struct {
+			request string
+			body    func() io.ReadCloser
+		}{
+			"requested full name, response short name, cut off": {"anthropic/claude-sonnet-5.6", func() io.ReadCloser { return &errAfterReader{data: []byte(streamStart("claude-sonnet-5-6"))} }},
+			"requested short name, cut off":                     {"claude-sonnet-5-6", func() io.ReadCloser { return &errAfterReader{data: []byte(streamStart("claude-sonnet-5-6"))} }},
+			"requested dated name, cut off":                     {"claude-sonnet-5-6-20260930", func() io.ReadCloser { return &errAfterReader{data: []byte(streamStart("claude-sonnet-5-6-20260930"))} }},
+			"requested short name, finished without cost": {"claude-sonnet-5-6", func() io.ReadCloser {
+				return io.NopCloser(strings.NewReader(streamStart("claude-sonnet-5-6") + streamEnd))
+			}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				calls := 0
+				p := newProxyWithTransports(t, config.Config{TRAPIKey: "k", MaxCloudSpendMicro: 1_000_000}, nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Status:     "200 OK",
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       tc.body(),
+						Request:    r,
+					}, nil
+				}))
+				p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+				setCatalogModels(p, pricedModel("anthropic/claude-sonnet-5.6", "0.000003", "0.000015"))
+				for range 10 {
+					postExpectPanic(p, messagesPath, `{"model":"`+tc.request+`","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+				}
+				if got := p.savings.TodayCloudSpendMicro(now); got < 1_000_000 || calls > 3 {
+					t.Fatalf("spend=%d micro after %d cloud calls with $1 limit; unpriced=%+v", got, calls, p.savings.cloudUnpricedUsage)
+				}
+			})
+		}
+	})
+
+	t.Run("cloud falls back to requested model when response model is unpriced", func(t *testing.T) {
+		t.Parallel()
+		tr := jsonHandler(http.StatusOK, `{"id":"c1","model":"gpt-4o-vendor-alias","usage":{"prompt_tokens":100,"completion_tokens":50}}`, nil)
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "k"}, nil, tr)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p, pricedModel("openai/gpt-4o", "0.000002", "0.00001"))
+
+		resp, body := postChat(t, p, `{"model":"openai/gpt-4o","messages":[]}`, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		if got, want := p.savings.TodayCloudSpendMicro(now), int64(100*2+50*10); got != want {
+			t.Fatalf("spend = %d, want %d from requested model fallback", got, want)
+		}
+	})
+
+	t.Run("local Claude aliases show savings", func(t *testing.T) {
+		t.Parallel()
+		local := jsonHandler(http.StatusOK, `{"id":"m1","type":"message","role":"assistant","model":"qwen3-coder","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1000000,"output_tokens":0}}`, nil)
+		for _, model := range []string{"anthropic/claude-sonnet-5.6", "claude-sonnet-5-6", "claude-sonnet-5-6-20260930"} {
+			p := newProxyWithHandlers(t, config.Config{Aliases: map[string]string{model: "qwen3-coder"}}, allEndpoints{local}, nil)
+			setCatalogModels(p, pricedModel("anthropic/claude-sonnet-5.6", "0.000003", "0.000015"))
+			if resp, body := postJSON(t, p, messagesPath, `{"model":"`+model+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, ""); resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d %s", resp.StatusCode, body)
+			}
+			if saved, _, _ := p.savings.Totals(); saved != 3_000_000 {
+				t.Fatalf("%s served locally: saved %d micro, want 3000000", model, saved)
+			}
+		}
+	})
+
+	t.Run("non-Claude models do not fuzzy-match dots or dates", func(t *testing.T) {
+		t.Parallel()
+		tr := jsonHandler(http.StatusOK, `{"id":"c1","model":"openai/gpt-4-1-20260930","usage":{"prompt_tokens":1000,"completion_tokens":10}}`, nil)
+		p := newProxyWithHandlers(t, config.Config{TRAPIKey: "k", TRCatalogURL: "http://catalog.test/v1"}, nil, tr)
+		p.catalog = &http.Client{Transport: handlerTransport{handler: jsonHandler(http.StatusOK, `{"data":[{"id":"openai/gpt-4.1","pricing":{"prompt":"0.000002","completion":"0.00001"}}]}`, nil)}}
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p, pricedModel("openai/gpt-4.1", "0.000002", "0.00001"))
+
+		resp, body := postChat(t, p, `{"model":"openai/gpt-4-1-20260930","messages":[]}`, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		p.pricer.wait()
+		if got := p.savings.TodayCloudSpendMicro(now); got != 0 {
+			t.Fatalf("non-Claude fuzzy match spend = %d, want 0", got)
+		}
+	})
+}
+
+func TestCachedPromptTokensUseCacheReadPrice(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	const name = "anthropic/claude-sonnet-5.6"
+	cachedModel := func(cachePrice any) map[string]any {
+		m := pricedModel(name, "0.000003", "0.000015")
+		if cachePrice != nil {
+			m["pricing"].(map[string]any)["input_cache_read"] = cachePrice
+		}
+		return m
+	}
+	const (
+		messagesUsage  = `{"input_tokens":100,"cache_read_input_tokens":149900,"cache_creation_input_tokens":0,"output_tokens":1}`
+		chatUsage      = `{"prompt_tokens":150000,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":149900}}`
+		responsesUsage = `{"input_tokens":150000,"output_tokens":1,"input_tokens_details":{"cached_tokens":149900}}`
+		wantCached     = int64(100*3 + 149900*3/10 + 15) // 45,285 micro-dollars
+		wantNormal     = int64(150000*3 + 15)            // 450,015 micro-dollars
+	)
+
+	t.Run("cloud stream cut off preserves cache read tokens", func(t *testing.T) {
+		t.Parallel()
+		p := newProxyWithTransports(t, config.Config{TRAPIKey: "k"}, nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Request:    r,
+				Body:       &errAfterReader{data: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"" + name + "\",\"usage\":" + messagesUsage + "}}\n\n")},
+			}, nil
+		}))
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p, cachedModel("0.0000003"))
+		postExpectPanic(p, messagesPath, `{"model":"`+name+`","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+		if got := p.savings.TodayCloudSpendMicro(now); got != wantCached {
+			t.Fatalf("cutoff spend = %d, want %d", got, wantCached)
+		}
+	})
+
+	for path, tc := range map[string]struct{ body, answer string }{
+		messagesPath:        {`{"model":"qwen3-coder","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, `{"id":"m1","type":"message","role":"assistant","model":"qwen3-coder","content":[{"type":"text","text":"ok"}],"usage":` + messagesUsage + `}`},
+		chatCompletionsPath: {`{"model":"qwen3-coder","messages":[{"role":"user","content":"hi"}]}`, `{"id":"c1","model":"qwen3-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":` + chatUsage + `}`},
+		responsesPath:       {`{"model":"qwen3-coder","input":"hi"}`, `{"id":"r1","object":"response","model":"qwen3-coder","output":[],"usage":` + responsesUsage + `}`},
+	} {
+		t.Run("local savings "+path, func(t *testing.T) {
+			t.Parallel()
+			p := newProxyWithHandlers(t, config.Config{SavingsReference: name}, allEndpoints{jsonHandler(http.StatusOK, tc.answer, nil)}, nil)
+			p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+			setCatalogModels(p, cachedModel("0.0000003"))
+			if resp, body := postJSON(t, p, path, tc.body, ""); resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d %s", resp.StatusCode, body)
+			}
+			if saved, _, _ := p.savings.Totals(); saved != wantCached {
+				t.Fatalf("saved = %d, want %d", saved, wantCached)
+			}
+			snap := p.savings.Snapshot(1)
+			if snap["local_tokens_prompt"].(int64) != 150000 {
+				t.Fatalf("local_tokens_prompt = %v, want 150000", snap["local_tokens_prompt"])
+			}
+		})
+	}
+
+	t.Run("translated local messages preserves cached tokens", func(t *testing.T) {
+		t.Parallel()
+		local := jsonHandler(http.StatusOK, `{"id":"c1","model":"qwen3-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":`+chatUsage+`}`, nil)
+		p := newProxyWithHandlers(t, config.Config{SavingsReference: name}, local, nil)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p, cachedModel("0.0000003"))
+		if resp, body := postJSON(t, p, messagesPath, `{"model":"qwen3-coder","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d %s", resp.StatusCode, body)
+		}
+		if saved, _, _ := p.savings.Totals(); saved != wantCached {
+			t.Fatalf("translated local messages saved = %d, want %d", saved, wantCached)
+		}
+	})
+
+	t.Run("without or invalid cache price uses normal prompt price; zero cache price charges zero", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			cachePrice any
+			want       int64
+		}{
+			{name: "missing", cachePrice: nil, want: wantNormal},
+			{name: "negative rejected", cachePrice: "-0.000001", want: wantNormal},
+			{name: "explicit zero", cachePrice: "0", want: 100*3 + 15},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				local := jsonHandler(http.StatusOK, `{"id":"c1","model":"qwen3-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":`+chatUsage+`}`, nil)
+				p := newProxyWithHandlers(t, config.Config{SavingsReference: name}, local, nil)
+				p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+				setCatalogModels(p, cachedModel(tc.cachePrice))
+				if resp, body := postChat(t, p, `{"model":"qwen3-coder","messages":[{"role":"user","content":"hi"}]}`, ""); resp.StatusCode != http.StatusOK {
+					t.Fatalf("status=%d %s", resp.StatusCode, body)
+				}
+				if saved, _, _ := p.savings.Totals(); saved != tc.want {
+					t.Fatalf("saved = %d, want %d", saved, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestLocalEmbeddingsIgnoreChatSavingsReference(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	local := jsonHandler(http.StatusOK, `{"object":"list","model":"nomic-embed-text","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":1000000,"total_tokens":1000000}}`, nil)
+	run := func(model string) (saved, promptTokens int64) {
+		p := newProxyWithHandlers(t, config.Config{
+			SavingsReference: "anthropic/claude-sonnet-5.6",
+			Aliases:          map[string]string{"openai/text-embedding-3-small": "nomic-embed-text"},
+		}, local, nil)
+		p.savings = newSavingsMeterForTest("", func() time.Time { return now })
+		setCatalogModels(p,
+			pricedModel("anthropic/claude-sonnet-5.6", "0.000003", "0.000015"),
+			pricedModel("openai/text-embedding-3-small", "0.00000002", "0"),
+		)
+		if resp, body := postJSON(t, p, embeddingsPath, `{"model":"`+model+`","input":"x"}`, ""); resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d %s", resp.StatusCode, body)
+		}
+		saved, _, _ = p.savings.Totals()
+		promptTokens = p.savings.Snapshot(1)["local_tokens_prompt"].(int64)
+		return saved, promptTokens
+	}
+
+	if saved, tokens := run("openai/text-embedding-3-small"); saved != 20000 || tokens != 1_000_000 {
+		t.Fatalf("aliased embedding: saved=%d tokens=%d, want 20000 / 1000000", saved, tokens)
+	}
+	if saved, tokens := run("nomic-embed-text"); saved != 0 || tokens != 1_000_000 {
+		t.Fatalf("unpriced local embedding: saved=%d tokens=%d, want 0 / 1000000", saved, tokens)
+	}
+}
+
+func TestCloseWaitsForRunningPaidStreamBeforeFinalSave(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	t.Run("saves cost of stream interrupted at shutdown", func(t *testing.T) {
+		t.Parallel()
+		chunk := []byte("data: {\"id\":\"c1\",\"model\":\"openai/gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + strings.Repeat("word ", 500) + "\"}}]}\n\n")
+		lost := 0
+		const rounds = 30
+		for range rounds {
+			file := filepath.Join(t.TempDir(), "state.json")
+			p := newProxyWithTransports(t, config.Config{TRAPIKey: "k", StateFile: file}, nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				pr, pw := io.Pipe()
+				go func() {
+					_, _ = pw.Write(chunk)
+					<-r.Context().Done()
+					_ = pw.CloseWithError(r.Context().Err())
+				}()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       pr,
+					Request:    r,
+				}, nil
+			}))
+			p.savings = newSavingsMeterForTest(file, clock)
+			setCatalogModels(p, pricedModel("openai/gpt-4o", "0.000002", "0.00001"))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			req := httptest.NewRequest(http.MethodPost, "http://allrouter.test"+chatCompletionsPath, strings.NewReader(`{"model":"openai/gpt-4o","stream":true,"messages":[{"role":"user","content":"hello"}]}`)).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/json")
+			resp, done, err := openHandlerResponseWithDone(req, p)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			_, _ = bufio.NewReader(resp.Body).ReadString('\n')
+			cancel()
+			p.Close()
+			onDisk, _ := readSavingsState(file, now)
+			_ = resp.Body.Close()
+			done()
+			if onDisk.CloudSpendUSDMicro == 0 {
+				lost++
+			}
+		}
+		if lost > 0 {
+			t.Fatalf("running stream cost missing from state file in %d of %d stops", lost, rounds)
+		}
+	})
+
+	t.Run("gives up waiting after drain deadline when a handler is stuck", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		drainEntered := make(chan struct{})
+		drainCtx, cancelDrain := context.WithCancel(context.Background())
+		defer cancelDrain()
+
+		p := newProxyWithTransports(t, config.Config{TRAPIKey: "k"}, nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			close(entered)
+			<-release
+			return nil, errors.New("released")
+		}))
+		p.newDrainContext = func() (context.Context, context.CancelFunc) {
+			close(drainEntered)
+			return drainCtx, cancelDrain
+		}
+
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			req := httptest.NewRequest(http.MethodPost, "http://allrouter.test"+chatCompletionsPath, strings.NewReader(`{"model":"openai/gpt-4o","messages":[]}`))
+			p.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		<-entered
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			p.Close()
+		}()
+		<-drainEntered
+		cancelDrain()
+		<-closeDone
+		close(release)
+		<-reqDone
+	})
+}
+
+func TestSimultaneousSavesKeepBothCopiesSpending(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	lost := 0
+	const rounds = 200
+	for range rounds {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "state.json")
+		copies := []*savingsMeter{newSavingsMeterForTest(file, clock), newSavingsMeterForTest(file, clock)}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, m := range copies {
+			m.RecordCloudUsage(tokenUsage{ChargedMicro: 1000, Charged: true}, priceQuote{})
+			wg.Go(func() { <-start; m.Close() })
+		}
+		close(start)
+		wg.Wait()
+		if got := newSavingsMeterForTest(file, clock).TodayCloudSpendMicro(now); got != 2000 {
+			lost++
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "state.json" {
+			t.Fatalf("unexpected files in state dir: %v", entries)
+		}
+	}
+	if lost > 0 {
+		t.Fatalf("one copy's spending was lost in %d of %d simultaneous saves", lost, rounds)
+	}
+}

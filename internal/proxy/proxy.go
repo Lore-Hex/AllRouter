@@ -42,6 +42,7 @@ const (
 	max404SniffBytes     = 64 << 10
 	catalogTimeout       = 5 * time.Second
 	localModelsTimeout   = 5 * time.Second
+	closeDrainTimeout    = 2 * time.Second
 )
 
 type endpointFamily string
@@ -64,23 +65,27 @@ type SavingsTotals struct {
 
 // Server is the AllRouter HTTP proxy.
 type Server struct {
-	cfg            config.Config
-	poolMu         sync.RWMutex
-	pool           *localPool
-	tr             *upstream.TrustedRouter
-	stats          *stats
-	models         modelsCache
-	priceCatalog   modelsCache
-	catalog        *http.Client
-	catalogTimeout time.Duration
-	savings        *savingsMeter
-	pricer         asyncPricer
-	cloud          *cloudControl
-	runtime        runtimeSettings
-	warmRetryDelay time.Duration
-	logStop        chan struct{}
-	logDone        chan struct{}
-	closeOnce      sync.Once
+	cfg             config.Config
+	poolMu          sync.RWMutex
+	pool            *localPool
+	tr              *upstream.TrustedRouter
+	stats           *stats
+	models          modelsCache
+	priceCatalog    modelsCache
+	catalog         *http.Client
+	catalogTimeout  time.Duration
+	savings         *savingsMeter
+	pricer          asyncPricer
+	cloud           *cloudControl
+	runtime         runtimeSettings
+	warmRetryDelay  time.Duration
+	logStop         chan struct{}
+	logDone         chan struct{}
+	inFlightMu      sync.Mutex
+	closing         bool
+	inFlight        sync.WaitGroup
+	newDrainContext func() (context.Context, context.CancelFunc)
+	closeOnce       sync.Once
 }
 
 // New builds a configured proxy server.
@@ -176,6 +181,16 @@ func (s *Server) WarmPricingCatalog() {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.inFlightMu.Lock()
+	tracked := !s.closing
+	if tracked {
+		s.inFlight.Add(1)
+	}
+	s.inFlightMu.Unlock()
+	if tracked {
+		defer s.inFlight.Done()
+	}
+
 	writeErr := errorsForPath(r.URL.Path)
 	if reason := s.refusedWithoutToken(r); reason != "" {
 		writeErr(w, s.defaultRoute(), policy.ReasonPolicy, http.StatusForbidden, "token_required", reason, "authentication_error")
@@ -510,6 +525,9 @@ func (s *Server) serveTrustedRouterRaw(w http.ResponseWriter, r *http.Request, p
 			writePassthroughUnsupported(w, r.URL.Path, reason, writeErr)
 			return
 		}
+		if !requestStream && r.Context().Err() != nil {
+			s.finishEstimatedCloud(reason, endpoint, decision, cloudModel, cloudBody)
+		}
 		status, message := trustedRouterError(err)
 		writeErr(w, policy.RouteTrustedRouter, reason, status, "trustedrouter_upstream_error", message, "api_error")
 		return
@@ -622,6 +640,7 @@ func (s *Server) defaultRoute() policy.Route {
 // Close flushes persistent savings state and stops background proxy goroutines.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
+		s.waitInFlight()
 		s.pricer.wait()
 		if s.logStop != nil {
 			close(s.logStop)
@@ -635,6 +654,34 @@ func (s *Server) Close() {
 			s.tr.Close()
 		}
 	})
+}
+
+// waitInFlight lets running requests finish for a moment, so that the last save
+// has their cost.
+func (s *Server) waitInFlight() {
+	s.inFlightMu.Lock()
+	s.closing = true
+	s.inFlightMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.inFlight.Wait()
+		close(done)
+	}()
+
+	ctx, cancel := s.drainContext()
+	defer cancel()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (s *Server) drainContext() (context.Context, context.CancelFunc) {
+	if s.newDrainContext != nil {
+		return s.newDrainContext()
+	}
+	return context.WithTimeout(context.Background(), closeDrainTimeout)
 }
 
 // ToggleCloud switches cloud egress between the configured mode and off.
@@ -804,6 +851,9 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			body, err = readBoundedBody(resp.Body, maxUpstreamJSONBytes)
 		}
 		if err != nil {
+			if route == policy.RouteTrustedRouter && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				s.finishEstimatedCloud(reason, endpoint, decision, fallbackModel, meta.cloudBody)
+			}
 			w.Header().Del("Content-Length")
 			w.Header().Del("Content-Encoding")
 			errorsFor(endpoint)(w, route, reason, http.StatusBadGateway, "upstream_read_error", err.Error(), "api_error")
@@ -820,6 +870,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 				route:         route,
 				reason:        reason,
 				decision:      decision,
+				endpoint:      endpoint,
 				fallbackModel: fallbackModel,
 				capture:       capture,
 			}, nil)
@@ -874,6 +925,7 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			route:         route,
 			reason:        reason,
 			decision:      decision,
+			endpoint:      endpoint,
 			fallbackModel: fallbackModel,
 			streaming:     true,
 		}
@@ -883,12 +935,17 @@ func (s *Server) serveResponse(w http.ResponseWriter, r *http.Request, resp *htt
 			out.capture = meta.serverUsage()
 		}
 		cutOff := readErr != nil || writeErr != nil || r.Context().Err() != nil
-		if cutOff && scanner != nil && scanner.trackOutput && (liveRecorder == nil || !liveRecorder.recordedExact) {
-			out.cutOffEstimate = true
+		if (cutOff || !out.capture.HasUsage) && scanner != nil && scanner.trackOutput && (liveRecorder == nil || !liveRecorder.recordedExact) {
+			var estPrompt int64
 			if out.capture.Usage.PromptTokens == 0 {
-				out.estPrompt = estimateRequestTokens(endpoint, meta.cloudBody)
+				estPrompt = estimateRequestTokens(endpoint, meta.cloudBody)
 			}
-			out.estCompletion = scanner.StreamedTokens()
+			estCompletion := scanner.StreamedTokens()
+			if out.capture.HasUsage || estPrompt > 0 || estCompletion > 0 {
+				out.cutOffEstimate = true
+				out.estPrompt = estPrompt
+				out.estCompletion = estCompletion
+			}
 		}
 		s.finishUsage(out, liveRecorder)
 	} else if route == policy.RouteTrustedRouter {
@@ -1054,12 +1111,29 @@ type usageOutcome struct {
 	route          policy.Route
 	reason         policy.Reason
 	decision       policy.Decision
+	endpoint       endpointFamily
 	fallbackModel  string
 	capture        usageCapture
 	streaming      bool
 	cutOffEstimate bool
 	estPrompt      int64
 	estCompletion  int64
+}
+
+func (s *Server) finishEstimatedCloud(reason policy.Reason, endpoint endpointFamily, decision policy.Decision, cloudModel string, cloudBody []byte) {
+	estPrompt := estimateRequestTokens(endpoint, cloudBody)
+	if estPrompt == 0 {
+		return
+	}
+	s.finishUsage(usageOutcome{
+		route:          policy.RouteTrustedRouter,
+		reason:         reason,
+		decision:       decision,
+		endpoint:       endpoint,
+		fallbackModel:  cloudModel,
+		cutOffEstimate: true,
+		estPrompt:      estPrompt,
+	}, nil)
 }
 
 // finishUsage is the single path that counts usage and logs cloud completions.
@@ -1097,14 +1171,11 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 		case policy.RouteTrustedRouter:
 			capture := out.capture
 			if out.cutOffEstimate && quote.Priced {
-				prompt := capture.Usage.PromptTokens
-				if prompt == 0 {
-					prompt = out.estPrompt
+				est := capture.Usage
+				if est.PromptTokens == 0 {
+					est.PromptTokens = out.estPrompt
 				}
-				est := tokenUsage{
-					PromptTokens:     prompt,
-					CompletionTokens: max(capture.Usage.CompletionTokens, out.estCompletion),
-				}
+				est.CompletionTokens = max(est.CompletionTokens, out.estCompletion)
 				if est != (tokenUsage{}) {
 					capture.Usage, capture.HasUsage = est, true
 				}
@@ -1119,7 +1190,7 @@ func (s *Server) finishUsage(out usageOutcome, liveRecorder *cloudStreamRecorder
 		}
 	}
 
-	models := s.pricingCandidates(out.route, out.decision, responseModel(out.capture, out.fallbackModel))
+	models := s.pricingCandidates(out)
 	if quote, ready := s.resolveQuote(context.Background(), models, false); ready {
 		apply(quote)
 		return

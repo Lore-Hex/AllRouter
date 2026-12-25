@@ -93,7 +93,7 @@ Set `TRUSTEDROUTER_API_KEY` ([get one](https://trustedrouter.com)) to allow the 
 | `-local-slow-after 20s` | Move a stream on if there is no first token after 20 seconds. Off by default |
 | `-burst-on-error=false` | Return local errors instead of using the cloud |
 
-The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. If you use another cloud service, cost is estimated from TrustedRouter's price list, and models it doesn't list count as free, so set a limit there as well.
+The daily limit counts the exact cost TrustedRouter reports, for every API and also for streams. Requests that are already running when the limit is reached finish. Copies of AllRouter running on the same computer share the limit. The cost is estimated from TrustedRouter's price list when it isn't reported: when a request breaks off early, or when you use another cloud service. Models that are not on the list then count as free, so set a limit at that service as well.
 
 On macOS and Linux, `kill -USR1` on the process turns the cloud off, and once more turns it on again. Closing the terminal window stops AllRouter; start it with `nohup allrouter &` to keep it.
 
@@ -208,7 +208,7 @@ A container needs the token because its port is reached from outside it. On Linu
 
 ## Savings, stats and metrics
 
-`http://127.0.0.1:8383/ui` shows savings, live routing and backups. Savings compare local tokens with the cloud price of the model your tool asked for. For a local-only name, pick the comparison with `-savings-reference anthropic/claude-sonnet-5.6`. Without a comparison, tokens are counted but no dollars are claimed.
+`http://127.0.0.1:8383/ui` shows savings, live routing and backups. Savings compare local tokens with the cloud price of the model your tool asked for, with the lower price for cached tokens where there is one. For a local-only chat model, pick the comparison with `-savings-reference anthropic/claude-sonnet-5.6`. Without a comparison, tokens are counted but no dollars are claimed.
 
 Totals are kept in `~/.allrouter/state.json`. `GET /stats` returns everything as JSON and `GET /metrics` in Prometheus format; [grafana-dashboard.json](grafana-dashboard.json) is a dashboard to start from.
 
