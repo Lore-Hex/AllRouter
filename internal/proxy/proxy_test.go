@@ -414,7 +414,7 @@ func TestMessagesLocalTranslationAndCloudPassthrough(t *testing.T) {
 		}
 	})
 
-	t.Run("inline system message is normalized for TrustedRouter", func(t *testing.T) {
+	t.Run("inline system message is sent unchanged to TrustedRouter", func(t *testing.T) {
 		t.Parallel()
 		seenBody := make(chan []byte, 1)
 		tr := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -437,32 +437,20 @@ func TestMessagesLocalTranslationAndCloudPassthrough(t *testing.T) {
 		})
 		proxy := newProxyWithHandlers(t, config.Config{TRAPIKey: "tr-key"}, nil, tr)
 
-		resp, body := postJSON(t, proxy, messagesPath, `{
+		raw := `{
 			"model":"anthropic/claude-sonnet-5",
 			"max_tokens":16,
 			"messages":[
 				{"role":"system","content":"desktop instructions"},
 				{"role":"user","content":"ping"}
 			]
-		}`, "")
+		}`
+		resp, body := postJSON(t, proxy, messagesPath, raw, "")
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
 		}
-
-		var forwarded struct {
-			System   string `json:"system"`
-			Messages []struct {
-				Role string `json:"role"`
-			} `json:"messages"`
-		}
-		if err := json.Unmarshal(<-seenBody, &forwarded); err != nil {
-			t.Fatal(err)
-		}
-		if forwarded.System != "desktop instructions" {
-			t.Fatalf("system = %q", forwarded.System)
-		}
-		if len(forwarded.Messages) != 1 || forwarded.Messages[0].Role != "user" {
-			t.Fatalf("messages = %#v", forwarded.Messages)
+		if got := <-seenBody; !bytes.Equal(got, []byte(raw)) {
+			t.Fatalf("trustedrouter body = %s, want byte-identical %s", got, raw)
 		}
 	})
 
