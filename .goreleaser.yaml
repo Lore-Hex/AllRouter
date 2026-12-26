@@ -24,3 +24,8 @@ checksum:
 
 changelog:
   use: github
+
+release:
+  draft: true # the workflow publishes it once the build statement is signed
+  replace_existing_draft: true
+  prerelease: auto

@@ -738,3 +738,18 @@ func TestStateFileRefusesReservedLauncherNames(t *testing.T) {
 		t.Fatalf("BURSTY_STATE_FILE=/tmp/burstyrouter-codex.log err = %v, want refusal", err)
 	}
 }
+
+func TestDashboardSettingsFileOnWindows(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	for _, env := range []map[string]string{
+		{"USERPROFILE": home},
+		{"USERPROFILE": "/elsewhere", "HOME": home},
+	} {
+		got := defaultConfigFile(func(name string) (string, bool) { v, ok := env[name]; return v, ok })
+		if want := filepath.Join(home, ".config", "allrouter", "config.json"); got != want {
+			t.Errorf("with %v: %q, want %q", env, got, want)
+		}
+	}
+}

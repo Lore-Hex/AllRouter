@@ -32,9 +32,9 @@ With [Go](https://go.dev/dl/) 1.24 or newer (it fetches the version it needs by 
 go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest
 ```
 
-This puts `allrouter` in `$(go env GOPATH)/bin`; add that folder to your `PATH` if the command is not found. From a checkout, `go build ./cmd/allrouter` does the same.
+This puts `allrouter` in `$(go env GOPATH)/bin`; add that folder to your `PATH` if the command is not found. From a checkout, `go install ./cmd/allrouter` does the same.
 
-Without either, on Linux and Windows: take the file for your computer from the [latest release](https://github.com/Lore-Hex/AllRouter/releases/latest), unpack it, and put `allrouter` in a folder on your `PATH`. (There are files for macOS too, but a Mac blocks programs from a browser that Apple hasn't checked.) `gh attestation verify <file> --repo Lore-Hex/AllRouter` shows that GitHub built a file from this repository.
+Without either, on Linux and Windows: take the file for your computer from the [latest release](https://github.com/Lore-Hex/AllRouter/releases/latest), unpack it, and put `allrouter` in a folder on your `PATH`. (There are files for macOS too, but a Mac blocks programs from a browser that Apple hasn't checked.) Before you unpack it, `gh attestation verify <file> --repo Lore-Hex/AllRouter` shows that GitHub built it from this repository.
 
 There is also a [Docker image](#docker) you build yourself.
 

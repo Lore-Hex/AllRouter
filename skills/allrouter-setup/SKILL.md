@@ -33,7 +33,7 @@ If an older copy is still running as a server, leave it until the questions in s
 
 Common ones:
 
-- **No local server.** Offer Ollama (https://ollama.com). Pick a model that can call tools and fits in memory; ask before a large download.
+- **No local server.** Offer Ollama (https://ollama.com). Pick a model that can call tools and fits in memory; ask before a large download. Names that end in `cloud` (such as `gpt-oss:120b-cloud`) run at Ollama, not on the user's computer.
 - **Context window too small.** Coding agents want 32k tokens or more. For Ollama, set `OLLAMA_CONTEXT_LENGTH=65536` where the server starts and restart it. A larger window needs more memory.
 - **No cloud key.** That is fine: requests to the user's own models need none.
 

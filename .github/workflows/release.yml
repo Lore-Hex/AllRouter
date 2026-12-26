@@ -29,3 +29,6 @@ jobs:
       - uses: actions/attest@v4
         with:
           subject-checksums: dist/checksums.txt
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
