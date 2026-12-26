@@ -568,8 +568,10 @@ func defaultConfigFile(lookupEnv func(string) (string, bool)) string {
 	if configHome, ok := lookupEnv("XDG_CONFIG_HOME"); ok && strings.TrimSpace(configHome) != "" {
 		return filepath.Join(configHome, brand.Active().DataDir, "config.json")
 	}
-	if home, ok := lookupEnv("HOME"); ok && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".config", brand.Active().DataDir, "config.json")
+	for _, name := range []string{"HOME", "USERPROFILE"} { // Windows sets only the second
+		if home, ok := lookupEnv(name); ok && strings.TrimSpace(home) != "" {
+			return filepath.Join(home, ".config", brand.Active().DataDir, "config.json")
+		}
 	}
 	return ""
 }

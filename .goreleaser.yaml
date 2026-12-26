@@ -10,7 +10,7 @@ builds:
     goos: [darwin, linux, windows]
     goarch: [amd64, arm64]
     ldflags:
-      - -s -w -X main.version={{ .Version }}
+      - -s -w -X main.version=v{{ .Version }}
 
 archives:
   - formats: [tar.gz]
@@ -24,3 +24,8 @@ checksum:
 
 changelog:
   use: github
+
+release:
+  draft: true # the workflow publishes it once the build statement is signed
+  replace_existing_draft: true
+  prerelease: auto
