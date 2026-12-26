@@ -18,13 +18,25 @@
 
 ## Install
 
+With [Homebrew](https://brew.sh), on macOS and Linux:
+
+```bash
+brew install lore-hex/tap/allrouter
+```
+
+Use this full name. Homebrew doesn't load formulas from other sources by their short name until you trust them.
+
 With [Go](https://go.dev/dl/) 1.24 or newer (it fetches the version it needs by itself):
 
 ```bash
 go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest
 ```
 
-This puts `allrouter` in `$(go env GOPATH)/bin`; add that folder to your `PATH` if the command is not found. From a checkout, `go build ./cmd/allrouter` does the same. There is also a [Docker image](#docker) you build yourself.
+This puts `allrouter` in `$(go env GOPATH)/bin`; add that folder to your `PATH` if the command is not found. From a checkout, `go build ./cmd/allrouter` does the same.
+
+Without either, on Linux and Windows: take the file for your computer from the [latest release](https://github.com/Lore-Hex/AllRouter/releases/latest), unpack it, and put `allrouter` in a folder on your `PATH`. (There are files for macOS too, but a Mac blocks programs from a browser that Apple hasn't checked.) `gh attestation verify <file> --repo Lore-Hex/AllRouter` shows that GitHub built a file from this repository.
+
+There is also a [Docker image](#docker) you build yourself.
 
 ## Local servers
 

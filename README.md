@@ -8,7 +8,7 @@ Run your coding agent on your own hardware, and only pay for the cloud when your
 AllRouter is one address for all your models. Your tools talk to it; it sends each request to Ollama, LM Studio, llama.cpp or vLLM on your machine, and moves a request to the cloud when the local model is busy, down, too small for the prompt, or slower than you allow for a streamed answer.
 
 ```bash
-go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest
+brew install lore-hex/tap/allrouter
 
 allrouter claude               # Claude Code, your local model first
 allrouter codex                # Codex, your local model first
@@ -16,6 +16,8 @@ allrouter claude -cloud=off    # your local model only
 ```
 
 That is the whole setup if Ollama is running. It sets the model and its real context window for the session and leaves your own Claude Code and Codex settings as they are. `allrouter doctor` checks everything and tells you how to fix what is wrong, including the most common problem: a context window too small for a coding agent.
+
+Without Homebrew: `go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest`, or [download it](https://github.com/Lore-Hex/AllRouter/releases/latest) for Linux or Windows.
 
 To let requests overflow to the cloud, add a [TrustedRouter](https://trustedrouter.com) key, say which cloud model stands in for your local one, and set a daily limit if you like:
 

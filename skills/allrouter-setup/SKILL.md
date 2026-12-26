@@ -9,11 +9,22 @@ Do the setup for the user. Run the checks yourself instead of asking what you ca
 
 ## 1. Install and check
 
-Install the newest version even if there is one already; older ones differ. It needs Go 1.26 (https://go.dev/dl/), which Go 1.21 or newer usually fetches by itself.
+Install the newest version even if there is one already; older ones differ. With Homebrew (macOS, Linux), by its full name:
+
+```bash
+brew update && brew install lore-hex/tap/allrouter     # also upgrades an older one
+```
+
+Without Homebrew, with Go 1.26 (https://go.dev/dl/), which Go 1.21 or newer usually fetches by itself:
 
 ```bash
 go install github.com/Lore-Hex/AllRouter/cmd/allrouter@latest
 go env GOBIN GOPATH      # it is in the first, or else in bin/ of the second
+```
+
+With neither, unpack the file for this computer from https://github.com/Lore-Hex/AllRouter/releases/latest into a folder on `PATH` (Linux and Windows; a Mac blocks programs from a browser that Apple hasn't checked). Then:
+
+```bash
 command -v allrouter     # must be the one just installed; if not, fix PATH
 allrouter doctor
 ```

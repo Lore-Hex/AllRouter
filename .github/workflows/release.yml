@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write      # signs the statement of where the files were built
+  attestations: write
 
 jobs:
   goreleaser:
@@ -24,3 +26,6 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/checksums.txt
